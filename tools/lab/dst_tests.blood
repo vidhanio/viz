@@ -957,6 +957,7 @@ priv fn dst_run_production_tick(
             has_wakeup: probe.has_wakeup,
             has_waiting_queue: if probe.has_waiting_queue == 0u64 { 1u64 } else { 0u64 },
             has_unattempted_turn: probe.has_unattempted_turn,
+            has_settled_captain_move: probe.has_settled_captain_move,
         }
     } else {
         probe
@@ -1553,9 +1554,8 @@ priv fn dst_check_invariants(
                         if w.thread_wipe_gens.lookup(dest) is .Some(prev_wg) && conv.wipe_gen != prev_wg {
                             perr = .Some(DstErr { kind: "idle_runner_wiped_thread", detail: "idle runner survived wipe" })
                         }
-                        let expected_instr = if conv.kind is .Bot | .Lead { conv.instructions.trim().clone() } else { "" }
-                        if rv.core.instructions != expected_instr {
-                            perr = .Some(DstErr { kind: "idle_runner_instr_mismatch", detail: "idle runner instructions mismatch" })
+                        if rv.core.is_captain != conv.kind.is_captain() {
+                            perr = .Some(DstErr { kind: "idle_runner_captain_mismatch", detail: "idle runner is_captain mismatch" })
                         }
                         let eff = snap.agents.effective_selection(conv.next_selection.clone())
                         let expected_h: str = match eff.harness { .Some(h) => h.value.clone(), .None => "alpha" }
@@ -1610,18 +1610,18 @@ priv fn dst_check_invariants(
             if w.expected_slash_bot == .Some(th) && wire_p == "/review" {
                 let delivered = drv.with_mutex { d =>
                     match d.pool.find_index(th) {
-                        .Some(idx) => d.pool.runner_view(idx).core.instructions_delivered
+                        .Some(idx) => d.pool.runner_view(idx).core.brief_rev != 0u64
                         .None => false
                     }
                 }
                 if delivered {
-                    return .Some(DstErr { kind: "slash_corrupted", detail: "/review prematurely marked instructions_delivered" })
+                    return .Some(DstErr { kind: "slash_corrupted", detail: "/review prematurely marked brief_rev" })
                 }
                 w.expected_slash_bot = .None
                 let _ = w.hits.insert("slash_preserves_instructions")
             }
             if w.expected_posix_bot == .Some(th) && wire_p.contains("/tmp/path/report.txt") {
-                if !wire_p.contains("## Instructions") {
+                if !wire_p.contains("## Captain Instructions") {
                     return .Some(DstErr { kind: "posix_path_no_instructions", detail: "/tmp/path failed to deliver instructions" })
                 }
                 w.expected_posix_bot = .None
@@ -1735,7 +1735,7 @@ DROP TABLE IF EXISTS watch_targets; DROP TABLE IF EXISTS watches;
 DROP TABLE IF EXISTS question_choices; DROP TABLE IF EXISTS questions;
 DROP TABLE IF EXISTS queue; DROP TABLE IF EXISTS entries; DROP TABLE IF EXISTS turn_chunks;
 DROP TABLE IF EXISTS turns; DROP TABLE IF EXISTS sessions; DROP TABLE IF EXISTS thread_usage;
-DROP TABLE IF EXISTS connector_bindings; DROP TABLE IF EXISTS threads;
+DROP TABLE IF EXISTS captain_notices; DROP TABLE IF EXISTS platform_bindings; DROP TABLE IF EXISTS threads;
 DROP TABLE IF EXISTS projects; DROP TABLE IF EXISTS head; DROP TABLE IF EXISTS schema_migrations;
 PRAGMA foreign_keys = ON;
 """)?
@@ -1823,7 +1823,8 @@ priv fn dst_execute_op(
                 let intent: viz.core.Intent = if kind_draw == 0u64 && w.projects.is_empty() {
                     .NewProject { name: "Proj-$step_idx", cwd: "/dst" }
                 } else if kind_draw == 1u64 && w.bots.is_empty() {
-                    .CreateBot { project: .None, title: "Bot-$step_idx", cwd: .Some("/dst"), instructions: "Always follow DST rules." }
+                    let .Ok(cap_title) = try viz.core.Label.parse("Captain-$step_idx") else { return .Err(DstErr { kind: "label", detail: "bad label" }) }
+                    .CreateCaptain { project: .None, title: cap_title, cwd: .Some("/dst"), instructions: "Always follow DST rules." }
                 } else if kind_draw == 2u64 {
                     .StartThread { title: "Beta-$step_idx", cwd: .Some("/dst"), selection: .Some(viz.core.AgentSelection { harness: (try viz.core.HarnessName.parse("beta")).ok() }) }
                 } else {
@@ -1905,12 +1906,12 @@ priv fn dst_execute_op(
                     || bsnap.queue.any({ qi => qi.target == bot })
                 let delivered_mem = drv.with_mutex { d =>
                     match d.pool.find_index(bot) {
-                        .Some(idx) => d.pool.runner_view(idx).core.instructions_delivered
+                        .Some(idx) => d.pool.runner_view(idx).core.brief_rev != 0u64
                         .None => false
                     }
                 }
                 let delivered_db = match (try viz.runtime.previous(bot, bot_harness, bot_cwd)).ok().unwrap_or(.None) {
-                    .Some(b) => b.instructions_delivered
+                    .Some(b) => b.brief_rev != 0u64
                     .None => false
                 }
                 let delivered = delivered_mem || delivered_db

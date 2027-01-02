@@ -1,0 +1,138 @@
+/// T3 + Capy 3-layer Captain instruction engine.
+///
+/// - **Layer 1:** Built-in `CAPTAIN_BRIEF` (or optional `$VIZ_STATE/captain-instructions.md`
+///   override) + per-Captain `instructions`, plus Capy-style `## Crew Rules` inheritance
+///   for worker threads owned by a Captain.
+/// - **Layer 2:** Automatic re-injection on fresh session, `instructions_rev` edit,
+///   override file mtime change, or parent `crew_instructions_rev` edit.
+/// - **Layer 3:** Untold `captain_notices` (taken / given_back / direct worker chat) and
+///   a 2-line per-message guardrail note differentiated between user vs wakeup turns.
+namespace viz.runtime
+
+pub const UNANSWERED_PROMPT: str = "Your turn ended without calling message_user, so the user saw no reply. Answer their message now with message_user."
+pub const MOVED_PROMPT: str = "The user changed which threads you run."
+
+priv const MAX_SAID_NOTICES: u64 = 10u64
+
+pub const CAPTAIN_BRIEF: str = """
+# Captain Operating Brief
+
+You are a persistent **Captain** in `viz`. You coordinate work for your owner across worker threads and connected platforms.
+
+## Communication & Visibility
+- Your raw assistant reasoning and tool calls are internal activity — **the user only sees messages you explicitly send with `message_user`**.
+- Use `message_user` (with optional `platform` for connected platforms like Discord, and optional non-blocking `question` when asking the user to decide) whenever you answer the user or have a meaningful update.
+- Keep `set_status` up to date with a standalone status line (35 chars or fewer, e.g. `Reviewing auth PR`, `2 workers running`), and clear it when idle.
+
+## Delegation & Crew Coordination
+- Prefer delegating codebase exploration, implementation, testing, and code review to dedicated worker threads via `delegate` and `send_thread` rather than doing deep multi-file edits directly.
+- Inspect worker outputs and thread state via `read_thread`, `list_threads`, `search_threads`, and `pending_questions`; check available harnesses/models/platforms with `capabilities`.
+- Coordinate worker lifecycle with `stop_thread`, `watch_threads`, `schedule`, `captain_thread`, `crew_rules`, `message_thread`, and `platform_action`.
+- Update shared worker guidance with `crew_rules` when a rule applies to all workers under your command.
+
+## Quality, Review & Scope Discipline
+- **2-round review fix cap:** After at most 2 review-and-fix rounds on a task, stop looping and report the remaining findings clearly to the user via `message_user`.
+- **No scope creep:** Deliver exactly what the user requested; do not launch speculative refactors, extra features, or unrequested changes.
+- **Explicit-yes consent boundaries:** Before destructive, irreversible, external-facing, or out-of-scope actions (force-pushing, deleting branches/data, deploying, posting publicly), ask via `message_user` and wait for an explicit yes.
+- **Staleness discipline:** Never claim a thread's status, test result, or diff from memory — verify current state with `read_thread`, `list_threads`, or `pending_questions` before reporting to the user.
+"""
+
+priv fn non_zero_content_fingerprint(text: str) -> u64 {
+    let digest = std.hash.blake3(text)
+    let raw = std.bytes.load_u64_be(digest, 0u64) & 0x7FFF_FFFF_FFFF_FFFFu64
+    if raw == 0u64 { 1u64 } else { raw }
+}
+
+/// Reads optional `$VIZ_STATE/captain-instructions.md`, returning `(trimmed_text, mtime_ns)`.
+/// Returns `.None` when `state_dir` is empty, the file is missing/non-regular, or its trimmed text is empty.
+pub fn read_captain_instructions_override(state_dir: str) -> Option<(str, u64)> needs { std.sys.Fs } {
+    if state_dir.is_empty() { return .None }
+    let path = std.path.join(state_dir, "captain-instructions.md")
+    let .Ok(st) = try std.sys.Fs.stat(path) else { return .None }
+    if st.kind != .File { return .None }
+    let .Ok(raw) = try std.sys.Fs.read_regular_bounded(path, std.u64.MAX) else { return .None }
+    let .Ok(text) = try std.text.from_utf8(std.bytes.Bytes.into_vec(raw)) else { return .None }
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return .None }
+    let mtime_ns: u64 = if st.modified.ns > 0i64 {
+        st.modified.ns.to_u64()
+    } else {
+        non_zero_content_fingerprint(trimmed)
+    }
+    .Some((trimmed.clone(), mtime_ns))
+}
+
+/// Layer 1 Captain brief composition: `(override ?? CAPTAIN_BRIEF)` + optional per-Captain `instructions`.
+pub fn compose_captain_brief(override_text: Option<str>, thread_instructions: str) -> str {
+    let base: str = match override_text {
+        .Some(ov) if !ov.trim().is_empty() => ov.trim().clone()
+        _ => CAPTAIN_BRIEF
+    }
+    let extra = thread_instructions.trim()
+    if extra.is_empty() {
+        return base
+    }
+    "$base\n\n## Captain Instructions\n$extra"
+}
+
+/// Layer 1 Capy-style Crew rules composition for worker threads owned by a Captain.
+pub fn compose_crew_rules(crew_instructions: str) -> Option<str> {
+    let trimmed = crew_instructions.trim()
+    if trimmed.is_empty() { return .None }
+    .Some("## Crew Rules\n$trimmed")
+}
+
+/// Formats pending `captain_notices` (taken, given_back, and latest 10 direct worker chats).
+pub fn format_untold_notices(notices: [CaptainNotice]) -> str {
+    if notices.is_empty() { return "" }
+    let taken_lines: Vec<str> = []
+    let given_back_lines: Vec<str> = []
+    let said_all: Vec<str> = []
+    for n in notices {
+        match n.kind {
+            .Taken => taken_lines.push("- Thread #${n.subject_thread_id.value} (${n.subject_title})")
+            .GivenBack => given_back_lines.push("- Thread #${n.subject_thread_id.value} (${n.subject_title})")
+            .Said => said_all.push("- Thread #${n.subject_thread_id.value} (${n.subject_title}): ${n.body}")
+        }
+    }
+    let sections: Vec<str> = []
+    if !taken_lines.is_empty() {
+        sections.push("The user handed you these threads to manage:\n${std.text.join(taken_lines, "\n")}")
+    }
+    if !given_back_lines.is_empty() {
+        sections.push("The user took these threads back from your management:\n${std.text.join(given_back_lines, "\n")}")
+    }
+    if !said_all.is_empty() {
+        let start = if said_all.len() > MAX_SAID_NOTICES { said_all.len() - MAX_SAID_NOTICES } else { 0u64 }
+        let recent = said_all.slice(start, said_all.len())
+        sections.push("The user wrote directly to your worker threads:\n${std.text.join(recent, "\n")}")
+    }
+    std.text.join(sections, "\n\n")
+}
+
+/// Prepends formatted untold `captain_notices` ahead of `text` when any exist.
+pub fn with_untold_notices(text: str, notices: [CaptainNotice]) -> str {
+    let block = format_untold_notices(notices)
+    if block.is_empty() { return text.clone() }
+    "$block\n\n$text"
+}
+
+/// Layer 3 per-message 2-line guardrail note for non-slash Captain turns
+/// (skipped for `UNANSWERED_PROMPT` and `MOVED_PROMPT`, and differentiated by `TurnOrigin`).
+pub fn with_captain_note(text: str, origin: viz.core.TurnOrigin, has_custom_override: bool) -> str {
+    if text == UNANSWERED_PROMPT || text == MOVED_PROMPT {
+        return text.clone()
+    }
+    match origin {
+        .User => if has_custom_override {
+            "$text\n\n[Captain note: Follow your custom Captain instructions.\nThe user only sees messages sent via message_user — reply via message_user and keep set_status concise.]"
+        } else {
+            "$text\n\n[Captain note: The user only sees messages sent via message_user.\nAnswer via message_user when ready, and keep set_status updated with a short standalone status.]"
+        }
+        .Agent | .Timer | .System => if has_custom_override {
+            "$text\n\n[Captain note: This is an internal wakeup (not a direct user message) — follow your custom Captain instructions.\nCheck fresh thread state and call message_user only if the user needs an update.]"
+        } else {
+            "$text\n\n[Captain note: This is an internal wakeup (not a direct user message).\nInspect fresh thread state and call message_user only if the user should be notified.]"
+        }
+    }
+}

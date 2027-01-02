@@ -1,8 +1,8 @@
 namespace viz.runtime
 
 // Unique SQLite schema & wipe-boundary invariants not covered by VOPR:
-// - Partial unique index `threads_one_lead` & projectless-lead CHECK constraint
-// - Bot wipe advances `context_since` to MAX(entry)+1 while substring search preserves pre-wipe history
+// - `threads.kind` CHECK rejects legacy `'lead'`/`'bot'`, and project default Captain is protected from Delete
+// - Captain wipe advances `context_since` to MAX(entry)+1 while substring search preserves pre-wipe history
 
 priv fn sub_rt_complete_turn(
     mut store: Store,
@@ -17,10 +17,15 @@ priv fn sub_rt_complete_turn(
     let binding = Binding { harness: "agent", program: "/bin/agent", cwd: "/work", version: 2, session: acp.SessionId { value: "sess-${target.thread.value}-${op.sequence}" } }
     store.advance(owner, .Started, now, .Some(binding))?
     store.advance(owner, .Chunk(reply_text.clone()), now)?
+    let _ = submit_cmd(mut store, viz.core.Command {
+        id: viz.core.Operation { session: op.session, sequence: op.sequence + 100u64 },
+        machine,
+        intent: .CaptainMessage { thread: target.thread, message: reply_text.clone() },
+    }, now)?
     store.advance(owner, .Completed, now)?
 }
 
-test "SQLite threads_one_lead index, lead protection, and wipe context_since boundary preserve pre-wipe search" {
+test "SQLite captain kind CHECK, project captain protection, and wipe context_since boundary preserve pre-wipe search" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.core.Machine { value: 1 }
         let sess = viz.core.SessionId { value: 7 }
@@ -33,59 +38,59 @@ test "SQLite threads_one_lead index, lead protection, and wipe context_since bou
             intent: .NewProject { name: "Atlas", cwd: "/work/atlas" },
         }, t0)?
         assert(proj_reply.result is .Accepted(_))
-        let lead = viz.core.Target { project: .Some(viz.core.Project { value: 1 }), thread: viz.core.Thread { value: 1 } }
-        assert(store.project_lead(viz.core.Project { value: 1 })? == .Some(lead))
+        let captain = viz.core.Target { project: .Some(viz.core.Project { value: 1 }), thread: viz.core.Thread { value: 1 } }
+        assert(store.catalog()?.projects[0].captain == captain.thread)
 
-        // Permanent lead cannot be deleted individually; SQLite index & CHECK forbid duplicate/orphan leads.
+        // Default project Captain cannot be deleted individually; legacy 'lead'/'bot' kinds are rejected by CHECK.
         let rev = store.revision()?
         assert(submit_cmd(mut store, viz.core.Command {
             id: viz.core.Operation { session: sess, sequence: 2 },
             machine,
-            intent: .Delete { target: .Thread(lead.thread), seen: rev },
+            intent: .Delete { target: .Thread(captain.thread), seen: rev },
         }, t0)?.result == .Refused(.Invalid))
         assert((try sql"INSERT INTO threads(id, project_id, title, kind) VALUES(999, 1, 'Rogue', 'lead')".exec()).is_err())
-        assert((try sql"INSERT INTO threads(id, project_id, title, kind) VALUES(998, NULL, 'OrphanLead', 'lead')".exec()).is_err())
+        assert((try sql"INSERT INTO threads(id, project_id, title, kind) VALUES(998, NULL, 'RogueBot', 'bot')".exec()).is_err())
 
-        // Bot wipe advances context_since past extra entries while substring search retains pre-wipe history.
-        let bot = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
+        // Captain wipe advances context_since past extra entries while substring search retains pre-wipe history.
+        let cap = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
         assert(submit_cmd(mut store, viz.core.Command {
             id: viz.core.Operation { session: sess, sequence: 3 },
             machine,
-            intent: .CreateBot { title: "Research Bot", cwd: .None, instructions: "Deep research" },
+            intent: .CreateCaptain { title: viz.core.Label.parse("Research Captain")?, cwd: .None, instructions: "Deep research" },
         }, t0)?.result is .Accepted(_))
         let send1 = viz.core.Command {
             id: viz.core.Operation { session: sess, sequence: 4 },
             machine,
-            intent: .Send { thread: bot.thread, prompt: "alpha legacy migration secret" },
+            intent: .Send { thread: cap.thread, prompt: "alpha legacy migration secret" },
         }
         assert(submit_cmd(mut store, send1, t0)?.result is .Accepted(_))
-        sub_rt_complete_turn(mut store, machine, bot, send1.id, "legacy baseline 42ms", t0)?
-        let _ = sql"INSERT INTO entries(cursor, thread_id, turn, entry, kind, body, session, sequence) VALUES(100, 2, 2, 4, 'prompt', 'extra pre-wipe prompt', '14', '99')".exec()?
+        sub_rt_complete_turn(mut store, machine, cap, send1.id, "legacy baseline 42ms", t0)?
+        let _ = sql"INSERT INTO entries(cursor, thread_id, turn, entry, kind, body, session, sequence) VALUES(100, 2, 2, 5, 'prompt', 'extra pre-wipe prompt', '14', '99')".exec()?
 
         assert(submit_cmd(mut store, viz.core.Command {
             id: viz.core.Operation { session: sess, sequence: 5 },
             machine,
-            intent: .Wipe(bot.thread),
+            intent: .Wipe(cap.thread),
         }, t0)?.result is .Accepted(_))
-        assert(previous(bot, "agent", "/work")?.is_none())
+        assert(previous(cap, "agent", "/work")?.is_none())
         assert(sql"SELECT wipe_gen FROM threads WHERE id=2".scalar<u64>()? == 1)
-        assert(sql"SELECT context_since FROM threads WHERE id=2".scalar<u64>()? == 5)
+        assert(sql"SELECT context_since FROM threads WHERE id=2".scalar<u64>()? == 6)
 
         let reopened = Store.open(true, machine, "")?
         let conv = for c in reopened.snapshot()?.catalog.threads {
-            if c.target == bot { break c.clone() }
+            if c.target == cap { break c.clone() }
         } else {
             assert(false)
             return
         }
-        let (goal_before, digests_before) = load_turn_digests(bot, viz.core.Revision { value: 999 }, conv.context_since)?
+        let (goal_before, digests_before) = load_turn_digests(cap, viz.core.Revision { value: 999 }, conv.context_since)?
         assert(goal_before.is_empty() && digests_before.is_empty())
 
         let legacy_hits = read_history(viz.core.Query {
-            scope: .Thread(bot.thread),
+            scope: .Thread(cap.thread),
             kind: .Search { term: "legacy baseline" },
             limit: 10,
         })?
-        assert(legacy_hits.entries.len() == 1 && legacy_hits.entries[0].text == "legacy baseline 42ms")
+        assert(legacy_hits.entries.len() == 1 && legacy_hits.entries[0].kind == .CaptainMessage && legacy_hits.entries[0].text == "legacy baseline 42ms")
     }
 }

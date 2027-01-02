@@ -14,15 +14,17 @@ pub struct Query {
     pub scope: Scope = .All
     pub kind: QueryKind
     pub limit: u64 = 24
+    pub include_activity: bool = false
 }
 
 @derive(Copy, Eq)
-pub enum Kind { Prompt, Assistant, State(Status) }
+pub enum Kind { Prompt, Assistant, CaptainMessage, State(Status) }
 
 pub fn Kind.as_str(k: Kind) -> str {
     match k {
         .Prompt => "prompt"
         .Assistant => "assistant"
+        .CaptainMessage => "captain_message"
         .State(s) => s.as_str()
     }
 }
@@ -42,6 +44,7 @@ impl std.Json for Kind {
         match raw {
             "prompt" => .Prompt
             "assistant" => .Assistant
+            "captain_message" => .CaptainMessage
             "accepted" => .State(.Accepted)
             "running" => .State(.Running)
             "stopping" => .State(.Stopping)
@@ -67,6 +70,7 @@ pub struct Entry {
     pub cursor: Cursor
     pub kind: Kind
     pub text: str
+    @std.Json(omit_empty) pub platform: Option<PlatformRef> = .None
     pub attachments: Vec<AttachmentSlot> = []
 }
 

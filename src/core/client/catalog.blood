@@ -95,7 +95,3 @@ pub fn Client.review_key(c: Client, target: viz.core.CatalogTarget) -> str {
         .Thread(tid) => "$instance-${c.view.revision.value}-t${tid.value}"
     }
 }
-
-pub fn Client.project_lead(c: Client, project_id: u64) -> Option<u64> {
-    c.view.catalog.lead_for(viz.core.Project { value: project_id }).map { move t => t.thread.value }
-}

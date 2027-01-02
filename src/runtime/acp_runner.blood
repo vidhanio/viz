@@ -387,7 +387,12 @@ fn AcpRunner.launch(
         model_name: item.model_name.clone(),
         effort_name: item.effort_name.clone(),
         dispatched_selection: item.effective_selection.clone(),
-        instructions: item.instructions.clone(),
+        is_captain: item.is_captain,
+        target_brief: item.target_brief.clone(),
+        target_brief_rev: item.target_brief_rev,
+        target_brief_file_mtime: item.target_brief_file_mtime,
+        target_crew_rules: item.target_crew_rules.clone(),
+        target_crew_rev: item.target_crew_rev,
         session_gen,
         version,
         binding,
@@ -499,8 +504,10 @@ fn AcpRunner.begin(
     warm_output: str = "",
     move attachments: Vec<viz.core.AttachmentSlot> = [],
     move blob_bytes: Map<viz.core.BlobDigest, Vec<u8>> = Map.new(),
+    origin: viz.core.TurnOrigin = .User,
+    move notices: Vec<CaptainNotice> = [],
 ) fails { acp.Error } {
-    r.core.begin(owner, move prompt, rev, warm_output, move attachments, move blob_bytes)?
+    r.core.begin(owner, move prompt, rev, warm_output, move attachments, move blob_bytes, origin, move notices)?
     r.flush_outbox()
 }
 

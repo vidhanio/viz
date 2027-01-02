@@ -11,8 +11,8 @@ test "client usage_view and tree_usage aggregate subtrees, separate currencies, 
 
     let catalog = viz.core.Catalog {
         projects: [
-            viz.core.Workspace { id: viz.core.Project { value: 1 }, name: "main", cwd: "/main" }
-            viz.core.Workspace { id: viz.core.Project { value: 2 }, name: "other", cwd: "/other" }
+            viz.core.Workspace { id: viz.core.Project { value: 1 }, name: "main", cwd: "/main", captain: viz.core.Thread { value: 1 } }
+            viz.core.Workspace { id: viz.core.Project { value: 2 }, name: "other", cwd: "/other", captain: viz.core.Thread { value: 1 } }
         ]
         threads: [
             viz.core.Conversation { target: root, title: "root", parent: .None }
@@ -70,7 +70,7 @@ test "P1-7: client usage summary saturates u64 token totals without overflow" {
     let t1 = destination(.Some(1), 1)
     let t2 = destination(.Some(1), 2)
     let catalog = viz.core.Catalog {
-        projects: [viz.core.Workspace { id: viz.core.Project { value: 1 }, name: "main", cwd: "/main" }]
+        projects: [viz.core.Workspace { id: viz.core.Project { value: 1 }, name: "main", cwd: "/main", captain: viz.core.Thread { value: 1 } }]
         threads: [
             viz.core.Conversation { target: t1, title: "t1" }
             viz.core.Conversation { target: t2, title: "t2" }

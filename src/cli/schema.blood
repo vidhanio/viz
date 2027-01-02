@@ -32,19 +32,22 @@ Examples:
   viz timer set 1 standup "Summarize status" --cron "0 9 * * 1-5" --tz America/New_York
   viz timer list --json
   viz timer cancel 1 --name standup
-  viz bot create "Docs Bot" --dir /work/docs --instructions "Keep docs current" --connector discord:ops --json
-  viz bot set 2 --instructions "Triage alerts" --connector discord:ops --json
-  viz bot set 2 --no-connector discord --json
-  viz bot pause 2 --json
-  viz bot resume 2 --json
-  viz bot wipe 2 --json
+  viz captain create "Docs Captain" --dir /work/docs --instructions "Keep docs current" --platform discord:ops --json
+  viz captain set 2 --instructions "Triage alerts" --crew-instructions "Write crisp tests" --platform discord:ops --json
+  viz captain set 2 --no-platform discord --json
+  viz captain pause 2 --json
+  viz captain resume 2 --json
+  viz captain wipe 2 --json
+  viz captain settle 2 --json
+  viz captain take-over 3 2 --json
+  viz captain give-back 3 --json
   viz watch 3 4 --all --from 2 --json
   viz watch list --json
   viz watch cancel 1 --json
   viz wait 3 4 --any --brief --timeout 5m
   viz message 2 "Please verify release notes" --from 1 --json
   viz run "Implement feature" --worktree --branch feat/demo
-  viz server connectors --json
+  viz server platforms --json
   viz server logs 1 --limit 50 --json
   viz server validate --json
   viz machines --json
@@ -225,6 +228,8 @@ pub enum Action {
         mode: Option<ShowPage>
         @cli.Command(value_name: "N", help: "Maximum number of entries to read (default 24)")
         limit: Option<PageLimit>
+        @cli.Command(help: "Include internal assistant reasoning on Captain threads")
+        activity: bool
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title (defaults to VIZ_THREAD)")
         thread: Option<TargetRef>
     }
@@ -268,14 +273,14 @@ pub enum Action {
         @cli.Command(value_name: "PROJECT", conflicts: "thread", help: "Limit cost totals to one project")
         project: Option<TargetRef>
     }
-    /// Manage projects and their leads.
+    /// Manage projects and their default Captains.
     Project { action: ProjectAction }
     /// Manage conversations and hierarchy.
     Thread { action: ThreadAction }
     /// Manage one-shot reminders and named repeating cron schedules.
     Timer { action: TimerAction }
-    /// Manage persistent bots (create, set, pause, resume, wipe).
-    Bot { action: BotAction }
+    /// Manage persistent Captains (create, set, pause, resume, wipe, settle, take-over, give-back).
+    Captain { action: CaptainAction }
     /// Manage durable reactive watches over threads.
     Watch { action: WatchAction }
     /// Block until one (--any) or all (--all, default) threads settle or ask a question.
@@ -316,8 +321,8 @@ pub enum DiscordCliAction {
         reply: Option<viz.core.DiscordMessageId>
         @cli.Command(value_name: "PATH", help: "Attach a local file to this message (repeatable, preserves order)")
         attach: Vec<PathArg>
-        @cli.Command(value_name: "NAME", help: "Discord connector profile slug (auto-resolved for bound threads or single profile)")
-        profile: Option<viz.core.ConnectorProfile>
+        @cli.Command(value_name: "NAME", help: "Discord platform profile slug (auto-resolved for bound threads or single profile)")
+        profile: Option<viz.core.PlatformProfile>
         @cli.Command(positional: true, value_name: "CHANNEL_ID", help: "Discord channel ID (positive snowflake)")
         channel: viz.core.DiscordChannelId
         @cli.Command(positional: true, value_name: "TEXT", allow_hyphen_values: true, help: "Message text, or - to read from standard input")
@@ -329,15 +334,15 @@ pub enum DiscordCliAction {
         limit: Option<viz.core.DiscordReadLimit>
         @cli.Command(value_name: "MESSAGE_ID", help: "Read messages strictly before MESSAGE_ID")
         before: Option<viz.core.DiscordMessageId>
-        @cli.Command(value_name: "NAME", help: "Discord connector profile slug (auto-resolved for bound threads or single profile)")
-        profile: Option<viz.core.ConnectorProfile>
+        @cli.Command(value_name: "NAME", help: "Discord platform profile slug (auto-resolved for bound threads or single profile)")
+        profile: Option<viz.core.PlatformProfile>
         @cli.Command(positional: true, value_name: "CHANNEL_ID", help: "Discord channel ID (positive snowflake)")
         channel: viz.core.DiscordChannelId
     }
     /// Add an emoji reaction to a Discord message.
     React {
-        @cli.Command(value_name: "NAME", help: "Discord connector profile slug (auto-resolved for bound threads or single profile)")
-        profile: Option<viz.core.ConnectorProfile>
+        @cli.Command(value_name: "NAME", help: "Discord platform profile slug (auto-resolved for bound threads or single profile)")
+        profile: Option<viz.core.PlatformProfile>
         @cli.Command(positional: true, value_name: "CHANNEL_ID", help: "Discord channel ID (positive snowflake)")
         channel: viz.core.DiscordChannelId
         @cli.Command(positional: true, value_name: "MESSAGE_ID", help: "Target Discord message ID (positive snowflake)")
@@ -364,8 +369,8 @@ pub enum ServerAction {
         @cli.Command(value_name: "PATH", help: "Path to config.toml (defaults to VIZ_CONFIG)")
         config: Option<PathArg>
     }
-    /// Show live configured external connectors and their bound threads.
-    Connectors
+    /// Show live configured external platforms and their bound Captains.
+    Platforms
 }
 
 /// Queue subcommands.
@@ -577,46 +582,69 @@ pub enum BlobAction {
     }
 }
 
-/// Bot subcommands.
+/// Captain subcommands.
 @derive(cli.Command)
-pub enum BotAction {
-    /// Create a persistent bot thread with its own working directory, instructions, and optional connector bindings.
+pub enum CaptainAction {
+    /// Create a persistent Captain with its own working directory, instructions, crew rules, and optional platform bindings.
     Create {
-        @cli.Command(long: "dir", value_name: "PATH", help: "Optional absolute working directory override for this bot")
+        @cli.Command(long: "dir", value_name: "PATH", help: "Optional absolute working directory override for this Captain")
         dir: Option<AbsPathArg>
-        @cli.Command(value_name: "TEXT", help: "Persistent role instructions for this bot")
+        @cli.Command(value_name: "TEXT", help: "Persistent role instructions for this Captain")
         instructions: Option<str>
-        @cli.Command(value_name: "KIND:PROFILE", help: "Optional configured connector binding (e.g. discord:ops; repeatable)")
-        connector: Vec<viz.core.ConnectorRef>
-        @cli.Command(value_name: "ID", help: "Optional project ID or unique exact name (omit for projectless bot)")
+        @cli.Command(long: "crew-instructions", value_name: "TEXT", help: "Shared Crew Rules inherited by worker threads under this Captain")
+        crew_instructions: Option<str>
+        @cli.Command(value_name: "KIND:PROFILE", help: "Optional configured platform binding (e.g. discord:ops; repeatable)")
+        platform: Vec<viz.core.PlatformRef>
+        @cli.Command(value_name: "ID", help: "Optional project ID or unique exact name (omit for projectless Captain)")
         project: Option<TargetRef>
-        @cli.Command(positional: true, value_name: "TITLE", help: "Bot title")
+        @cli.Command(positional: true, value_name: "TITLE", help: "Captain title")
         title: NonBlankArg
     }
-    /// Update a bot or project lead's persistent instructions and/or connector bindings.
+    /// Update a Captain's persistent instructions, crew rules, and/or platform bindings.
     Set {
         @cli.Command(value_name: "TEXT", help: "Update persistent role instructions")
         instructions: Option<str>
-        @cli.Command(value_name: "KIND:PROFILE", conflicts: "no_connector", help: "Bind this bot or lead 1:1 to a configured connector (e.g. discord:ops)")
-        connector: Option<viz.core.ConnectorRef>
-        @cli.Command(long: "no-connector", value_name: "KIND|all", conflicts: "connector", help: "Unbind a connector kind (e.g. discord) or 'all' from this bot or lead")
-        no_connector: Option<UnbindTarget>
-        @cli.Command(positional: true, value_name: "THREAD", help: "Bot or project lead thread ID or unique exact title")
+        @cli.Command(long: "crew-instructions", value_name: "TEXT", help: "Update shared Crew Rules inherited by child workers")
+        crew_instructions: Option<str>
+        @cli.Command(value_name: "KIND:PROFILE", conflicts: "no_platform", help: "Bind this Captain 1:1 to a configured platform (e.g. discord:ops)")
+        platform: Option<viz.core.PlatformRef>
+        @cli.Command(long: "no-platform", value_name: "KIND|all", conflicts: "platform", help: "Unbind a platform kind (e.g. discord) or 'all' from this Captain")
+        no_platform: Option<UnbindTarget>
+        @cli.Command(positional: true, value_name: "THREAD", help: "Captain thread ID or unique exact title")
         thread: TargetRef
     }
-    /// Pause automatic timers and wakeups on a bot or thread (survives restart).
+    /// Pause automatic timers and wakeups on a Captain or thread (survives restart).
     Pause {
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
         thread: TargetRef
     }
-    /// Resume automatic timers and wakeups on a paused bot or thread.
+    /// Resume automatic timers and wakeups on a paused Captain or thread.
     Resume {
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
         thread: TargetRef
     }
-    /// Wipe active context on a bot or thread while preserving searchable history.
+    /// Wipe active context on a Captain or thread while preserving searchable history.
     Wipe {
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
+        thread: TargetRef
+    }
+    /// Mark a Captain or thread settled (or unsettled with --unset).
+    Settle {
+        @cli.Command(help: "Clear settled state to mark as needing attention")
+        unset: bool
+        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
+        thread: TargetRef
+    }
+    /// Assign a thread under a Captain's management.
+    TakeOver {
+        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title to assign")
+        thread: TargetRef
+        @cli.Command(positional: true, value_name: "CAPTAIN", help: "Captain thread ID or unique exact title")
+        captain: TargetRef
+    }
+    /// Detach a thread from its Captain parent back to top-level ownership.
+    GiveBack {
+        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title to detach")
         thread: TargetRef
     }
 }

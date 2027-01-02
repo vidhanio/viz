@@ -234,18 +234,18 @@ priv fn proc_exercise_acp(cfg: ProcEnv, version: u64) needs { std.sys.Env, std.s
         proc_confirm_delete(cfg, "project", "cwd-demo")?
 
         // Auto-assigned project ID (gets 2 since deleted 1 is never reused).
-        // Project 1 allocated lead thread 3 (retired on delete), so project 2 gets permanent lead thread 4.
+        // Project 1 allocated captain thread 3 (retired on delete), so project 2 gets permanent captain thread 4.
         let created_proj = proc_cli(cfg, ["project", "create", "draft", "--dir", old_dir.clone(), "--json"])?
         let cp_cur = std.json.Cursor.new(created_proj)
-        assert(cp_cur.field("id")?.as_u64()? == 2 && cp_cur.field("lead")?.as_u64()? == 4)
+        assert(cp_cur.field("id")?.as_u64()? == 2 && cp_cur.field("captain")?.as_u64()? == 4)
         assert(cp_cur.field("name")?.as_str()? == "draft" && cp_cur.field("cwd")?.as_str()? == old_dir)
         let _ = proc_cli(cfg, ["project", "rename", "draft", "Atlas"])?
         project_json = proc_cli(cfg, ["project", "show", "Atlas", "--json"])?
         let proj_cur = std.json.Cursor.new(project_json)
-        assert(proj_cur.field("lead")?.as_u64()? == 4 && proj_cur.field("cwd")?.as_str()? == old_dir)
+        assert(proj_cur.field("captain")?.as_u64()? == 4 && proj_cur.field("cwd")?.as_str()? == old_dir)
         assert(proc_cli(cfg, ["project", "list"])?.contains("Atlas"))
         assert(proc_cli(cfg, ["project", "show", "Atlas"])?.contains(old_dir))
-        // Permanent lead thread 4 cannot be deleted individually.
+        // Default project captain thread 4 cannot be deleted individually.
         proc_confirm_delete(cfg, "thread", "4", 3)?
 
         // Create threads with auto-assigned IDs (5, 6, 7).
@@ -331,7 +331,7 @@ priv fn proc_exercise_acp(cfg: ProcEnv, version: u64) needs { std.sys.Env, std.s
 
         let current_proj = proc_cli(cfg, ["project", "show", "2", "--json"])?
         let cur_p = std.json.Cursor.new(current_proj)
-        assert(cur_p.field("id")?.as_u64()? == 2 && cur_p.field("lead")?.as_u64()? == 4)
+        assert(cur_p.field("id")?.as_u64()? == 2 && cur_p.field("captain")?.as_u64()? == 4)
         assert(cur_p.field("name")?.as_str()? == "Atlas" && cur_p.field("cwd")?.as_str()? == new_dir)
 
         let atlas_tree = proc_cli(cfg, ["list", "--project", "Atlas", "--tree", "--json"])?
@@ -341,7 +341,7 @@ priv fn proc_exercise_acp(cfg: ProcEnv, version: u64) needs { std.sys.Env, std.s
         let parent_cur = at_cur.index(1)?
         let child_cur = at_cur.index(2)?
         let parent_val = parent_cur.decode<std.json.Value>()?
-        assert(lead_cur.field("thread")?.as_u64()? == 4 && lead_cur.field("kind")?.as_str()? == "lead")
+        assert(lead_cur.field("thread")?.as_u64()? == 4 && lead_cur.field("kind")?.as_str()? == "captain")
         assert(parent_cur.field("thread")?.as_u64()? == 5 && child_cur.field("parent")?.as_u64()? == 5)
         assert(parent_cur.field("cwd")?.as_str()? == new_dir && child_cur.field("cwd")?.as_str()? == new_dir)
         assert(child_cur.field("archived")?.as_bool()?)
@@ -950,25 +950,28 @@ test "slash commands defer instructions, POSIX paths deliver instructions, and i
             let server = proc_start_server(cfg)?
             errdefer proc_abort_server(move server)
 
-            // (a) Warm bot: first prompt `/review` stays untouched; second ordinary prompt gets `## Instructions`.
-            let bw_json = proc_cli(cfg, ["bot", "create", "WarmSlash", "--dir", cfg.root.clone(), "--instructions", "WARM-ROLE", "--json"])?
+            // (a) Warm captain: first prompt `/review` stays untouched; second ordinary prompt gets Captain brief + instructions.
+            let bw_json = proc_cli(cfg, ["captain", "create", "WarmSlash", "--dir", cfg.root.clone(), "--instructions", "WARM-ROLE", "--json"])?
             bot_warm = "${std.json.Cursor.new(bw_json).field("thread")?.as_u64()?}"
             assert(proc_cli(cfg, ["send", bot_warm.clone(), "/review"])? == "started /review\n")
             let warm_second = proc_cli(cfg, ["send", bot_warm.clone(), "explain"])?
-            assert(warm_second == "started ## Instructions\nWARM-ROLE\n\nexplain\n")
-            // Third turn does not repeat instructions.
-            assert(proc_cli(cfg, ["send", bot_warm.clone(), "again"])? == "started again\n")
+            assert(warm_second.contains("# Captain Operating Brief") && warm_second.contains("## Captain Instructions\nWARM-ROLE") && warm_second.contains("explain"))
+            // Wait for the one-shot anti-silence reminder turn to finish before sending third turn.
+            let _ = proc_cli(cfg, ["wait", bot_warm.clone(), "--brief", "--timeout", "10s"])?
+            // Third turn does not repeat Captain brief/instructions (only per-message guardrail note).
+            let warm_third = proc_cli(cfg, ["send", bot_warm.clone(), "again"])?
+            assert(!warm_third.contains("# Captain Operating Brief") && !warm_third.contains("## Captain Instructions") && warm_third.contains("again"))
 
-            // (a2) Restart bot: first prompt `/review` before restart leaves instructions_delivered=false in SQLite.
-            let br_json = proc_cli(cfg, ["bot", "create", "RestartSlash", "--dir", cfg.root.clone(), "--instructions", "RESTART-ROLE", "--json"])?
+            // (a2) Restart captain: first prompt `/review` before restart leaves brief_rev=0 in SQLite.
+            let br_json = proc_cli(cfg, ["captain", "create", "RestartSlash", "--dir", cfg.root.clone(), "--instructions", "RESTART-ROLE", "--json"])?
             bot_restart = "${std.json.Cursor.new(br_json).field("thread")?.as_u64()?}"
             assert(proc_cli(cfg, ["send", bot_restart.clone(), "/review"])? == "started /review\n")
 
-            // (b) Bot whose first prompt begins with a POSIX path delivers instructions immediately on turn 1.
-            let bp_json = proc_cli(cfg, ["bot", "create", "PathBot", "--dir", cfg.root.clone(), "--instructions", "PATH-ROLE", "--json"])?
+            // (b) Captain whose first prompt begins with a POSIX path delivers brief + instructions immediately on turn 1.
+            let bp_json = proc_cli(cfg, ["captain", "create", "PathCaptain", "--dir", cfg.root.clone(), "--instructions", "PATH-ROLE", "--json"])?
             let bot_path = "${std.json.Cursor.new(bp_json).field("thread")?.as_u64()?}"
             let path_first = proc_cli(cfg, ["send", bot_path, "/tmp/report.txt needs analysis"])?
-            assert(path_first == "started ## Instructions\nPATH-ROLE\n\n/tmp/report.txt needs analysis\n")
+            assert(path_first.contains("# Captain Operating Brief") && path_first.contains("## Captain Instructions\nPATH-ROLE") && path_first.contains("/tmp/report.txt needs analysis"))
 
             // (c) Identical bytes attached as before.txt and after.txt preserve BOTH filenames across show & queue.
             att_thread = proc_cli(cfg, ["thread", "create", "DupAttachments"])?.trim()
@@ -997,7 +1000,7 @@ test "slash commands defer instructions, POSIX paths deliver instructions, and i
             errdefer proc_abort_server(move server)
 
             let restart_second = proc_cli(cfg, ["send", bot_restart, "after-restart"])?
-            assert(restart_second == "started ## Instructions\nRESTART-ROLE\n\nafter-restart\n")
+            assert(restart_second.contains("# Captain Operating Brief") && restart_second.contains("## Captain Instructions\nRESTART-ROLE") && restart_second.contains("after-restart"))
 
             let show2 = proc_cli(cfg, ["show", att_thread.clone(), "--json"])?
             assert(show2.contains("before.txt") && show2.contains("after.txt"))

@@ -54,14 +54,14 @@ test "semantic flag conflicts, worktree/discord target rules, and relative dir r
         ["project", "create", "d", "--dir", "rel"],
         ["thread", "move", "1", "--dir", "rel"],
         ["thread", "move", "1", "--dir", "/tmp", "--inherit"],
-        ["bot", "create", "Ops", "--dir", "rel"],
+        ["captain", "create", "Ops", "--dir", "rel"],
         ["answer", "2", "1"],
         ["answer", "2", "1", "--choose", "yes", "--decline"],
         ["timer", "add", "1", "hi", "--at", "100", "--in", "5m"],
         ["timer", "cancel", "1", "--id", "4", "--name", "standup"],
         ["blob", "get", "not-a-digest"],
         ["blob", "get", std.text.repeat("A", 64)],
-        ["bot", "set", "2", "--connector", "discord:main", "--no-connector", "discord"],
+        ["captain", "set", "2", "--platform", "discord:main", "--no-platform", "discord"],
         ["watch", "3", "--all", "--any", "--from", "2"],
         ["wait", "3", "--all", "--any"],
         ["send", "1", "hi", "--reply", "99"],
@@ -83,6 +83,25 @@ test "semantic flag conflicts, worktree/discord target rules, and relative dir r
     // `viz send` is strictly thread-only; thread titles with colons parse directly as .Thread.
     assert(parse(["send", "fix: auth", "hi"]) is .Client { action: .Send { thread: .Name("fix: auth"), .. }, .. })
     assert(parse(["discord", "read", "123", "--limit", "100"]) is .Client { action: .Discord { action: .Read { .. } }, .. })
+
+    // Wave P1: Captain subcommands, --crew-instructions, --platform, --activity, and server platforms.
+    assert(parse(["captain", "create", "Ops", "--crew-instructions", "Always write tests", "--platform", "discord:main"]) is .Client {
+        action: .Captain { action: .Create { crew_instructions: .Some("Always write tests"), .. } },
+        ..
+    })
+    assert(parse(["captain", "set", "1", "--crew-instructions", "New rule", "--no-platform", "discord"]) is .Client {
+        action: .Captain { action: .Set { crew_instructions: .Some("New rule"), .. } },
+        ..
+    })
+    assert(parse(["captain", "settle", "1"]) is .Client { action: .Captain { action: .Settle { unset: false, .. } }, .. })
+    assert(parse(["captain", "settle", "1", "--unset"]) is .Client { action: .Captain { action: .Settle { unset: true, .. } }, .. })
+    assert(parse(["captain", "take-over", "2", "1"]) is .Client { action: .Captain { action: .TakeOver { .. } }, .. })
+    assert(parse(["captain", "give-back", "2"]) is .Client { action: .Captain { action: .GiveBack { .. } }, .. })
+    assert(parse(["show", "1", "--activity"]) is .Client { action: .Show { activity: true, .. }, .. })
+    assert(parse(["server", "platforms"]) is .Client { action: .Server { action: .Platforms }, .. })
+    // Legacy `bot` and `server connectors` are rejected with zero backwards compatibility.
+    assert_usage_error(["bot", "create", "Legacy"])
+    assert_usage_error(["server", "connectors"])
 }
 
 test "VIZ_THREAD defaults read/spawn commands, rejects mutations without target, and isolates remote --machine" {
@@ -132,7 +151,7 @@ test "VIZ_THREAD defaults read/spawn commands, rejects mutations without target,
     }
 }
 
-test "Connector terminal-safe rendering, stdin decoding, literal slash prompts, wait deleted, and exit codes" {
+test "Platform terminal-safe rendering, stdin decoding, literal slash prompts, wait deleted, and exit codes" {
     let rendered = render_discord_messages_human([viz.core.DiscordMessage {
         id: viz.core.DiscordMessageId.parse(42u64)?,
         channel_id: viz.core.DiscordChannelId.parse(300u64)?,
@@ -425,7 +444,7 @@ test "format_answer_command and CLI question outputs propagate --machine label" 
         client.observe(viz.core.Snapshot {
             machine,
             catalog: viz.core.Catalog {
-                projects: [viz.core.Workspace { id: proj, name: "Ops", cwd: "/work/ops" }],
+                projects: [viz.core.Workspace { id: proj, name: "Ops", cwd: "/work/ops", captain: target2.thread }],
                 threads: [viz.core.Conversation { target: target2, title: "Deploy" }],
             },
         })

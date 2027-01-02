@@ -340,7 +340,7 @@ LIMIT 1
 
             let rev = viz.core.Revision { value: bump_head_tx(mut tx, token)?.revision }
 
-            let dispatch_deltas = dispatch_synthetic_tx(mut tx, subscriber, prompt, rev, now)?
+            let dispatch_deltas = dispatch_synthetic_tx(mut tx, subscriber, prompt, rev, now, .Agent)?
             if dispatch_deltas.is_empty() {
                 fail .Internal
             }

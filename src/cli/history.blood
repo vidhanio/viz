@@ -33,6 +33,13 @@ priv fn write_transcript(page: view viz.core.Page, mut out: std.io.StdoutWriter)
         match e.kind {
             .Prompt => out.write_str("> ${e.text}\n")?
             .Assistant => out.write_str("${e.text}\n")?
+            .CaptainMessage => {
+                if e.platform is .Some(p) {
+                    out.write_str("[${p.format()}] ${e.text}\n")?
+                } else {
+                    out.write_str("${e.text}\n")?
+                }
+            }
             .State(state) => {
                 out.write_str("[${state.as_str()}]\n")?
                 if !e.text.is_empty() { out.write_str("${e.text}\n")? }
@@ -43,23 +50,23 @@ priv fn write_transcript(page: view viz.core.Page, mut out: std.io.StdoutWriter)
     last
 }
 
-fn show_command(thread: TargetRef, mode: Option<ShowPage>, limit_opt: Option<PageLimit>, json: bool, mut link: viz.runtime.HttpClient, mut c: viz.core.client.Client) needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
+fn show_command(thread: TargetRef, mode: Option<ShowPage>, limit_opt: Option<PageLimit>, include_activity: bool, format: OutputFormat, mut link: viz.runtime.HttpClient, mut c: viz.core.client.Client) needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
     let key = thread.as_key()
     if mode.is_none() && limit_opt.is_none() {
-        history(key, json, mut link, mut c)?
+        history(key, include_activity, format, mut link, mut c)?
         return
     }
     let t = c.locate(key)?
     let limit = if limit_opt is .Some(parsed) { parsed.value } else { 24u64 }
     let query = match mode {
-        .None => viz.core.client.page(t.thread, .Before, 0, limit)
-        .Some(.Before(entry)) => viz.core.client.page(t.thread, .Before, entry.value, limit)
-        .Some(.After(entry)) => viz.core.client.page(t.thread, .After, entry.value, limit)
-        .Some(.At(entry)) => viz.core.client.page(t.thread, .At, entry.value, limit)
-        .Some(.Turn(rev)) => viz.core.client.page(t.thread, .Turn, rev.value, limit)
+        .None => viz.core.client.page(t.thread, .Before, 0, limit, include_activity)
+        .Some(.Before(entry)) => viz.core.client.page(t.thread, .Before, entry.value, limit, include_activity)
+        .Some(.After(entry)) => viz.core.client.page(t.thread, .After, entry.value, limit, include_activity)
+        .Some(.At(entry)) => viz.core.client.page(t.thread, .At, entry.value, limit, include_activity)
+        .Some(.Turn(rev)) => viz.core.client.page(t.thread, .Turn, rev.value, limit, include_activity)
     }
     let page = link.history(query)?
-    if json {
+    if format == .Json {
         write_json_line(page.entries)?
         return
     }
@@ -100,11 +107,11 @@ fn search_command(
 
 // Fix the final entry before walking forward so a busy conversation cannot
 // extend a history invocation indefinitely.
-fn history(key: str, json: bool, mut link: viz.runtime.HttpClient, mut c: viz.core.client.Client) needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
+fn history(key: str, include_activity: bool, format: OutputFormat, mut link: viz.runtime.HttpClient, mut c: viz.core.client.Client) needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
     let t = c.locate(key)?
-    let tail_page = link.history(viz.core.client.page(t.thread, .Before, 0, 1))?
+    let tail_page = link.history(viz.core.client.page(t.thread, .Before, 0, 1, include_activity))?
     if tail_page.entries.is_empty() {
-        if json { std.sys.Stdio.write_out("[]\n")? }
+        if format == .Json { std.sys.Stdio.write_out("[]\n")? }
         return
     }
     let last = tail_page.entries[0].entry.value
@@ -112,9 +119,9 @@ fn history(key: str, json: bool, mut link: viz.runtime.HttpClient, mut c: viz.co
     let out = std.io.StdoutWriter.new()
     let cursor: u64 = 0
     while cursor < last {
-        let page = link.history(viz.core.client.page(t.thread, .After, cursor, last - cursor))?
+        let page = link.history(viz.core.client.page(t.thread, .After, cursor, last - cursor, include_activity))?
         if page.entries.is_empty() { fail .Transport(.Closed("")) }
-        let next_cursor = if json {
+        let next_cursor = if format == .Json {
             let cur = cursor
             for e in page.entries { cur = e.entry.value; all.push(e.clone()) }
             cur
@@ -124,7 +131,7 @@ fn history(key: str, json: bool, mut link: viz.runtime.HttpClient, mut c: viz.co
         if next_cursor <= cursor { fail .Transport(.Closed("")) }
         cursor = next_cursor
     }
-    if json { write_json_line(all)? } else { out.finish()? }
+    if format == .Json { write_json_line(all)? } else { out.finish()? }
 }
 
 priv struct TurnState {
@@ -139,7 +146,8 @@ priv fn turn_state_from_page(page: view viz.core.Page) -> TurnState fails { viz.
     let found_state: Option<(viz.core.Status, str)> = .None
     for e in page.entries {
         match e.kind {
-            .Assistant => assistant_text = e.text.clone()
+            .Assistant => if assistant_text.is_empty() { assistant_text = e.text.clone() }
+            .CaptainMessage => assistant_text = e.text.clone()
             .State(status) => found_state = .Some((status, e.text.clone()))
             .Prompt => {}
         }
@@ -382,7 +390,7 @@ fn follow_sent(
                 return finish_follow_exit(target, turn, label, diag, code, json, move full_output)?
             }
         } else if c.snapshot().revision >= turn {
-            let page = link.history(viz.core.client.page(target.thread, .Turn, turn.value, std.i64.MAX.to_u64()))?
+            let page = link.history(viz.core.client.page(target.thread, .Turn, turn.value, std.i64.MAX.to_u64(), true))?
             let state = turn_state_from_page(page)?
             offset = emit_turn_chunks(chunks.view_of(), state.output, json, mut offset, mut full_output)?
             if state.exit_code.is_none() && has_pending_question(c, target) {

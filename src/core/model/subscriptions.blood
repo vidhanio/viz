@@ -1,25 +1,25 @@
 namespace viz.core
 
-/// Supported external connector kinds.
+/// Supported external platform kinds.
 @derive(Copy, Eq, Ord, Hash, Show, std.Json)
 @std.Json(rename_all: "snake_case")
-pub enum ConnectorKind { Discord }
+pub enum PlatformKind { Discord }
 
-pub fn ConnectorKind.as_str(k: ConnectorKind) -> str {
+pub fn PlatformKind.as_str(k: PlatformKind) -> str {
     match k {
         .Discord => "discord"
     }
 }
 
-pub fn ConnectorKind.parse(raw: str) -> ConnectorKind fails { std.Malformed } {
+pub fn PlatformKind.parse(raw: str) -> PlatformKind fails { std.Malformed } {
     match raw {
         "discord" => .Discord
         _ => fail std.Malformed { at: 0 }
     }
 }
 
-/// Returns whether `raw` is a valid connector profile slug (`[A-Za-z0-9][A-Za-z0-9_-]*`).
-pub fn is_valid_connector_profile(raw: str) -> bool {
+/// Returns whether `raw` is a valid platform profile slug (`[A-Za-z0-9][A-Za-z0-9_-]*`).
+pub fn is_valid_platform_profile(raw: str) -> bool {
     let n = raw.len()
     if n == 0u64 { return false }
     if !std.text.is_ascii_alnum(raw.byte(0u64)) { return false }
@@ -68,11 +68,11 @@ impl std.Show for DiscordReadLimitU64 {
     fn show(x: DiscordReadLimitU64, mut s: str) { std.text.push_u64(mut s, x) }
 }
 
-/// Validated connector profile slug string (`[A-Za-z0-9][A-Za-z0-9_-]*`).
-pub type ConnectorProfileStr = str where is_valid_connector_profile(self)
+/// Validated platform profile slug string (`[A-Za-z0-9][A-Za-z0-9_-]*`).
+pub type PlatformProfileStr = str where is_valid_platform_profile(self)
 
-impl std.Show for ConnectorProfileStr {
-    fn show(x: ConnectorProfileStr, mut s: str) { s.push(x) }
+impl std.Show for PlatformProfileStr {
+    fn show(x: PlatformProfileStr, mut s: str) { s.push(x) }
 }
 
 /// Validated external user identifier string.
@@ -270,67 +270,67 @@ pub fn UploadFilename.parse(raw: str) -> UploadFilename fails { std.Malformed } 
     UploadFilename { value: UploadFilenameStr(raw.clone()) }
 }
 
-/// Validated connector profile slug (non-empty ASCII `[A-Za-z0-9][A-Za-z0-9_-]*`).
+/// Validated platform profile slug (non-empty ASCII `[A-Za-z0-9][A-Za-z0-9_-]*`).
 @sealed
 @derive(Eq, Ord, Hash, Show, std.Json)
 @std.Json(transparent)
-pub struct ConnectorProfile { pub value: ConnectorProfileStr }
+pub struct PlatformProfile { pub value: PlatformProfileStr }
 
-/// Parses and validates a connector profile slug matching `[connectors.<kind>.<profile>]`.
-pub fn ConnectorProfile.parse(raw: str) -> ConnectorProfile fails { std.Malformed } {
-    if !is_valid_connector_profile(raw) { fail std.Malformed { at: 0 } }
-    ConnectorProfile { value: ConnectorProfileStr(raw.clone()) }
+/// Parses and validates a platform profile slug matching `[platforms.<kind>.<profile>]`.
+pub fn PlatformProfile.parse(raw: str) -> PlatformProfile fails { std.Malformed } {
+    if !is_valid_platform_profile(raw) { fail std.Malformed { at: 0 } }
+    PlatformProfile { value: PlatformProfileStr(raw.clone()) }
 }
 
-impl cli.Value for ConnectorProfile {
+impl cli.Value for PlatformProfile {
     fn kind() -> cli.Kind { .One }
     fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        parse_cli_value(move texts, "a valid connector profile slug (ASCII [A-Za-z0-9][A-Za-z0-9_-]*)") { t => (try ConnectorProfile.parse(t.trim())).ok() }?
+        parse_cli_value(move texts, "a valid platform profile slug (ASCII [A-Za-z0-9][A-Za-z0-9_-]*)") { t => (try PlatformProfile.parse(t.trim())).ok() }?
     }
     fn choices() -> Vec<str> { [] }
 }
 
-/// Qualified reference to a configured connector profile (`<kind>:<profile>`).
+/// Qualified reference to a configured platform profile (`<kind>:<profile>`).
 @derive(Eq, Ord, Hash, Show, std.Json)
-pub struct ConnectorRef {
-    pub kind: ConnectorKind
-    pub profile: ConnectorProfile
+pub struct PlatformRef {
+    pub kind: PlatformKind
+    pub profile: PlatformProfile
 }
 
-pub fn ConnectorRef.parse(raw: str) -> ConnectorRef fails { std.Malformed } {
+pub fn PlatformRef.parse(raw: str) -> PlatformRef fails { std.Malformed } {
     let idx = raw.find(":") catch { NotFound {} => fail std.Malformed { at: 0 } }
-    let kind = ConnectorKind.parse(raw[0..idx])?
-    let profile = ConnectorProfile.parse(raw[(idx + 1)..raw.len()].clone()) catch {
+    let kind = PlatformKind.parse(raw[0..idx])?
+    let profile = PlatformProfile.parse(raw[(idx + 1)..raw.len()].clone()) catch {
         std.Malformed { .. } => fail std.Malformed { at: idx + 1 }
     }
-    ConnectorRef { kind, profile }
+    PlatformRef { kind, profile }
 }
 
-pub fn ConnectorRef.format(r: ConnectorRef) -> str {
+pub fn PlatformRef.format(r: PlatformRef) -> str {
     "${r.kind.as_str()}:${r.profile.value}"
 }
 
-impl cli.Value for ConnectorRef {
+impl cli.Value for PlatformRef {
     fn kind() -> cli.Kind { .One }
     fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        parse_cli_value(move texts, "a connector binding <kind>:<profile> (e.g. discord:ops)") { t => (try ConnectorRef.parse(t.trim())).ok() }?
+        parse_cli_value(move texts, "a platform binding <kind>:<profile> (e.g. discord:ops)") { t => (try PlatformRef.parse(t.trim())).ok() }?
     }
     fn choices() -> Vec<str> { [] }
 }
 
-/// Atomic connector binding update patch for `Intent.UpdateBot`.
+/// Atomic platform binding update patch for `Intent.UpdateCaptain`.
 @derive(Eq, Show, std.Json)
-pub enum ConnectorBindingPatch {
+pub enum PlatformBindingPatch {
     Unchanged
-    Bind(ConnectorRef)
-    Unbind(ConnectorKind)
+    Bind(PlatformRef)
+    Unbind(PlatformKind)
     ClearAll
 }
 
-/// Live lifecycle state of a configured external connector.
+/// Live lifecycle state of a configured external platform.
 @derive(Copy, Eq, Show, std.Json)
 @std.Json(rename_all: "snake_case")
-pub enum ConnectorState {
+pub enum PlatformState {
     Disconnected
     Connecting
     Ready
@@ -338,7 +338,7 @@ pub enum ConnectorState {
     Stopped
 }
 
-pub fn ConnectorState.as_str(s: ConnectorState) -> str {
+pub fn PlatformState.as_str(s: PlatformState) -> str {
     match s {
         .Disconnected => "disconnected"
         .Connecting => "connecting"
@@ -348,13 +348,13 @@ pub fn ConnectorState.as_str(s: ConnectorState) -> str {
     }
 }
 
-/// Redacted live status for one configured connector (zero secret values).
+/// Redacted live status for one configured platform (zero secret values).
 @derive(Eq, std.Json)
-pub struct ConnectorInfo {
-    pub kind: ConnectorKind
-    pub name: ConnectorProfile
+pub struct PlatformInfo {
+    pub kind: PlatformKind
+    pub name: PlatformProfile
     pub enabled: bool
-    pub state: ConnectorState
+    pub state: PlatformState
     pub secret_present: bool
     pub unresolved_count: u64
     @std.Json(omit_empty) pub identity: Option<ExternalUserId> = .None
@@ -374,22 +374,43 @@ pub struct DiscordMessage {
     pub attachment_names: Vec<str> = []
 }
 
-/// Identity role of a thread within a project.
+/// Identity role of a thread: regular worker `Thread` or persistent orchestrating `Captain`.
 @derive(Copy, Eq, Ord, Hash, Show, std.Json)
 @std.Json(rename_all: "snake_case")
-pub enum ThreadKind { Thread, Lead, Bot }
+pub enum ThreadKind { Thread, Captain }
 
 pub fn ThreadKind.as_str(k: ThreadKind) -> str {
     match k {
         .Thread => "thread"
-        .Lead => "lead"
-        .Bot => "bot"
+        .Captain => "captain"
     }
 }
 
-/// Returns whether `k` is a persistent identity thread (project `.Lead` or `.Bot`).
-pub fn ThreadKind.is_persistent(k: ThreadKind) -> bool {
-    k is .Lead | .Bot
+/// Returns whether `k` is a `Captain` thread.
+pub fn ThreadKind.is_captain(k: ThreadKind) -> bool {
+    k == .Captain
+}
+
+/// Kind of pending notice delivered to a Captain on its next non-slash turn.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum CaptainNoticeKind { Taken, GivenBack, Said }
+
+pub fn CaptainNoticeKind.as_str(k: CaptainNoticeKind) -> str {
+    match k {
+        .Taken => "taken"
+        .GivenBack => "given_back"
+        .Said => "said"
+    }
+}
+
+pub fn CaptainNoticeKind.parse(raw: str) -> CaptainNoticeKind fails { std.Malformed } {
+    match raw {
+        "taken" => .Taken
+        "given_back" => .GivenBack
+        "said" => .Said
+        _ => fail std.Malformed { at: 0 }
+    }
 }
 
 /// Monotonic counter incremented each time a thread/bot's active context is wiped.

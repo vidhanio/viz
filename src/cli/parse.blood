@@ -157,7 +157,7 @@ priv fn validate_cli(s: cli.Spec, cmd: cli.CmdId, move decoded: Cli, caller: Cal
                 .ServerLogs { thread, limit: if limit is .Some(n) { n.value } else { DEFAULT_SERVER_LOG_LINES }, json }
             }
             .Validate { config } => { check_local_only(s, cmd, machine)?; .ServerValidate { config, json } }
-            .Connectors => .Client { machine, action: .Server { action: .Connectors }, json }
+            .Platforms => .Client { machine, action: .Server { action: .Platforms }, json }
         }
         .Machines => { check_local_only(s, cmd, machine)?; .Federated { command: .Machines, json } }
         .Completions { shell } => {
@@ -208,9 +208,9 @@ priv fn validate_cli(s: cli.Spec, cmd: cli.CmdId, move decoded: Cli, caller: Cal
             }
             .Client { machine, action: .Answer { choose, field, accept, decline, thread, question }, json }
         }
-        .Show { mode, limit, thread } => {
+        .Show { mode, limit, activity, thread } => {
             let resolved = resolve_required_thread(s, cmd, move thread, eff_caller, "missing THREAD (or set VIZ_THREAD)")?
-            .Client { machine, action: .Show { mode, limit, thread: .Some(resolved) }, json }
+            .Client { machine, action: .Show { mode, limit, activity, thread: .Some(resolved) }, json }
         }
         .Search { thread, project, before, limit, all_machines, term } => {
             if term.is_empty() { refuse(s, cmd, "TERM must be non-empty")? }
@@ -283,18 +283,22 @@ priv fn validate_cli(s: cli.Spec, cmd: cli.CmdId, move decoded: Cli, caller: Cal
             }
             .Client { machine, action: .Timer { action }, json }
         }
-        .Bot { action } => {
+        .Captain { action } => {
             match action {
-                .Create { instructions, .. } => if instructions is .Some(i) && i.contains("\0") { refuse(s, cmd, "--instructions must not contain NUL bytes")? }
-                .Set { instructions, connector, no_connector, .. } => {
-                    if instructions.is_none() && connector.is_none() && no_connector.is_none() {
-                        refuse(s, cmd, "expected at least one of --instructions, --connector, or --no-connector")?
+                .Create { instructions, crew_instructions, .. } => {
+                    if instructions is .Some(i) && i.contains("\0") { refuse(s, cmd, "--instructions must not contain NUL bytes")? }
+                    if crew_instructions is .Some(ci) && ci.contains("\0") { refuse(s, cmd, "--crew-instructions must not contain NUL bytes")? }
+                }
+                .Set { instructions, crew_instructions, platform, no_platform, .. } => {
+                    if instructions.is_none() && crew_instructions.is_none() && platform.is_none() && no_platform.is_none() {
+                        refuse(s, cmd, "expected at least one of --instructions, --crew-instructions, --platform, or --no-platform")?
                     }
                     if instructions is .Some(i) && i.contains("\0") { refuse(s, cmd, "--instructions must not contain NUL bytes")? }
+                    if crew_instructions is .Some(ci) && ci.contains("\0") { refuse(s, cmd, "--crew-instructions must not contain NUL bytes")? }
                 }
-                .Pause { .. } | .Resume { .. } | .Wipe { .. } => {}
+                .Pause { .. } | .Resume { .. } | .Wipe { .. } | .Settle { .. } | .TakeOver { .. } | .GiveBack { .. } => {}
             }
-            .Client { machine, action: .Bot { action }, json }
+            .Client { machine, action: .Captain { action }, json }
         }
         .Watch { action } => match move action {
             .Add { mode, from, targets } => {

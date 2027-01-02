@@ -228,6 +228,20 @@ pub fn CatalogTarget.to_scope(t: CatalogTarget) -> Scope {
     }
 }
 
+/// Origin actor that initiated a turn or queued prompt.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum TurnOrigin { User, Agent, System, Timer }
+
+pub fn TurnOrigin.as_str(o: TurnOrigin) -> str {
+    match o {
+        .User => "user"
+        .Agent => "agent"
+        .System => "system"
+        .Timer => "timer"
+    }
+}
+
 @derive(Eq, std.Json)
 pub enum Intent {
     NewProject { name: str, cwd: str }
@@ -238,7 +252,14 @@ pub enum Intent {
         cwd: Option<str> = .None
         selection: Option<AgentSelection> = .None
     }
-    CreateBot { project: Option<Project> = .None, title: str, cwd: Option<str> = .None, instructions: str, connectors: Vec<ConnectorRef> = [] }
+    CreateCaptain {
+        project: Option<Project> = .None
+        title: Label
+        cwd: Option<str> = .None
+        instructions: str = ""
+        crew_instructions: str = ""
+        platforms: Vec<PlatformRef> = []
+    }
     Rename { target: CatalogTarget, name: str }
     MoveProject { project: Project, cwd: str }
     MoveThread { thread: Thread, cwd: Option<str> }
@@ -246,8 +267,8 @@ pub enum Intent {
     Restore(Thread)
     Delete { target: CatalogTarget, seen: Revision }
     Select { thread: Thread, selection: AgentSelection }
-    Send { thread: Thread, prompt: str, attachments: Vec<AttachmentSlot> = [] }
-    Queue { thread: Thread, prompt: str, attachments: Vec<AttachmentSlot> = [] }
+    Send { thread: Thread, prompt: str, attachments: Vec<AttachmentSlot> = [], origin: TurnOrigin = .User }
+    Queue { thread: Thread, prompt: str, attachments: Vec<AttachmentSlot> = [], origin: TurnOrigin = .User }
     TakeBack { thread: Thread, id: Option<QueueId> = .None }
     Promote { thread: Thread, id: Option<QueueId> = .None }
     EditQueue { thread: Thread, id: QueueId, prompt: str, attachments: Vec<AttachmentSlot> = [] }
@@ -259,7 +280,21 @@ pub enum Intent {
     SetRepeatingTimer { thread: Thread, name: ScheduleName, cron: str, tz: str, prompt: str }
     CancelTimer { thread: Thread, id: TimerId }
     CancelNamedTimer { thread: Thread, name: ScheduleName }
-    UpdateBot { thread: Thread, instructions: Option<str> = .None, connector: ConnectorBindingPatch = .Unchanged }
+    UpdateCaptain {
+        thread: Thread
+        instructions: Option<str> = .None
+        crew_instructions: Option<str> = .None
+        platform: PlatformBindingPatch = .Unchanged
+    }
+    SetStatusText { thread: Thread, status: Option<StatusText> = .None }
+    SettleThread { thread: Thread, settled: bool }
+    ReparentThread { thread: Thread, parent: Option<Thread> = .None, by_captain: bool = false }
+    CaptainMessage {
+        thread: Thread
+        message: str
+        platform: Option<PlatformRef> = .None
+        question: Option<CaptainAskSpec> = .None
+    }
     Pause(Thread)
     Resume(Thread)
     Wipe(Thread)
@@ -322,6 +357,7 @@ pub struct Reply {
     pub disposition: Option<SubmissionDisposition> = .None
     pub taken: Vec<TakenBackItem> = []
     pub halted: Vec<HaltedGroup> = []
+    @std.Json(omit_empty) pub unread_user: Option<str> = .None
     pub result: Decision
 }
 
@@ -349,6 +385,8 @@ pub struct Turn {
     pub id: Operation
     pub prompt: str
     pub attachments: Vec<AttachmentSlot> = []
+    pub origin: TurnOrigin = .User
+    pub quiet: bool = false
     pub revision: Revision
     pub accepted_at: Timestamp
 }

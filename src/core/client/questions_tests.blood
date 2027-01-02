@@ -167,7 +167,7 @@ test "P1-8: Client.observe reconciles pending_answers without dropping outstandi
     let c = Client.new(viz.core.SessionId { value: 5 }, viz.core.Machine { value: 1 })
 
     let initial_cat = viz.core.Catalog {
-        projects: [viz.core.Workspace { id: viz.core.Project { value: 1 }, name: "local", cwd: "/work" }]
+        projects: [viz.core.Workspace { id: viz.core.Project { value: 1 }, name: "local", cwd: "/work", captain: viz.core.Thread { value: 1 } }]
         threads: [
             viz.core.Conversation { target: t1, title: "T1" }
             viz.core.Conversation { target: t2, title: "T2" }
@@ -235,7 +235,7 @@ test "P1-8: Client.observe reconciles pending_answers without dropping outstandi
         [viz.core.Delta.Catalog {
             revision: viz.core.Revision { value: 3 }
             catalog: viz.core.Catalog {
-                projects: [viz.core.Workspace { id: viz.core.Project { value: 1 }, name: "local", cwd: "/work" }]
+                projects: [viz.core.Workspace { id: viz.core.Project { value: 1 }, name: "local", cwd: "/work", captain: viz.core.Thread { value: 1 } }]
                 threads: [viz.core.Conversation { target: t1, title: "T1" }]
             }
         }],

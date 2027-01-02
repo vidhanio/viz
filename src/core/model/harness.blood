@@ -19,6 +19,18 @@ impl std.Show for LabelStr {
     fn show(x: LabelStr, mut s: str) { s.push(x) }
 }
 
+/// Validated non-empty trimmed label without ASCII control bytes.
+@sealed
+@derive(Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct Label { pub value: LabelStr }
+
+pub fn Label.parse(raw: str) -> Label fails { std.Malformed } {
+    let trimmed = raw.trim()
+    if !is_valid_label(trimmed) { fail std.Malformed { at: 0 } }
+    Label { value: LabelStr(trimmed.clone()) }
+}
+
 @sealed
 @derive(Eq, Ord, Hash, Show, std.Json)
 @std.Json(transparent)

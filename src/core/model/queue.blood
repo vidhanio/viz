@@ -49,6 +49,7 @@ pub struct QueueItem {
     pub attachments: Vec<AttachmentSlot> = []
     pub mode: QueueIntent
     pub state: DeliveryState = .Waiting
+    pub origin: TurnOrigin = .User
     pub note: str = ""
     pub accepted_at: Timestamp
 }

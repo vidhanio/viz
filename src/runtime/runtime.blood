@@ -130,11 +130,32 @@ pub fn Runtime.events_since(r: Runtime, since: viz.core.SyncSeq) -> Option<(viz.
     r.store.events_since(since)
 }
 
-pub fn Runtime.find_thread_for_connector(
+pub fn Runtime.find_thread_for_platform(
     r: Runtime,
-    binding: viz.core.ConnectorRef,
+    binding: viz.core.PlatformRef,
 ) -> Option<(viz.core.Target, bool)> needs { sql.Db } {
-    (try r.store.find_thread_for_connector(binding)).ok().unwrap_or(.None)
+    (try r.store.find_thread_for_platform(binding)).ok().unwrap_or(.None)
+}
+
+pub fn Runtime.subtree_questions(
+    r: Runtime,
+    target: viz.core.Target,
+) -> Vec<viz.core.PendingQuestion> needs { sql.Db } fails { Error } {
+    r.store.subtree_questions(target) catch { _ => fail Error.Storage }
+}
+
+pub fn Runtime.take_untold_captain_notices(
+    mut r: Runtime,
+    captain: viz.core.Thread,
+) -> Vec<CaptainNotice> needs { sql.Db } fails { Error } {
+    r.store.take_untold_captain_notices(captain) catch { _ => fail Error.Storage }
+}
+
+pub fn Runtime.tick_captain_moves(
+    mut r: Runtime,
+    now: viz.core.Timestamp,
+) -> Vec<viz.core.Target> needs { sql.Db } fails { Error } {
+    r.store.tick_captain_moves(now) catch { _ => fail Error.Storage }
 }
 
 priv fn compute_repeating_due(
@@ -396,7 +417,7 @@ priv fn valid_directory(cmd: viz.core.Command) -> bool needs { std.sys.Fs } {
         .StartThread { cwd: .Some(cwd), .. } => cwd.clone()
         .MoveProject { cwd, .. } => cwd.clone()
         .MoveThread { cwd: .Some(cwd), .. } => cwd.clone()
-        .CreateBot { cwd: .Some(cwd), .. } => cwd.clone()
+        .CreateCaptain { cwd: .Some(cwd), .. } => cwd.clone()
         _ => return true
     }
     if path.is_empty() { return true }

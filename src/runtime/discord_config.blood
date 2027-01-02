@@ -1,11 +1,11 @@
-/// Parse-don't-validate TOML loader for `[connectors.discord.<name>]`.
+/// Parse-don't-validate TOML loader for `[platforms.discord.<name>]`.
 ///
 /// Stores only `SecretRef` environment variable names (never raw credentials), rejecting any raw
 /// `token =` field with a clear security error, and validating snowflake IDs and access rules.
 namespace viz.runtime
 
 /// Named reference to an external secret (an environment variable name).
-/// Connector configuration stores only this reference name, never the raw credential.
+/// Platform configuration stores only this reference name, never the raw credential.
 @sealed
 @derive(Eq, Ord, Hash, Show)
 pub struct SecretRef {
@@ -13,7 +13,7 @@ pub struct SecretRef {
 }
 
 /// Parses and validates an ASCII environment variable reference (`[A-Za-z_][A-Za-z0-9_]*`).
-pub fn SecretRef.parse(raw: str, section: str = "connectors.discord") -> SecretRef fails { ConfigError } {
+pub fn SecretRef.parse(raw: str, section: str = "platforms.discord") -> SecretRef fails { ConfigError } {
     if raw.is_empty() {
         fail .InvalidField { section: section.clone(), field: "token_env", detail: "secret reference must be non-empty" }
     }
@@ -109,7 +109,7 @@ pub fn sanitize_discord_display_name(raw: str) -> str {
     out
 }
 
-/// Validated `[connectors.discord.<name>]` configuration parsed from TOML.
+/// Validated `[platforms.discord.<name>]` configuration parsed from TOML.
 /// Stores only `token_env: SecretRef` (never a raw bot token).
 @derive(Eq, Show)
 pub struct DiscordTomlConfig {
@@ -133,15 +133,15 @@ pub fn DiscordTomlConfig.to_access_policy(c: DiscordTomlConfig) -> DiscordAccess
     DiscordAccessPolicy { owners, allowed_users, allowed_channels, allow_dm: c.allow_dm }
 }
 
-/// Parses all `[connectors.discord.<name>]` sections from a pre-parsed `toml.Value` root table.
-/// Supports optional global `[connectors.discord]` `owners` inherited by every profile
+/// Parses all `[platforms.discord.<name>]` sections from a pre-parsed `toml.Value` root table.
+/// Supports optional global `[platforms.discord]` `owners` inherited by every profile
 /// (merging and deduping `owners`).
 fn parse_discord_configs_value(root: toml.Value) -> Vec<DiscordTomlConfig> fails { ConfigError } {
-    let .Some(connectors_val) = root.get("connectors") else { return [] }
-    let conn_entries = toml_expect_table(connectors_val, "connectors", "connectors")?
-    toml_check_allowed_keys(conn_entries, "connectors", ["discord"])?
-    let .Some(discord_val) = connectors_val.get("discord") else { return [] }
-    let section = "connectors.discord"
+    let .Some(platforms_val) = root.get("platforms") else { return [] }
+    let plat_entries = toml_expect_table(platforms_val, "platforms", "platforms")?
+    toml_check_allowed_keys(plat_entries, "platforms", ["discord"])?
+    let .Some(discord_val) = platforms_val.get("discord") else { return [] }
+    let section = "platforms.discord"
     let entries = toml_expect_table(discord_val, section, section)?
 
     let global_owners: Vec<discord.UserId> = []
@@ -162,16 +162,16 @@ fn parse_discord_configs_value(root: toml.Value) -> Vec<DiscordTomlConfig> fails
     for entry in entries {
         if entry.key == "owners" { continue }
         let slug = entry.key
-        if !viz.core.is_valid_connector_profile(slug) {
+        if !viz.core.is_valid_platform_profile(slug) {
             fail .InvalidField {
                 section,
                 field: slug.clone(),
-                detail: "connector name must be non-empty ASCII slug characters ([A-Za-z0-9][A-Za-z0-9_-]*)",
+                detail: "platform profile name must be non-empty ASCII slug characters ([A-Za-z0-9][A-Za-z0-9_-]*)",
             }
         }
-        let child_section = "connectors.discord.$slug"
+        let child_section = "platforms.discord.$slug"
         let fields = toml_expect_table(entry.value, child_section, child_section)?
-        configs.push(parse_connector_table(slug, child_section, fields, global_owners)?)
+        configs.push(parse_platform_table(slug, child_section, fields, global_owners)?)
     }
     configs
 }
@@ -217,7 +217,7 @@ priv fn parse_snowflakes(section: str, field: str, val: toml.Value) -> Vec<disco
     out
 }
 
-priv fn parse_connector_table(
+priv fn parse_platform_table(
     name: str,
     section: str,
     fields: [toml.Entry],

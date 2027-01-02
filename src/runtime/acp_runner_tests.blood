@@ -130,7 +130,7 @@ priv fn launch_dummy_usage_runner(cwd: str) -> AcpRunner needs { AcpTransport, s
         cwd: cwd.clone(), program: "sh", args: ["-c", "sleep 30"], env: [],
         harness_name: "alpha", model_name: .None, effort_name: .None,
         effective_selection: viz.core.AgentSelection { harness: (try viz.core.HarnessName.parse("alpha")).ok() },
-        instructions: "", pinned: .None,
+        pinned: .None,
     }
     AcpRunner.launch(job, viz.core.SessionGen { value: 1 }, acp.Version.V2, .None, AcpRoutingEnv {})?
 }

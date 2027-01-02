@@ -54,9 +54,9 @@ default_effort = "medium"
             assert(!refused.timed_out && refused.status == .Code { code: 6 })
             assert(!refused.stderr.is_empty())
 
-            // 5. Bot instructions delivered on first turn AND refreshed immediately on `viz bot set --instructions`.
+            // 5. Captain instructions delivered on first turn AND refreshed immediately on `viz captain set --instructions`.
             let bot_created = proc_cli(cfg, [
-                "bot", "create", "OpsBot",
+                "captain", "create", "OpsCaptain",
                 "--dir", cfg.root.clone(),
                 "--instructions", "Rule Alpha",
                 "--json",
@@ -65,30 +65,30 @@ default_effort = "medium"
             assert(bot_cur.field("project")?.decode<Option<u64>>()?.is_none())
             let bot_tid = bot_cur.field("thread")?.as_u64()?
             let bot_reply1 = proc_cli(cfg, ["send", "$bot_tid", "check status"])?
-            assert(bot_reply1.starts_with("started ## Instructions\nRule Alpha\n\n"))
-            assert(bot_reply1.contains("check status"))
+            assert(bot_reply1.contains("# Captain Operating Brief") && bot_reply1.contains("## Captain Instructions\nRule Alpha") && bot_reply1.contains("check status"))
+            let _ = proc_cli(cfg, ["wait", "$bot_tid", "--brief", "--timeout", "10s"])?
 
-            let _ = proc_cli(cfg, ["bot", "set", "$bot_tid", "--instructions", "Rule Beta", "--json"])?
+            let _ = proc_cli(cfg, ["captain", "set", "$bot_tid", "--instructions", "Rule Beta", "--json"])?
             let bot_reply2 = proc_cli(cfg, ["send", "$bot_tid", "check again"])?
-            assert(bot_reply2.starts_with("started ## Instructions\nRule Beta\n\n"))
-            assert(bot_reply2.contains("check again"))
+            assert(bot_reply2.contains("## Captain Instructions\nRule Beta") && bot_reply2.contains("check again"))
+            let _ = proc_cli(cfg, ["wait", "$bot_tid", "--brief", "--timeout", "10s"])?
 
-            // 6. Project lead instructions delivered on fresh session AND refreshed on `viz bot set --instructions`.
-            let proj_dir = std.path.join(cfg.root, "lead-proj")
+            // 6. Project captain instructions delivered on fresh session AND refreshed on `viz captain set --instructions`.
+            let proj_dir = std.path.join(cfg.root, "captain-proj")
             std.sys.Fs.make_dir_all(proj_dir)?
-            let proj_created = proc_cli(cfg, ["project", "create", "LeadProj", "--dir", proj_dir, "--json"])?
+            let proj_created = proc_cli(cfg, ["project", "create", "CaptainProj", "--dir", proj_dir, "--json"])?
             let proj_cur = std.json.Cursor.new(proj_created)
             assert(proj_cur.field("id")?.as_u64()? == 1)
-            let lead_tid = proj_cur.field("lead")?.as_u64()?
-            let _ = proc_cli(cfg, ["bot", "set", "$lead_tid", "--instructions", "Lead Rule One", "--json"])?
+            let lead_tid = proj_cur.field("captain")?.as_u64()?
+            let _ = proc_cli(cfg, ["captain", "set", "$lead_tid", "--instructions", "Captain Rule One", "--json"])?
             let lead_reply1 = proc_cli(cfg, ["send", "$lead_tid", "status report"])?
-            assert(lead_reply1.starts_with("started ## Instructions\nLead Rule One\n\n"))
-            assert(lead_reply1.contains("status report"))
+            assert(lead_reply1.contains("# Captain Operating Brief") && lead_reply1.contains("## Captain Instructions\nCaptain Rule One") && lead_reply1.contains("status report"))
+            let _ = proc_cli(cfg, ["wait", "$lead_tid", "--brief", "--timeout", "10s"])?
 
-            let _ = proc_cli(cfg, ["bot", "set", "$lead_tid", "--instructions", "Lead Rule Two", "--json"])?
+            let _ = proc_cli(cfg, ["captain", "set", "$lead_tid", "--instructions", "Captain Rule Two", "--json"])?
             let lead_reply2 = proc_cli(cfg, ["send", "$lead_tid", "next report"])?
-            assert(lead_reply2.starts_with("started ## Instructions\nLead Rule Two\n\n"))
-            assert(lead_reply2.contains("next report"))
+            assert(lead_reply2.contains("## Captain Instructions\nCaptain Rule Two") && lead_reply2.contains("next report"))
+            let _ = proc_cli(cfg, ["wait", "$lead_tid", "--brief", "--timeout", "10s"])?
 
             server
         }

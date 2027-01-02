@@ -82,7 +82,7 @@ priv fn execute(
         .Some(rem) => { let _ = link.connect(mut client, rem)? }
         .None => { let _ = link.connect(mut client)? }
     }
-    if !(action is .Blob { .. } | .Server { action: .Connectors } | .Discord { .. }) {
+    if !(action is .Blob { .. } | .Server { action: .Platforms } | .Discord { .. }) {
         match wait_deadline_remaining(deadline) {
             .Some(0u64) => fail .Transport(.TimedOut)
             .Some(rem) => link.sync_snapshot(mut client, rem)?
@@ -137,9 +137,9 @@ priv fn execute(
             let scope = if tree { StopScope.Tree } else { StopScope.Thread }
             write_stop_output(client, t, scope, cmd.id, json)?
         }
-        .Show { thread, mode, limit } => {
+        .Show { thread, mode, limit, activity } => {
             let .Some(resolved) = thread else { fail NotFound {} }
-            show_command(resolved, mode, limit, json, mut link, mut client)?
+            show_command(resolved, mode, limit, activity, if json { .Json } else { .Plain }, mut link, mut client)?
         }
         .Search { term, thread, project, before, limit, .. } => {
             let scope: TargetScope = if thread is .Some(k) { .Thread(k) } else if project is .Some(k) { .Project(k) } else { .All }
@@ -154,7 +154,7 @@ priv fn execute(
         .Project { action: p } => project_command(p, json, mut link, mut client, machine)?
         .Thread { action: th } => thread_command(th, json, mut link, mut client, machine)?
         .Timer { action: tm } => timer_command(tm, json, mut link, mut client)?
-        .Bot { action: b } => bot_command(b, json, mut link, mut client)?
+        .Captain { action: cap } => captain_command(cap, json, mut link, mut client)?
         .Watch { action: w } => watch_command(w, json, mut link, mut client)?
         .Wait { targets, mode, brief, .. } => {
             let wait_mode: WaitMode = mode ?? .All
@@ -165,7 +165,7 @@ priv fn execute(
             message_command(resolved_from, to, text, json, mut link, mut client)?
         }
         .Blob { action: bl } => return blob_command(bl, json, mut link)?
-        .Server { action: .Connectors } => connectors_command(json, mut link)?
+        .Server { action: .Platforms } => platforms_command(json, mut link)?
         .Server { .. } | .Machines | .Completions { .. } => fail .Denied(.Invalid)
     }
     EXIT_OK
@@ -227,7 +227,7 @@ priv fn report_connection_failure(
                 .Busy => "work is still pending, stop it or wait for completion"
                 .Archived => "restore this conversation before sending"
                 .HasChildren => "delete child conversations first"
-                .AlreadyCreated => "this ID or connector binding is already in use"
+                .AlreadyCreated => "this ID or platform binding is already in use"
                 .Invalid => "check name, directory, parent, lifecycle state or deletion preview"
                 .NotRunning => "no matching running turn or waiting queued prompt (it may have already started)"
                 _ => std.text.show(reason)
@@ -235,8 +235,8 @@ priv fn report_connection_failure(
             std.sys.Stdio.eprintln("request refused — $explanation")
             EXIT_REFUSED
         }
-        .Blob(_) | .Connector { .. } => {
-            std.sys.Stdio.eprintln("request refused, check thread, turn, blob or connector")
+        .Blob(_) | .Platform { .. } => {
+            std.sys.Stdio.eprintln("request refused, check thread, turn, blob or platform")
             EXIT_REFUSED
         }
     }
@@ -289,7 +289,7 @@ priv fn run_on_peer(
         viz.runtime.ClientFailure.Transport(err) => report_connection_failure(.Transport(err), link.recent_stderr(), machine)
         viz.runtime.ClientFailure.Denied(reason) => report_connection_failure(.Denied(reason), link.recent_stderr(), machine)
         viz.runtime.ClientFailure.Blob(err) => report_connection_failure(.Blob(err), link.recent_stderr(), machine)
-        viz.runtime.ClientFailure.Connector { kind, message } => report_connection_failure(.Connector { kind, message }, link.recent_stderr(), machine)
+        viz.runtime.ClientFailure.Platform { kind, message } => report_connection_failure(.Platform { kind, message }, link.recent_stderr(), machine)
         _ => ?
     }
 }
@@ -469,7 +469,7 @@ fn AllocatedWorktreeRun.finish_admitted(
         viz.runtime.ClientFailure.Transport(err) => report_connection_failure(.Transport(err), link.recent_stderr(), .None)
         viz.runtime.ClientFailure.Denied(reason) => report_connection_failure(.Denied(reason), link.recent_stderr(), .None)
         viz.runtime.ClientFailure.Blob(err) => report_connection_failure(.Blob(err), link.recent_stderr(), .None)
-        viz.runtime.ClientFailure.Connector { kind, message } => report_connection_failure(.Connector { kind, message }, link.recent_stderr(), .None)
+        viz.runtime.ClientFailure.Platform { kind, message } => report_connection_failure(.Platform { kind, message }, link.recent_stderr(), .None)
         _ => ?
     }
 }

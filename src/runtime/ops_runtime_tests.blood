@@ -222,7 +222,7 @@ test "Runtime.drive isolates worker usage persistence failures without aborting 
                     cwd: cwd.clone(), program: "sh", args: ["-c", "sleep 30"], env: [], harness_name: "alpha",
                     model_name: .None, effort_name: .None,
                     effective_selection: viz.core.AgentSelection { harness: .Some(h.clone()) },
-                    instructions: "", pinned: .Some(.V2),
+                    pinned: .Some(.V2),
                 }
             }
             let acp_state = ProcessAcpState.new()

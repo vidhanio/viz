@@ -43,8 +43,19 @@ priv struct AnswerResultJson {
 }
 
 priv fn collect_questions(c: viz.core.client.Client, target: Option<viz.core.Target>, machine: Option<viz.core.MachineName> = .None) -> Vec<QuestionJson> {
+    let raw: Vec<viz.core.PendingQuestion> = match target {
+        .Some(t) => {
+            let is_cap = for conv in c.snapshot().catalog.threads {
+                if conv.target == t { break conv.kind.is_captain() }
+            } else {
+                false
+            }
+            if is_cap { c.subtree_questions(t) } else { c.pending_questions(.Some(t)) }
+        }
+        .None => c.pending_questions(.None)
+    }
     let items: Vec<QuestionJson> = []
-    for q in c.pending_questions(target) {
+    for q in raw {
         let (title, _) = thread_meta(c, q.target)
         let cmds = viz.core.format_answer_commands(q, machine)
         let primary = if cmds.is_empty() { "" } else { cmds[0].clone() }
@@ -85,12 +96,16 @@ priv fn format_question_stderr(item: QuestionJson) -> str {
         .Url { message, url } => {
             "question #${q.id.value} pending on thread ${q.target.thread.value} (url): $message\nurl: $url\n$ans_block"
         }
+        .CaptainAsk { text, choices } => {
+            let choice_line = if choices.is_empty() { "" } else { "\nchoices: ${std.text.join(choices, ", ")}" }
+            "question #${q.id.value} pending on thread ${q.target.thread.value} (captain): $text$choice_line\n$ans_block"
+        }
     }
 }
 
 fn has_pending_question(c: viz.core.client.Client, target: viz.core.Target) -> bool {
     for q in c.snapshot().questions {
-        if q.target == target {
+        if q.target == target && q.blocking {
             return true
         }
     }
@@ -130,6 +145,7 @@ priv fn write_questions_human(items: [QuestionJson]) needs { std.sys.Stdio } fai
             .Permission { title, .. } => ("permission", title.clone(), "")
             .Form { message, schema_summary } => ("form", message.clone(), schema_summary.clone())
             .Url { message, url } => ("url", message.clone(), url.clone())
+            .CaptainAsk { text, choices } => ("captain", text.clone(), std.text.join(choices, ", "))
         }
         out.write_str("#${q.id.value}  thread ${q.target.thread.value} (${item.title})  [$kind_str]  $prompt\n")?
         if !detail.is_empty() {

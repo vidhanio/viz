@@ -156,7 +156,7 @@ priv fn probe_query(
             .Partitioned(if reason.is_empty() { "search read failed" } else { reason })
         }
         .Err(.Denied(reason)) => .Online(.Refused("search request refused on '${machine_name.value}': ${std.text.show(reason)}"))
-        .Err(.Blob(_) | .Connector { .. }) => .Online(.Refused("search request refused on '${machine_name.value}'"))
+        .Err(.Blob(_) | .Platform { .. }) => .Online(.Refused("search request refused on '${machine_name.value}'"))
     }
 }
 
@@ -166,7 +166,7 @@ priv fn map_probe_failure(err: viz.runtime.ClientFailure, stderr: str, label: st
         .Transport(e) => .Partitioned(peer_reason(e, stderr))
         .Denied(reason) => .Partitioned("$label refused: ${std.text.show(reason)}")
         .Blob(e) => .Partitioned("$label error: ${std.text.show(e)}")
-        .Connector { message, .. } => .Partitioned(message.clone())
+        .Platform { message, .. } => .Partitioned(message.clone())
     }
 }
 
@@ -456,6 +456,19 @@ priv fn write_federated_list(
     for t in threads {
         let mid = t.machine_id ?? 0u64
         let conv = t.conversation
+        let needs_attention = if conv.kind.is_captain() {
+            if fed.peer_snapshot(viz.core.Machine { value: mid }) is .Some(snap) {
+                let sub = snap.catalog.subtree(.Thread(conv.target.thread))
+                let allowed = Set.new<viz.core.Target>()
+                for st in sub { let _ = allowed.insert(st) }
+                let sub_qs = snap.questions.filter { q => allowed.contains(q.target) }
+                conv.needs_attention(sub_qs.view_of())
+            } else {
+                false
+            }
+        } else {
+            false
+        }
         rows.push(ThreadRowView {
             machine_prefix: t.machine.clone(),
             machine_id: t.machine_id,
@@ -464,7 +477,9 @@ priv fn write_federated_list(
             parent: if conv.parent is .Some(p) { .Some(p.value) } else { .None },
             title: conv.title.clone(),
             kind: conv.kind,
-            connectors: conv.connectors.clone(),
+            status_text: conv.status_text.clone(),
+            needs_attention,
+            platforms: conv.platforms.clone(),
             paused: conv.paused,
             archived: conv.archived,
             cwd: conv.cwd.clone() ?? "",
@@ -483,11 +498,9 @@ priv fn write_federated_projects(
 ) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let projects: Vec<Project> = []
     for fp in fed.visible_projects() {
-        let lead = fed.peer_project_lead(fp.machine, fp.workspace.id.value)
         let mname: str = fp.machine_name.value
         projects.push(build_project_record(
             fp.workspace,
-            lead,
             .Some((mname.clone(), fp.machine.value, fp.is_local)),
         ))
     }

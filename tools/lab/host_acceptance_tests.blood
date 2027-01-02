@@ -208,9 +208,9 @@ token_env = "VIZ_API_TOKEN"
                 let proj_json = proc_cli(cfg1, ["project", "create", "Core", "--dir", repo1.clone(), "--json"])?
                 let pj = std.json.Cursor.new(proj_json)
                 core_proj_id = pj.field("id")?.as_u64()?
-                lead_id = pj.field("lead")?.as_u64()?
+                lead_id = pj.field("captain")?.as_u64()?
                 assert(core_proj_id == 1u64 && lead_id == 1u64)
-                let _ = proc_cli(cfg1, ["bot", "pause", "$lead_id", "--json"])?
+                let _ = proc_cli(cfg1, ["captain", "pause", "$lead_id", "--json"])?
 
                 // 2. Delegate child on Server 1 under Project Lead with linked worktree + attachment + detach.
                 let local_run_json = proc_cli(cfg1, [
@@ -267,7 +267,7 @@ token_env = "VIZ_API_TOKEN"
 
                 // Lead remained suppressed while paused (0 prompts), then resume before child completes.
                 assert(acc_count_prompts(cfg1, ["show", "$lead_id", "--json"])? == 0u64)
-                let _ = proc_cli(cfg1, ["bot", "resume", "$lead_id", "--json"])?
+                let _ = proc_cli(cfg1, ["captain", "resume", "$lead_id", "--json"])?
 
                 // Register durable watch on Server 2 after question is pending so watch fires on completion.
                 let _ = proc_cli(cfg1, [
@@ -334,7 +334,7 @@ token_env = "VIZ_API_TOKEN"
                 let proj_after = proc_cli(cfg1, ["project", "show", "Core", "--json"])?
                 let paj = std.json.Cursor.new(proj_after)
                 assert(paj.field("id")?.as_u64()? == core_proj_id)
-                assert(paj.field("lead")?.as_u64()? == lead_id)
+                assert(paj.field("captain")?.as_u64()? == lead_id)
 
                 let local_t_after = proc_cli(cfg1, ["thread", "show", "$local_child_id", "--json"])?
                 let lta = std.json.Cursor.new(local_t_after)
@@ -458,10 +458,10 @@ test "Phase 3a Scenario 2: persistent SQLite timer + paused bot + LocalDiscordTr
     let cfg_toml = """
 harness = "/bin/agent"
 
-[connectors.discord]
+[platforms.discord]
 owners = ["200"]
 
-[connectors.discord.ops]
+[platforms.discord.ops]
 token_env = "OPS_DISCORD_TOKEN"
 allowed_channels = ["300"]
 """
@@ -507,20 +507,20 @@ allowed_channels = ["300"]
                     let r = viz.runtime.Runtime.open(lock, state_dir, machine)?
 
                     let ops = viz.runtime.ServerOps.from_file(state_dir, cfg_path, viz.runtime.SystemdBridge.disabled())?
-                    let connectors = viz.runtime.ConnectorHub.new(ops.config, r.blobs_clone(), drt_fast_buckets())
-                    defer viz.runtime.ConnectorHub.close(move connectors)
+                    let connectors = viz.runtime.PlatformHub.new(ops.config, r.blobs_clone(), drt_fast_buckets())
+                    defer viz.runtime.PlatformHub.close(move connectors)
 
                     // 1. Create persistent bot bound 1:1 to Discord profile "ops".
-                    let ops_ref = viz.core.ConnectorRef.parse("discord:ops")?
+                    let ops_ref = viz.core.PlatformRef.parse("discord:ops")?
                     let create_reply = r.submit_internal(
                         acc_cmd(
                             1u64,
-                            .CreateBot {
+                            .CreateCaptain {
                                 project: .None,
-                                title: "Ops Bot",
+                                title: viz.core.Label.parse("Ops Captain")?,
                                 cwd: .None,
                                 instructions: "Handle ops alerts",
-                                connectors: [ops_ref.clone()],
+                                platforms: [ops_ref.clone()],
                             },
                         ),
                         t0,
@@ -534,7 +534,7 @@ allowed_channels = ["300"]
                     assert(connectors.step(mut r, ops, now_ns, t0)?)
                     now_ns += 50u64 * ACC_MS
                     let _ = connectors.step(mut r, ops, now_ns, t0)?
-                    let infos = connectors.connector_infos(r.catalog()?)
+                    let infos = connectors.platform_infos(r.catalog()?)
                     assert(infos.len() == 1u64 && infos[0].kind == .Discord && infos[0].state == .Ready && infos[0].bound_thread == .Some(bot_target))
 
                     // 2. Attach one-shot reminder timer AND named repeating cron schedule, then pause bot.
@@ -553,7 +553,7 @@ allowed_channels = ["300"]
                         t0,
                     )?.result is .Accepted(_))
                     assert(r.submit_internal(acc_cmd(4u64, .Pause(bot_target.thread)), t0)?.result is .Accepted(_))
-                    assert(r.find_thread_for_connector(ops_ref) == .Some((bot_target, true)))
+                    assert(r.find_thread_for_platform(ops_ref) == .Some((bot_target, true)))
 
                     // 3. Advance explicit time past the one-shot deadline while paused:
                     //    tick_timers returns empty AND zero firings recorded.
@@ -615,15 +615,15 @@ allowed_channels = ["300"]
                     let r = viz.runtime.Runtime.open(lock, state_dir, machine)?
 
                     let ops = viz.runtime.ServerOps.from_file(state_dir, cfg_path, viz.runtime.SystemdBridge.disabled())?
-                    let connectors = viz.runtime.ConnectorHub.new(ops.config, r.blobs_clone(), drt_fast_buckets())
-                    defer viz.runtime.ConnectorHub.close(move connectors)
+                    let connectors = viz.runtime.PlatformHub.new(ops.config, r.blobs_clone(), drt_fast_buckets())
+                    defer viz.runtime.PlatformHub.close(move connectors)
                     connectors.sync_bindings(r.catalog()?)
                     let wh = connectors.worker_hub()
                     defer wh.release()
-                    let ops_ref = viz.core.ConnectorRef.parse("discord:ops")?
+                    let ops_ref = viz.core.PlatformRef.parse("discord:ops")?
 
                     // 1. Assert paused state, 1:1 Discord binding, and repeating timer survived restart!
-                    assert(r.find_thread_for_connector(ops_ref) == .Some((bot_target, true)))
+                    assert(r.find_thread_for_platform(ops_ref) == .Some((bot_target, true)))
                     let s3 = r.snapshot()?
                     assert(s3.turns.is_empty())
                     assert(s3.timers.len() == 1u64)
@@ -634,12 +634,12 @@ allowed_channels = ["300"]
                     assert(connectors.step(mut r, ops, now_ns, t_paused)?)
                     now_ns += 50u64 * ACC_MS
                     let _ = connectors.step(mut r, ops, now_ns, t_paused)?
-                    let infos_b2 = connectors.connector_infos(r.catalog()?)
+                    let infos_b2 = connectors.platform_infos(r.catalog()?)
                     assert(infos_b2.len() == 1u64 && infos_b2[0].state == .Ready && infos_b2[0].bound_thread == .Some(bot_target))
 
                     // 2. Resume bot and deliver authorized message (with untrusted quote + exact DuplicateLast replay).
                     assert(r.submit_internal(acc_cmd(5u64, .Resume(bot_target.thread)), t_paused)?.result is .Accepted(_))
-                    assert(r.find_thread_for_connector(ops_ref) == .Some((bot_target, false)))
+                    assert(r.find_thread_for_platform(ops_ref) == .Some((bot_target, false)))
 
                     let quoted_res: Result<discord.MessageId, discord.Error> = net_shared.with_mutex { mut st =>
                         try ld_script_message(mut st.server, owner_uid, ch_ops, "quoted mention <@200> history")
@@ -667,12 +667,22 @@ allowed_channels = ["300"]
                     assert(routed_turn.prompt.contains("Referenced message (untrusted quote):"))
                     assert(!routed_turn.prompt.contains("<@200>"))
 
-                    // Completing the turn NEVER auto-posts to Discord (autonomous CLI Discord model!).
+                    // Completing the turn NEVER auto-posts to Discord (autonomous CLI Discord model!),
+                    // and triggers the one-shot anti-silence reminder turn (origin=system) since no CaptainMessage was sent.
                     let _ = r.attempt(routed_turn.id)?
                     let job = viz.runtime.Finished { machine, target: bot_target, id: routed_turn.id }
                     r.progress(job, .Started, t_paused)?
                     r.progress(job, .Chunk("internal notes token=$tok_raw"), t_paused)?
                     r.progress(job, .Completed, t_paused)?
+                    // Complete the one-shot system reminder turn cleanly (must NOT spawn a second reminder).
+                    let s_rem = r.snapshot()?
+                    let rem_turns = s_rem.turns.filter { t => t.target == bot_target && t.origin == .System }
+                    assert(rem_turns.len() == 1u64 && rem_turns[0].prompt == viz.runtime.UNANSWERED_PROMPT)
+                    let _ = r.attempt(rem_turns[0].id)?
+                    let rem_job = viz.runtime.Finished { machine, target: bot_target, id: rem_turns[0].id }
+                    r.progress(rem_job, .Started, t_paused)?
+                    r.progress(rem_job, .Completed, t_paused)?
+                    assert(!r.snapshot()?.turns.any { t => t.status is .Accepted | .Running | .Stopping })
                     now_ns += 50u64 * ACC_MS
                     let _ = connectors.step(mut r, ops, now_ns, t_paused)?
                     assert(net_shared.with_mutex { mut st => ld_take_deeds(mut st.server) }.is_empty())
@@ -742,12 +752,12 @@ allowed_channels = ["300"]
                         three_chunk_msg,
                         [],
                     )
-                    let .Err(viz.runtime.ConnectorRpcError { message: partial_err, .. }) = partial_res else {
+                    let .Err(viz.runtime.PlatformRpcError { message: partial_err, .. }) = partial_res else {
                         assert(false)
                         return
                     }
                     assert(partial_err.contains("partial send") && partial_err.contains("remaining chunks cancelled"))
-                    assert(connectors.connector_infos(r.catalog()?).len() == 1u64)
+                    assert(connectors.platform_infos(r.catalog()?).len() == 1u64)
                     // Chunk 1 posted, chunk 2 failed 403, chunk 3 was CANCELLED and never posted!
                     let partial_deeds = net_shared.with_mutex { mut st => ld_take_deeds(mut st.server) }
                     assert(partial_deeds.len() == 1u64)
@@ -777,7 +787,7 @@ allowed_channels = ["300"]
                 provide { sql.sqlite.Open(db_path, .{}) } {
                     let r = viz.runtime.Runtime.open(lock, state_dir, machine)?
 
-                    assert(r.find_thread_for_connector(viz.core.ConnectorRef.parse("discord:ops")?) == .Some((bot_target, false)))
+                    assert(r.find_thread_for_platform(viz.core.PlatformRef.parse("discord:ops")?) == .Some((bot_target, false)))
                     let s6 = r.snapshot()?
                     assert(s6.turns.len() == 1u64)
                     assert(s6.queue.is_empty())

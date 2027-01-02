@@ -175,7 +175,7 @@ priv fn drt_cmd(seq: u64, move intent: viz.core.Intent) -> viz.core.Command {
     }
 }
 
-priv fn drt_handshake(mut hub: viz.runtime.ConnectorHub, mut r: viz.runtime.Runtime, ops: viz.runtime.ServerOps, mut now_ns: u64) needs { viz.runtime.DiscordTransport, sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { viz.runtime.Error } {
+priv fn drt_handshake(mut hub: viz.runtime.PlatformHub, mut r: viz.runtime.Runtime, ops: viz.runtime.ServerOps, mut now_ns: u64) needs { viz.runtime.DiscordTransport, sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { viz.runtime.Error } {
     let _ = hub.step(mut r, ops, now_ns, drt_ts(10u64))?
     now_ns += 50u64 * DRT_MS
     let _ = hub.step(mut r, ops, now_ns, drt_ts(10u64))?
@@ -183,12 +183,12 @@ priv fn drt_handshake(mut hub: viz.runtime.ConnectorHub, mut r: viz.runtime.Runt
 
 priv fn drt_bind_bot(mut r: viz.runtime.Runtime, profile: str, paused: bool = false) -> viz.core.Target needs { sql.Db, std.sys.Fs } fails { viz.runtime.Error, std.Malformed } {
     let reply = r.submit_internal(
-        drt_cmd(1u64, .CreateBot {
+        drt_cmd(1u64, .CreateCaptain {
             project: .None,
-            title: "Ops Bot",
+            title: viz.core.Label.parse("Ops Captain")?,
             cwd: .None,
             instructions: "",
-            connectors: [viz.core.ConnectorRef { kind: .Discord, profile: viz.core.ConnectorProfile.parse(profile)? }],
+            platforms: [viz.core.PlatformRef { kind: .Discord, profile: viz.core.PlatformProfile.parse(profile)? }],
         }),
         drt_ts(1u64),
     )?
@@ -211,16 +211,16 @@ test "discord config: parses TOML, inherits global owners, forbids raw tokens, r
     assert(test_parse_discord_toml("harness = \"/bin/agent\"\n")?.is_empty())
 
     let raw = """
-[connectors.discord]
+[platforms.discord]
 owners = ["100", "200"]
 
-[connectors.discord.ops]
+[platforms.discord.ops]
 token_env = "OPS_TOKEN"
 owners = ["200", "300"]
 allowed_users = [201]
 allowed_channels = ["300"]
 
-[connectors.discord.dm]
+[platforms.discord.dm]
 enabled = false
 token_env = "DM_TOKEN"
 allow_dm = true
@@ -233,16 +233,16 @@ allow_dm = true
     assert(cfgs[1].enabled == false && cfgs[1].allow_dm)
 
     let raw_secret = "MTIzNDU2Nzg5.RAW_LEAKED_SECRET.abcdef"
-    let .Err(raw_err) = try test_parse_discord_toml("[connectors.discord.bad]\ntoken = \"$raw_secret\"\ntoken_env = \"T\"\n") else {
+    let .Err(raw_err) = try test_parse_discord_toml("[platforms.discord.bad]\ntoken = \"$raw_secret\"\ntoken_env = \"T\"\n") else {
         assert(false)
         return
     }
-    assert(raw_err == .RawTokenForbidden { section: "connectors.discord.bad", field: "token" })
+    assert(raw_err == .RawTokenForbidden { section: "platforms.discord.bad", field: "token" })
     assert(!std.text.show(raw_err).contains(raw_secret))
-    assert((try test_parse_discord_toml("[connectors.discord.a]\nowners = [\"1\"]\n")) is .Err(.MissingField { section: "connectors.discord.a", field: "token_env" }))
-    assert((try test_parse_discord_toml("[connectors.discord.a]\ntoken_env = \"123_BAD\"\n")) is .Err(.InvalidField { section: "connectors.discord.a", field: "token_env", .. }))
-    assert((try test_parse_discord_toml("[connectors.discord.a]\ntoken_env = \"TOK\"\nmax_bot_hops = 2\n")) is .Err(.UnknownKey { section: "connectors.discord.a", field: "max_bot_hops" }))
-    assert((try test_parse_discord_toml("[connectors.discord.a]\ntoken_env = \"TOK\"\nowners = [\"0\"]\n")) is .Err(.InvalidField { section: "connectors.discord.a", field: "owners", .. }))
+    assert((try test_parse_discord_toml("[platforms.discord.a]\nowners = [\"1\"]\n")) is .Err(.MissingField { section: "platforms.discord.a", field: "token_env" }))
+    assert((try test_parse_discord_toml("[platforms.discord.a]\ntoken_env = \"123_BAD\"\n")) is .Err(.InvalidField { section: "platforms.discord.a", field: "token_env", .. }))
+    assert((try test_parse_discord_toml("[platforms.discord.a]\ntoken_env = \"TOK\"\nmax_bot_hops = 2\n")) is .Err(.UnknownKey { section: "platforms.discord.a", field: "max_bot_hops" }))
+    assert((try test_parse_discord_toml("[platforms.discord.a]\ntoken_env = \"TOK\"\nowners = [\"0\"]\n")) is .Err(.InvalidField { section: "platforms.discord.a", field: "owners", .. }))
 }
 
 @tag("host")
@@ -252,7 +252,7 @@ test "discord driver: missing token degrades cleanly and refuses REST RPCs" {
     defer std.sync.Shared.release_mutex(move net_shared)
     let cfg = """
 harness = "/bin/agent"
-[connectors.discord.ops]
+[platforms.discord.ops]
 token_env = "MISSING_TOK"
 allowed_channels = ["300"]
 """
@@ -275,26 +275,26 @@ allowed_channels = ["300"]
         } {
             let r = viz.runtime.Runtime.open(lock, state_dir, viz.core.Machine { value: 1u64 })?
             let ops = viz.runtime.ServerOps.from_file(state_dir, cfg_path, viz.runtime.SystemdBridge.disabled())?
-            let hub = viz.runtime.ConnectorHub.new(ops.config, r.blobs_clone(), drt_fast_buckets())
-            defer viz.runtime.ConnectorHub.close(move hub)
+            let hub = viz.runtime.PlatformHub.new(ops.config, r.blobs_clone(), drt_fast_buckets())
+            defer viz.runtime.PlatformHub.close(move hub)
             let wh = hub.worker_hub()
             defer wh.release()
 
             let now_ns: u64 = 1_000u64 * DRT_MS
             let _ = hub.step(mut r, ops, now_ns, drt_ts(1u64))?
-            let infos = hub.connector_infos(r.catalog()?)
+            let infos = hub.platform_infos(r.catalog()?)
             assert(infos.len() == 1u64)
             assert(!infos[0].secret_present && infos[0].state == .Stopped && infos[0].unresolved_count == 0u64)
 
             let send_res = try wh.discord.send(
-                .Some(viz.core.ConnectorProfile.parse("ops")?),
+                .Some(viz.core.PlatformProfile.parse("ops")?),
                 .None,
                 viz.core.DiscordChannelId.parse(300u64)?,
                 .None,
                 "hi",
                 [],
             )
-            assert(send_res is .Err(viz.runtime.ConnectorRpcError { kind: .Refused, .. }))
+            assert(send_res is .Err(viz.runtime.PlatformRpcError { kind: .Refused, .. }))
         }
     }
 }
@@ -326,10 +326,10 @@ test "discord driver: gateway handshake, op7 close 4000 resume, dedup, access po
     defer std.sync.Shared.release_mutex(move net_shared)
     let cfg = """
 harness = "/bin/agent"
-[connectors.discord]
+[platforms.discord]
 owners = ["200"]
 
-[connectors.discord.ops]
+[platforms.discord.ops]
 token_env = "OPS_TOKEN"
 allowed_users = ["201"]
 allowed_channels = ["300"]
@@ -355,14 +355,14 @@ allow_dm = true
             std.sys.Env.Test.set("OPS_TOKEN", tok_raw)
             let r = viz.runtime.Runtime.open(lock, state_dir, viz.core.Machine { value: 1u64 })?
             let ops = viz.runtime.ServerOps.from_file(state_dir, cfg_path, viz.runtime.SystemdBridge.disabled())?
-            let hub = viz.runtime.ConnectorHub.new(ops.config, r.blobs_clone(), drt_fast_buckets())
-            defer viz.runtime.ConnectorHub.close(move hub)
+            let hub = viz.runtime.PlatformHub.new(ops.config, r.blobs_clone(), drt_fast_buckets())
+            defer viz.runtime.PlatformHub.close(move hub)
 
             let bot_target = drt_bind_bot(mut r, "ops", true)?
             hub.sync_bindings(r.catalog()?)
             let now_ns: u64 = 1_000u64 * DRT_MS
             drt_handshake(mut hub, mut r, ops, mut now_ns)?
-            let infos = hub.connector_infos(r.catalog()?)
+            let infos = hub.platform_infos(r.catalog()?)
             assert(infos[0].kind == .Discord && infos[0].state == .Ready && infos[0].secret_present && infos[0].identity == .Some(viz.core.ExternalUserId.parse("100")?) && infos[0].bound_thread == .Some(bot_target))
 
             // While paused: authorized msg is ignored (not queued).
@@ -406,13 +406,13 @@ allow_dm = true
             let _ = hub.step(mut r, ops, now_ns, drt_ts(14u64))?
             let close_modes = net_shared.with_mutex { st => st.close_modes.clone() }
             assert(close_modes.contains(.Reconnect))
-            assert(hub.connector_infos(r.catalog()?)[0].state == .Reconnecting)
+            assert(hub.platform_infos(r.catalog()?)[0].state == .Reconnecting)
 
             now_ns += 65_000u64 * DRT_MS
             let _ = hub.step(mut r, ops, now_ns, drt_ts(79u64))?
             now_ns += 50u64 * DRT_MS
             let _ = hub.step(mut r, ops, now_ns, drt_ts(80u64))?
-            assert(hub.connector_infos(r.catalog()?)[0].state == .Ready)
+            assert(hub.platform_infos(r.catalog()?)[0].state == .Ready)
             let after_resume_snap = r.snapshot()?
             assert(after_resume_snap.turns.len() + after_resume_snap.queue.len() == 3u64)
             let srv_logs = viz.runtime.read_server_logs(state_dir, 40u64)?
@@ -437,7 +437,7 @@ test "discord driver: handshake timeout closes with Reconnect (4000) and reconne
 
     let cfg = """
 harness = "/bin/agent"
-[connectors.discord.ops]
+[platforms.discord.ops]
 token_env = "OPS_TOKEN"
 allowed_channels = ["300"]
 """
@@ -461,24 +461,24 @@ allowed_channels = ["300"]
             std.sys.Env.Test.set("OPS_TOKEN", tok.expose().to_owned())
             let r = viz.runtime.Runtime.open(lock, state_dir, viz.core.Machine { value: 1u64 })?
             let ops = viz.runtime.ServerOps.from_file(state_dir, cfg_path, viz.runtime.SystemdBridge.disabled())?
-            let hub = viz.runtime.ConnectorHub.new(ops.config, r.blobs_clone(), drt_fast_buckets())
-            defer viz.runtime.ConnectorHub.close(move hub)
+            let hub = viz.runtime.PlatformHub.new(ops.config, r.blobs_clone(), drt_fast_buckets())
+            defer viz.runtime.PlatformHub.close(move hub)
 
             net_shared.with_mutex { mut st => st.suppress_hello = true }
             let now_ns: u64 = 1_000u64 * DRT_MS
             let _ = hub.step(mut r, ops, now_ns, drt_ts(1u64))?
-            assert(hub.connector_infos(r.catalog()?)[0].state == .Connecting)
+            assert(hub.platform_infos(r.catalog()?)[0].state == .Connecting)
 
             now_ns += viz.runtime.DISCORD_HELLO_TIMEOUT_NS
             let _ = hub.step(mut r, ops, now_ns, drt_ts(16u64))?
-            assert(hub.connector_infos(r.catalog()?)[0].state == .Reconnecting)
+            assert(hub.platform_infos(r.catalog()?)[0].state == .Reconnecting)
             let modes = net_shared.with_mutex { st => st.close_modes.clone() }
             assert(modes.contains(.Reconnect))
 
             net_shared.with_mutex { mut st => st.suppress_hello = false }
             now_ns += 6_000u64 * DRT_MS
             drt_handshake(mut hub, mut r, ops, mut now_ns)?
-            assert(hub.connector_infos(r.catalog()?)[0].state == .Ready)
+            assert(hub.platform_infos(r.catalog()?)[0].state == .Ready)
         }
     }
 }
@@ -496,7 +496,7 @@ test "discord REST hub: straight-line send handles shared 429 retry, per-occurre
 
     let cfg = """
 harness = "/bin/agent"
-[connectors.discord.ops]
+[platforms.discord.ops]
 token_env = "OPS_TOKEN"
 allowed_channels = ["300"]
 """
@@ -521,8 +521,8 @@ allowed_channels = ["300"]
             std.sys.Env.Test.set("OPS_TOKEN", tok.expose().to_owned())
             let r = viz.runtime.Runtime.open(lock, state_dir, viz.core.Machine { value: 1u64 }, viz.core.AgentCatalog {}, .Some(blob_dir))?
             let ops = viz.runtime.ServerOps.from_file(state_dir, cfg_path, viz.runtime.SystemdBridge.disabled())?
-            let hub = viz.runtime.ConnectorHub.new(ops.config, r.blobs_clone(), drt_fast_buckets())
-            defer viz.runtime.ConnectorHub.close(move hub)
+            let hub = viz.runtime.PlatformHub.new(ops.config, r.blobs_clone(), drt_fast_buckets())
+            defer viz.runtime.PlatformHub.close(move hub)
             let wh = hub.worker_hub()
             defer wh.release()
 
@@ -538,9 +538,9 @@ allowed_channels = ["300"]
                 viz.core.DiscordChannelId.parse(300u64)?,
                 .None,
                 "missing",
-                [viz.runtime.ConnectorUpload { digest: missing_digest, filename: viz.core.UploadFilename.parse("missing.bin")?, mime: .Some("application/octet-stream") }],
+                [viz.runtime.PlatformUpload { digest: missing_digest, filename: viz.core.UploadFilename.parse("missing.bin")?, mime: .Some("application/octet-stream") }],
             )
-            assert(missing_res is .Err(viz.runtime.ConnectorRpcError { kind: .Refused, .. }))
+            assert(missing_res is .Err(viz.runtime.PlatformRpcError { kind: .Refused, .. }))
 
             // Invalid Discord emoji syntax is rejected with .Usage.
             let bad_emoji = try wh.discord.react(
@@ -550,7 +550,7 @@ allowed_channels = ["300"]
                 viz.core.DiscordMessageId.parse(123u64)?,
                 viz.core.ReactionEmoji.parse("not an emoji")?,
             )
-            assert(bad_emoji is .Err(viz.runtime.ConnectorRpcError { kind: .Usage, .. }))
+            assert(bad_emoji is .Err(viz.runtime.PlatformRpcError { kind: .Usage, .. }))
 
             // Shared 429 retry + per-occurrence filename preservation for duplicate digest!
             net_shared.with_mutex { mut st => st.shared_429_remaining = 1u64 }
@@ -561,12 +561,12 @@ allowed_channels = ["300"]
                 .None,
                 "with file",
                 [
-                    viz.runtime.ConnectorUpload { digest: small_ref.digest.clone(), filename: viz.core.UploadFilename.parse("second.txt")?, mime: .Some("text/plain") },
-                    viz.runtime.ConnectorUpload { digest: small_ref.digest, filename: viz.core.UploadFilename.parse("third.md")?, mime: .Some("text/markdown") },
+                    viz.runtime.PlatformUpload { digest: small_ref.digest.clone(), filename: viz.core.UploadFilename.parse("second.txt")?, mime: .Some("text/plain") },
+                    viz.runtime.PlatformUpload { digest: small_ref.digest, filename: viz.core.UploadFilename.parse("third.md")?, mime: .Some("text/markdown") },
                 ],
             )?
             assert(sent_ids.len() == 1u64)
-            assert(hub.connector_infos(r.catalog()?)[0].unresolved_count == 0u64)
+            assert(hub.platform_infos(r.catalog()?)[0].unresolved_count == 0u64)
 
             let deeds = net_shared.with_mutex { mut st => ld_take_deeds(mut st.server) }
             assert(deeds.len() == 1u64)
@@ -583,7 +583,7 @@ allowed_channels = ["300"]
 }
 
 @tag("host")
-test "discord driver: project Lead binds connector, receives inbound messages, and auto-resolves caller profile" {
+test "discord driver: project Captain binds platform, receives inbound messages, and auto-resolves caller profile" {
     let bot_uid = discord.UserId.new(100u64)
     let owner_uid = discord.UserId.new(200u64)
     let ch_ops = discord.ChannelId.new(300u64)
@@ -597,7 +597,7 @@ test "discord driver: project Lead binds connector, receives inbound messages, a
 
     let cfg = """
 harness = "/bin/agent"
-[connectors.discord.ops]
+[platforms.discord.ops]
 token_env = "OPS_TOKEN"
 owners = ["200"]
 allowed_channels = ["300"]
@@ -622,29 +622,29 @@ allowed_channels = ["300"]
             std.sys.Env.Test.set("OPS_TOKEN", tok.expose().to_owned())
             let r = viz.runtime.Runtime.open(lock, state_dir, viz.core.Machine { value: 1u64 })?
             let ops = viz.runtime.ServerOps.from_file(state_dir, cfg_path, viz.runtime.SystemdBridge.disabled())?
-            let hub = viz.runtime.ConnectorHub.new(ops.config, r.blobs_clone(), drt_fast_buckets())
-            defer viz.runtime.ConnectorHub.close(move hub)
+            let hub = viz.runtime.PlatformHub.new(ops.config, r.blobs_clone(), drt_fast_buckets())
+            defer viz.runtime.PlatformHub.close(move hub)
             let wh = hub.worker_hub()
             defer wh.release()
 
             let proj_reply = r.submit_internal(drt_cmd(1u64, .NewProject { name: "OpsLeadProj", cwd: state_dir.clone() }), drt_ts(1u64))?
             let .Some(.Project(pid)) = proj_reply.allocated else { assert(false); return }
             let lead = for t in r.catalog()?.threads {
-                if t.target.project == .Some(pid) && t.kind == .Lead { break t.target }
+                if t.target.project == .Some(pid) && t.kind == .Captain { break t.target }
             } else {
                 assert(false)
                 return
             }
-            let ops_ref = viz.core.ConnectorRef.parse("discord:ops")?
+            let ops_ref = viz.core.PlatformRef.parse("discord:ops")?
             assert(r.submit_internal(
-                drt_cmd(2u64, .UpdateBot { thread: lead.thread, instructions: .Some("Lead ops"), connector: .Bind(ops_ref) }),
+                drt_cmd(2u64, .UpdateCaptain { thread: lead.thread, instructions: .Some("Captain ops"), platform: .Bind(ops_ref) }),
                 drt_ts(2u64),
             )?.result is .Accepted(_))
             hub.sync_bindings(r.catalog()?)
 
             let now_ns: u64 = 1_000u64 * DRT_MS
             drt_handshake(mut hub, mut r, ops, mut now_ns)?
-            let infos = hub.connector_infos(r.catalog()?)
+            let infos = hub.platform_infos(r.catalog()?)
             assert(infos[0].bound_thread == .Some(lead))
 
             // Inbound message routes to the bound project Lead!
@@ -696,10 +696,10 @@ test "discord REST hub: DM outbound survives restart via GET /channels/{id} and 
 
     let cfg = """
 harness = "/bin/agent"
-[connectors.discord]
+[platforms.discord]
 owners = ["200"]
 
-[connectors.discord.ops]
+[platforms.discord.ops]
 token_env = "OPS_TOKEN"
 allowed_channels = ["300"]
 allow_dm = true
@@ -724,8 +724,8 @@ allow_dm = true
             std.sys.Env.Test.set("OPS_TOKEN", tok.expose().to_owned())
             let r = viz.runtime.Runtime.open(lock, state_dir, viz.core.Machine { value: 1u64 })?
             let ops = viz.runtime.ServerOps.from_file(state_dir, cfg_path, viz.runtime.SystemdBridge.disabled())?
-            let hub = viz.runtime.ConnectorHub.new(ops.config, r.blobs_clone(), drt_fast_buckets())
-            defer viz.runtime.ConnectorHub.close(move hub)
+            let hub = viz.runtime.PlatformHub.new(ops.config, r.blobs_clone(), drt_fast_buckets())
+            defer viz.runtime.PlatformHub.close(move hub)
             let wh = hub.worker_hub()
             defer wh.release()
 
@@ -741,11 +741,11 @@ allow_dm = true
 
             // Unauthorized DM recipient is refused after GET /channels/{id}.
             let denied_dm = try wh.discord.send(.None, .None, viz.core.DiscordChannelId.parse(401u64)?, .None, "nope", [])
-            assert(denied_dm is .Err(viz.runtime.ConnectorRpcError { kind: .Refused, .. }))
+            assert(denied_dm is .Err(viz.runtime.PlatformRpcError { kind: .Refused, .. }))
 
             // Unlisted guild channel (type != 1) is refused after GET /channels/{id}.
             let denied_guild = try wh.discord.send(.None, .None, viz.core.DiscordChannelId.parse(301u64)?, .None, "nope", [])
-            assert(denied_guild is .Err(viz.runtime.ConnectorRpcError { kind: .Refused, .. }))
+            assert(denied_guild is .Err(viz.runtime.PlatformRpcError { kind: .Refused, .. }))
 
             let deeds = net_shared.with_mutex { mut st => ld_take_deeds(mut st.server) }
             assert(deeds.len() == 2u64)
@@ -770,7 +770,7 @@ test "discord driver: unrelated guild messages do not log discord_inbound_denied
 
     let cfg = """
 harness = "/bin/agent"
-[connectors.discord.ops]
+[platforms.discord.ops]
 token_env = "OPS_TOKEN"
 allowed_channels = ["300"]
 """
@@ -794,8 +794,8 @@ allowed_channels = ["300"]
             std.sys.Env.Test.set("OPS_TOKEN", tok.expose().to_owned())
             let r = viz.runtime.Runtime.open(lock, state_dir, viz.core.Machine { value: 1u64 })?
             let ops = viz.runtime.ServerOps.from_file(state_dir, cfg_path, viz.runtime.SystemdBridge.disabled())?
-            let hub = viz.runtime.ConnectorHub.new(ops.config, r.blobs_clone(), drt_fast_buckets())
-            defer viz.runtime.ConnectorHub.close(move hub)
+            let hub = viz.runtime.PlatformHub.new(ops.config, r.blobs_clone(), drt_fast_buckets())
+            defer viz.runtime.PlatformHub.close(move hub)
             let wh = hub.worker_hub()
             defer wh.release()
 
@@ -821,7 +821,7 @@ allowed_channels = ["300"]
                 }
             }
             let _ = hub.step(mut r, ops, now_ns, drt_ts(12u64))?
-            assert(hub.connector_infos(r.catalog()?)[0].state == .Reconnecting)
+            assert(hub.platform_infos(r.catalog()?)[0].state == .Reconnecting)
 
             let sent = wh.discord.send(
                 .None,
@@ -894,7 +894,7 @@ test "discord REST hub: propagates remaining deadline into execute_rest and pres
 
     let cfg = """
 harness = "/bin/agent"
-[connectors.discord.ops]
+[platforms.discord.ops]
 token_env = "OPS_TOKEN"
 owners = ["200"]
 allowed_channels = ["300"]
@@ -919,8 +919,8 @@ allowed_channels = ["300"]
             std.sys.Env.Test.set("OPS_TOKEN", tok.expose().to_owned())
             let r = viz.runtime.Runtime.open(lock, state_dir, viz.core.Machine { value: 1u64 })?
             let ops = viz.runtime.ServerOps.from_file(state_dir, cfg_path, viz.runtime.SystemdBridge.disabled())?
-            let hub = viz.runtime.ConnectorHub.new(ops.config, r.blobs_clone(), drt_fast_buckets())
-            defer viz.runtime.ConnectorHub.close(move hub)
+            let hub = viz.runtime.PlatformHub.new(ops.config, r.blobs_clone(), drt_fast_buckets())
+            defer viz.runtime.PlatformHub.close(move hub)
             let wh = hub.worker_hub()
             defer wh.release()
 

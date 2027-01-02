@@ -11,6 +11,8 @@ priv struct TurnRow {
     priv output: str
     priv diagnostic: str
     priv accepted_at: u64
+    priv origin: str
+    priv quiet: u64
     priv pending: u64
     priv attempted: u64
     priv output_bytes: u64
@@ -47,9 +49,14 @@ priv struct TurnAdvanceRow {
     priv revision: u64
     priv thread_id: u64
     priv status: str
+    priv prompt: str
+    priv origin: str
+    priv quiet: u64
     priv pending: u64
     priv attempted: u64
     priv output_bytes: u64
+    priv kind: str
+    priv status_text: str
     priv halted: u64
     priv harness: Option<str>
     priv model: Option<str>
@@ -91,11 +98,15 @@ priv struct ReadyTurnDispatchRow {
     priv session: str
     priv sequence: str
     priv revision: u64
+    priv origin: str
     priv context_since: u64
     priv thread_cwd: Option<str>
     priv project_cwd: Option<str>
     priv kind: str
     priv instructions: str
+    priv instructions_rev: u64
+    priv parent_crew_instructions: str
+    priv parent_crew_instructions_rev: u64
     priv harness: Option<str>
     priv model: Option<str>
     priv effort: Option<str>
@@ -106,15 +117,48 @@ pub struct ReadyTurnDispatch {
     pub target: viz.core.Target
     pub id: viz.core.Operation
     pub revision: viz.core.Revision
+    pub origin: viz.core.TurnOrigin
     pub context_since: viz.core.EntryPos
     pub cwd: str
     pub selection: viz.core.AgentSelection
     pub kind: viz.core.ThreadKind
     pub instructions: str
+    pub instructions_rev: u64
+    pub parent_crew_instructions: str
+    pub parent_crew_instructions_rev: u64
+}
+
+fn load_active_turn_tx(mut tx: sql.Tx, target: viz.core.Target) -> Option<viz.core.Turn> needs { sql.Db } fails { sql.Error } {
+    let tid = target.thread.value
+    let .Some(row) = tx.query_opt<TurnRow>(sql"SELECT tu.revision, tu.thread_id, tu.session, tu.sequence, tu.status, tu.prompt, COALESCE(e.body, '') AS output, tu.diagnostic, tu.accepted_at, tu.origin, tu.quiet, tu.pending, tu.attempted, tu.output_bytes FROM turns tu LEFT JOIN entries e ON e.session = tu.session AND e.sequence = tu.sequence AND e.kind = 'assistant' WHERE tu.thread_id = $tid AND tu.pending = 1 ORDER BY tu.revision DESC LIMIT 1")? else {
+        return .None
+    }
+    let atts = load_turn_attachments_tx(mut tx, [row.revision])?
+    let output = row.output.clone()
+    if row.output_bytes > 0 {
+        let chunks = load_scoped_chunks_for_revs_tx(mut tx, [row.revision])?
+        if chunks.lookup(row.revision) is .Some(extra) { output.push(extra) }
+    }
+    .Some(viz.core.Turn {
+        target,
+        status: status_from_str(row.status)?,
+        output,
+        diagnostic: row.diagnostic.clone(),
+        id: viz.core.Operation {
+            session: viz.core.SessionId { value: unsigned(row.session)? },
+            sequence: unsigned(row.sequence)?,
+        },
+        prompt: row.prompt.clone(),
+        attachments: atts.remove(row.revision) ?? [],
+        origin: turn_origin_from_str(row.origin)?,
+        quiet: row.quiet == 1,
+        revision: viz.core.Revision { value: row.revision },
+        accepted_at: viz.core.Timestamp { value: row.accepted_at },
+    })
 }
 
 fn load_snapshot_turns_tx(mut tx: sql.Tx, thread_projects: Map<u64, Option<u64>>) -> Vec<viz.core.Turn> needs { sql.Db } fails { sql.Error } {
-    let rows = tx.query_as<TurnRow>(sql"SELECT tu.revision, tu.thread_id, tu.session, tu.sequence, tu.status, tu.prompt, COALESCE(e.body, '') AS output, tu.diagnostic, tu.accepted_at, tu.pending, tu.attempted, tu.output_bytes FROM turns tu LEFT JOIN entries e ON e.session = tu.session AND e.sequence = tu.sequence AND e.kind = 'assistant' WHERE tu.revision IN (SELECT MAX(revision) FROM turns GROUP BY thread_id) ORDER BY tu.revision ASC")?
+    let rows = tx.query_as<TurnRow>(sql"SELECT tu.revision, tu.thread_id, tu.session, tu.sequence, tu.status, tu.prompt, COALESCE(e.body, '') AS output, tu.diagnostic, tu.accepted_at, tu.origin, tu.quiet, tu.pending, tu.attempted, tu.output_bytes FROM turns tu LEFT JOIN entries e ON e.session = tu.session AND e.sequence = tu.sequence AND e.kind = 'assistant' WHERE tu.revision IN (SELECT MAX(revision) FROM turns GROUP BY thread_id) ORDER BY tu.revision ASC")?
     let revs: Vec<u64> = Vec.with_capacity(rows.len())
     let need_chunks = false
     for r in rows {
@@ -142,6 +186,8 @@ fn load_snapshot_turns_tx(mut tx: sql.Tx, thread_projects: Map<u64, Option<u64>>
             id,
             prompt: row.prompt.clone(),
             attachments: atts.remove(row.revision) ?? [],
+            origin: turn_origin_from_str(row.origin)?,
+            quiet: row.quiet == 1,
             revision: viz.core.Revision { value: row.revision },
             accepted_at: viz.core.Timestamp { value: row.accepted_at },
         })
@@ -163,7 +209,9 @@ fn insert_turn_and_index_tx(mut tx: sql.Tx, turn: view viz.core.Turn) -> Option<
     let sequence = "${turn.id.sequence}"
     let prompt = turn.prompt
     let stamp = turn.accepted_at.value
-    let _ = tx.exec(sql"INSERT INTO turns(revision, thread_id, session, sequence, status, prompt, diagnostic, accepted_at, pending, attempted) VALUES($rev,$tid,$session,$sequence,'accepted',$prompt,'',$stamp,1,0)")?
+    let origin_str = turn.origin.as_str()
+    let quiet_flag: u64 = if turn.quiet { 1u64 } else { 0u64 }
+    let _ = tx.exec(sql"INSERT INTO turns(revision, thread_id, session, sequence, status, prompt, diagnostic, accepted_at, origin, quiet, pending, attempted) VALUES($rev,$tid,$session,$sequence,'accepted',$prompt,'',$stamp,$origin_str,$quiet_flag,1,0)")?
     insert_attachments(mut tx, .Turn(rev), turn.attachments.view_of())?
     index_new_turn(mut tx, turn)?
     evicted
@@ -183,12 +231,16 @@ pub fn Store.active_turn_status(s: Store, op: viz.core.Operation) -> Option<viz.
 /// Returns all pending unattempted turns with their thread metadata via one indexed SQL query.
 pub fn Store.ready_unattempted_turns(s: Store) -> Vec<ReadyTurnDispatch> needs { sql.Db } fails { sql.Error } {
     let rows = sql"""
-SELECT t.project_id, tu.thread_id, tu.session, tu.sequence, tu.revision,
+SELECT t.project_id, tu.thread_id, tu.session, tu.sequence, tu.revision, tu.origin,
        t.context_since, t.cwd AS thread_cwd, p.cwd AS project_cwd,
-       t.kind, t.instructions, t.harness, t.model, t.effort
+       t.kind, t.instructions, t.instructions_rev,
+       COALESCE(par.crew_instructions, '') AS parent_crew_instructions,
+       COALESCE(par.crew_instructions_rev, 0) AS parent_crew_instructions_rev,
+       t.harness, t.model, t.effort
 FROM turns tu
 JOIN threads t ON t.id = tu.thread_id
 LEFT JOIN projects p ON p.id = t.project_id
+LEFT JOIN threads par ON par.id = t.parent_id AND par.kind = 'captain'
 WHERE tu.pending = 1 AND tu.attempted = 0
 ORDER BY tu.revision ASC
 """.query_as<ReadyTurnDispatchRow>()?
@@ -202,11 +254,15 @@ ORDER BY tu.revision ASC
                 sequence: unsigned(row.sequence)?,
             },
             revision: viz.core.Revision { value: row.revision },
+            origin: turn_origin_from_str(row.origin)?,
             context_since: viz.core.EntryPos { value: row.context_since },
             cwd,
             selection: parse_selection_cols(row.harness, row.model, row.effort)?,
             kind: thread_kind_from_str(row.kind)?,
             instructions: row.instructions.clone(),
+            instructions_rev: row.instructions_rev,
+            parent_crew_instructions: row.parent_crew_instructions.clone(),
+            parent_crew_instructions_rev: row.parent_crew_instructions_rev,
         })
     }
     out
@@ -294,9 +350,10 @@ priv fn Progress.wakeup_info(change: view Progress, target: viz.core.Target) -> 
 priv struct AdvanceTxResult {
     priv revision: viz.core.Revision
     priv set_active: Option<Option<viz.core.AgentSelection>> = .None
-    priv thread_halted_changed: bool = false
+    priv thread_changed: bool = false
     priv thread_after: Option<viz.core.Conversation> = .None
     priv turn_delta: viz.core.Delta
+    priv extra_deltas: Vec<viz.core.Delta> = []
     priv queue_delta: Option<viz.core.Delta> = .None
     priv questions_delta: Option<viz.core.Delta> = .None
     priv watch_deltas: Vec<viz.core.Delta> = []
@@ -344,7 +401,7 @@ pub fn Store.advance(
     }
 
     let tx_opt = sql.tx_write(|mut tx: sql.Tx| -> Option<AdvanceTxResult> {
-        let .Some(row) = tx.query_opt<TurnAdvanceRow>(sql"SELECT t.project_id, tu.revision, tu.thread_id, tu.status, tu.pending, tu.attempted, tu.output_bytes, t.halted, t.harness, t.model, t.effort FROM turns tu JOIN threads t ON t.id = tu.thread_id WHERE tu.session=$session AND tu.sequence=$sequence")? else {
+        let .Some(row) = tx.query_opt<TurnAdvanceRow>(sql"SELECT t.project_id, tu.revision, tu.thread_id, tu.status, tu.prompt, tu.origin, tu.quiet, tu.pending, tu.attempted, tu.output_bytes, t.kind, t.status_text, t.halted, t.harness, t.model, t.effort FROM turns tu JOIN threads t ON t.id = tu.thread_id WHERE tu.session=$session AND tu.sequence=$sequence")? else {
             return .None
         }
         if row.pending != 1 || row.attempted != 1 { return .None }
@@ -423,13 +480,21 @@ pub fn Store.advance(
         let queue_delta: Option<viz.core.Delta> = .None
         let questions_delta: Option<viz.core.Delta> = .None
         let watch_deltas: Vec<viz.core.Delta> = []
-        let thread_halted_changed = false
+        let extra_deltas: Vec<viz.core.Delta> = []
+        let thread_changed = false
 
         if change.wakeup_info(owner.target) is .Some((trig, summary)) {
             let tid = owner.target.thread.value
-            let cancelled_q = tx.exec(sql"UPDATE questions SET status='cancelled' WHERE status='pending' AND thread_id=$tid")?
+            // Cancel only blocking ACP inquiries on turn end; non-blocking CaptainAsk questions stay open.
+            let cancelled_q = tx.exec(sql"UPDATE questions SET status='cancelled' WHERE status='pending' AND blocking=1 AND thread_id=$tid")?
             if cancelled_q > 0 {
                 questions_delta = .Some(.Questions { revision: rev, questions: load_pending_questions_tx(mut tx)? })
+            }
+
+            // Status auto-clear: clear Captain status_text when a turn ends Interrupted or Cancelled.
+            if change is .Cancelled | .Interrupted(_) && row.kind == "captain" && !row.status_text.is_empty() {
+                let _ = tx.exec(sql"UPDATE threads SET status_text='' WHERE id=$tid")?
+                thread_changed = true
             }
 
             let already_halted = row.halted == 1
@@ -454,15 +519,24 @@ pub fn Store.advance(
             }
             if (change is .Cancelled || halted_waiting) && !already_halted {
                 let _ = tx.exec(sql"UPDATE threads SET halted=1 WHERE id=$tid")?
-                thread_halted_changed = true
+                thread_changed = true
             }
             let updated_watches = apply_child_events_tx(mut tx, [(owner.target, rev, trig, summary, now)])?
             for w in move updated_watches {
                 watch_deltas.push(.WatchUpsert { revision: rev, watch: move w })
             }
+            // One-shot anti-silence safety net for Captains: when a non-slash user-origin Captain turn
+            // completes without calling CaptainMessage (`quiet == 1`), atomically enqueue ONE
+            // `origin = .System` reminder turn (never triggers a second reminder).
+            if change is .Completed && row.kind == "captain" && row.origin == "user" && row.quiet == 1 && !is_literal_slash_command(row.prompt) {
+                let reminder_deltas = dispatch_synthetic_tx(mut tx, owner.target, UNANSWERED_PROMPT, rev, now, .System)?
+                for d in move reminder_deltas {
+                    extra_deltas.push(move d)
+                }
+            }
         }
 
-        let thread_after: Option<viz.core.Conversation> = if set_active.is_some() || thread_halted_changed {
+        let thread_after: Option<viz.core.Conversation> = if set_active.is_some() || thread_changed {
             load_thread_tx(mut tx, owner.target.thread.value, s.ephemeral)?
         } else {
             .None
@@ -471,9 +545,10 @@ pub fn Store.advance(
         .Some(AdvanceTxResult {
             revision: rev,
             set_active,
-            thread_halted_changed,
+            thread_changed,
             thread_after,
             turn_delta,
+            extra_deltas,
             queue_delta,
             questions_delta,
             watch_deltas,
@@ -486,7 +561,7 @@ pub fn Store.advance(
         .None => false
     }
     let deltas: Vec<viz.core.Delta> = []
-    if active_changed || res.thread_halted_changed {
+    if active_changed || res.thread_changed {
         if res.thread_after is .Some(thread) {
             let updated = thread.clone()
             updated.active_selection = s.ephemeral.active_selection(owner.target)
@@ -497,6 +572,7 @@ pub fn Store.advance(
     if res.queue_delta is .Some(d) { deltas.push(move d) }
     if res.questions_delta is .Some(d) { deltas.push(move d) }
     for d in move res.watch_deltas { deltas.push(move d) }
+    for d in move res.extra_deltas { deltas.push(move d) }
     let _ = s.events.push_all(move deltas)
 }
 

@@ -8,6 +8,7 @@ priv struct QuestionRow {
     priv kind: str
     priv prompt: str
     priv detail: str
+    priv blocking: u64
     priv created_at: u64
 }
 
@@ -18,8 +19,37 @@ priv struct QuestionChoiceRow {
     priv label: str
 }
 
+priv fn decode_question_rows(
+    rows: [QuestionRow],
+    mut choices_by_q: Map<u64, Vec<viz.core.PermissionChoice>>,
+) -> Vec<viz.core.PendingQuestion> fails { sql.Error } {
+    let out: Vec<viz.core.PendingQuestion> = Vec.with_capacity(rows.len)
+    for row in rows {
+        let qid = row.id
+        let kind: viz.core.QuestionKind = match row.kind {
+            "permission" => .Permission { title: row.prompt.clone(), options: choices_by_q.remove(qid) ?? [] }
+            "form" => .Form { message: row.prompt.clone(), schema_summary: row.detail.clone() }
+            "url" => .Url { message: row.prompt.clone(), url: row.detail.clone() }
+            "captain_ask" => {
+                let raw_choices = choices_by_q.remove(qid) ?? []
+                let choices: Vec<str> = [c.label.clone() for c in raw_choices]
+                .CaptainAsk { text: row.prompt.clone(), choices }
+            }
+            _ => fail .Decode
+        }
+        out.push(viz.core.PendingQuestion {
+            id: viz.core.QuestionId { value: qid },
+            target: target_from_cols(row.project_id, row.thread_id),
+            kind,
+            blocking: row.blocking == 1,
+            created_at: viz.core.Timestamp { value: row.created_at },
+        })
+    }
+    out
+}
+
 fn load_pending_questions_tx(mut tx: sql.Tx) -> Vec<viz.core.PendingQuestion> needs { sql.Db } fails { sql.Error } {
-    let rows = tx.query_as<QuestionRow>(sql"SELECT q.id, t.project_id, q.thread_id, q.kind, q.prompt, q.detail, q.created_at FROM questions q JOIN threads t ON t.id = q.thread_id WHERE q.status = 'pending' ORDER BY q.id ASC")?
+    let rows = tx.query_as<QuestionRow>(sql"SELECT q.id, t.project_id, q.thread_id, q.kind, q.prompt, q.detail, q.blocking, q.created_at FROM questions q JOIN threads t ON t.id = q.thread_id WHERE q.status = 'pending' ORDER BY q.id ASC")?
     if rows.is_empty() { return [] }
     let choices_by_q = Map.new<u64, Vec<viz.core.PermissionChoice>>()
     for c in (tx.query_as<QuestionChoiceRow>(sql"SELECT qc.question_id, qc.choice_id, qc.label FROM question_choices qc JOIN questions q ON q.id = qc.question_id WHERE q.status = 'pending' ORDER BY qc.question_id ASC, qc.position ASC")?) {
@@ -27,29 +57,49 @@ fn load_pending_questions_tx(mut tx: sql.Tx) -> Vec<viz.core.PendingQuestion> ne
         list.push(viz.core.PermissionChoice { id: c.choice_id.clone(), label: c.label.clone() })
         choices_by_q.insert(c.question_id, move list)
     }
-    let out: Vec<viz.core.PendingQuestion> = Vec.with_capacity(rows.len())
-    for row in rows {
-        let qid = row.id
-        let kind: viz.core.QuestionKind = match row.kind {
-            "permission" => .Permission { title: row.prompt.clone(), options: choices_by_q.remove(qid) ?? [] }
-            "form" => .Form { message: row.prompt.clone(), schema_summary: row.detail.clone() }
-            "url" => .Url { message: row.prompt.clone(), url: row.detail.clone() }
-            _ => fail .Decode
-        }
-        out.push(viz.core.PendingQuestion {
-            id: viz.core.QuestionId { value: qid },
-            target: target_from_cols(row.project_id, row.thread_id),
-            kind,
-            created_at: viz.core.Timestamp { value: row.created_at },
-        })
-    }
-    out
+    decode_question_rows(rows.view_of(), mut choices_by_q)?
 }
 
+/// Returns whether `target` has any pending *blocking* question (`blocking = 1`).
+/// Non-blocking `CaptainAsk` questions (`blocking = 0`) never block turn start or queue promotion.
 fn has_pending_question_tx(mut tx: sql.Tx, target: viz.core.Target) -> bool needs { sql.Db } fails { sql.Error } {
     if !valid_sql_id(target.thread.value) { return false }
     let tid = target.thread.value
-    tx.scalar_opt<u64>(sql"SELECT 1 FROM questions WHERE status='pending' AND thread_id=$tid LIMIT 1")?.is_some()
+    tx.scalar_opt<u64>(sql"SELECT 1 FROM questions WHERE status='pending' AND blocking=1 AND thread_id=$tid LIMIT 1")?.is_some()
+}
+
+/// Returns all pending questions on `target` and every descendant thread in its subtree.
+pub fn Store.subtree_questions(s: Store, target: viz.core.Target) -> Vec<viz.core.PendingQuestion> needs { sql.Db } fails { sql.Error } {
+    let _ = s.machine
+    if !valid_sql_id(target.thread.value) { return [] }
+    sql.tx(|mut tx: sql.Tx| -> Vec<viz.core.PendingQuestion> {
+        let targets = subtree_targets_tx(mut tx, .Thread(target.thread))?
+        if targets.is_empty() { return [] }
+        let tids: Vec<u64> = Vec.with_capacity(targets.len())
+        for t in targets { tids.push(t.thread.value) }
+        let rows: Vec<QuestionRow> = []
+        let choices_by_q = Map.new<u64, Vec<viz.core.PermissionChoice>>()
+        let off: u64 = 0u64
+        while off < tids.len() {
+            let end = std.num.min(off + SQL_IN_CHUNK, tids.len())
+            let chunk = tids.slice(off, end)
+            let in_tids = sql.list(chunk.view_of())
+            let queried = tx.query_as<QuestionRow>(sql"SELECT q.id, t.project_id, q.thread_id, q.kind, q.prompt, q.detail, q.blocking, q.created_at FROM questions q JOIN threads t ON t.id = q.thread_id WHERE q.status = 'pending' AND q.thread_id IN $in_tids ORDER BY q.id ASC")?
+            for r in queried {
+                rows.push(r.clone())
+            }
+            for c in (tx.query_as<QuestionChoiceRow>(sql"SELECT qc.question_id, qc.choice_id, qc.label FROM question_choices qc JOIN questions q ON q.id = qc.question_id WHERE q.status = 'pending' AND q.thread_id IN $in_tids ORDER BY qc.question_id ASC, qc.position ASC")?) {
+                let list = choices_by_q.remove(c.question_id) ?? []
+                list.push(viz.core.PermissionChoice { id: c.choice_id.clone(), label: c.label.clone() })
+                choices_by_q.insert(c.question_id, move list)
+            }
+            off = end
+        }
+        rows.sort_by { a, b =>
+            if a.id < b.id { .Less } else if a.id > b.id { .Greater } else { .Equal }
+        }
+        decode_question_rows(rows.view_of(), mut choices_by_q)?
+    })?
 }
 
 priv fn tx_answer_question(
@@ -99,6 +149,12 @@ priv fn tx_answer_question(
                 .Answered
             }
             .Url { .. } => if value is .AcceptUrl { .Answered } else { fail viz.core.Refusal.Invalid }
+            .CaptainAsk { choices, .. } => {
+                let .AllowOption(chosen) = value else { fail viz.core.Refusal.Invalid }
+                if chosen.trim().is_empty() || chosen.contains("\0") { fail viz.core.Refusal.Invalid }
+                if !choices.is_empty() && !choices.contains(chosen) { fail viz.core.Refusal.Invalid }
+                .Answered
+            }
         }
     }
 
@@ -107,9 +163,14 @@ priv fn tx_answer_question(
     let changed = tx.exec(sql"UPDATE questions SET status=$st WHERE id=$id_val AND status='pending'")?
     if changed != 1 { fail sql.Error.Decode }
     let remaining = pending.filter { item => item.id != qid }
+    let answered_effect: Option<(viz.core.Target, viz.core.QuestionId, viz.core.AnswerValue)> = if q.blocking {
+        .Some((target, qid, value.clone()))
+    } else {
+        .None
+    }
     TxMutation {
         deltas: [.Questions { revision, questions: remaining }],
-        side_effect: SubmitSideEffect { answered: .Some((target, qid, value.clone())) },
+        side_effect: SubmitSideEffect { answered: answered_effect },
     }
 }
 
@@ -131,23 +192,36 @@ pub fn Store.ask_question(
         let qid = viz.core.QuestionId { value: next_q }
         let rev = viz.core.Revision { value: tx.scalar<u64>(sql"SELECT revision FROM head WHERE singleton=1")? }
         let tid = target.thread.value
-        let (kind_name, prompt, detail) = match kind {
-            .Permission { title, .. } => ("permission", title.clone(), "")
-            .Form { message, schema_summary } => ("form", message.clone(), schema_summary.clone())
-            .Url { message, url } => ("url", message.clone(), url.clone())
+        let (kind_name, prompt, detail, blocking): (str, str, str, u64) = match kind {
+            .Permission { title, .. } => ("permission", title.clone(), "", 1u64)
+            .Form { message, schema_summary } => ("form", message.clone(), schema_summary.clone(), 1u64)
+            .Url { message, url } => ("url", message.clone(), url.clone(), 1u64)
+            .CaptainAsk { text, .. } => ("captain_ask", text.clone(), "", 0u64)
         }
         let stamp = now.value
-        let _ = tx.exec(sql"INSERT INTO questions(id, thread_id, kind, prompt, detail, status, created_at) VALUES($next_q,$tid,$kind_name,$prompt,$detail,'pending',$stamp)")?
-        if kind is .Permission { options, .. } {
-            for i in 0..options.len() {
-                let cid = options[i].id
-                let label = options[i].label
-                let _ = tx.exec(sql"INSERT INTO question_choices(question_id, position, choice_id, label) VALUES($next_q,$i,$cid,$label)")?
+        let _ = tx.exec(sql"INSERT INTO questions(id, thread_id, kind, prompt, detail, blocking, status, created_at) VALUES($next_q,$tid,$kind_name,$prompt,$detail,$blocking,'pending',$stamp)")?
+        match kind {
+            .Permission { options, .. } => {
+                for i in 0..options.len() {
+                    let cid = options[i].id
+                    let label = options[i].label
+                    let _ = tx.exec(sql"INSERT INTO question_choices(question_id, position, choice_id, label) VALUES($next_q,$i,$cid,$label)")?
+                }
             }
+            .CaptainAsk { choices, .. } => {
+                for i in 0..choices.len() {
+                    let ch = choices[i]
+                    let _ = tx.exec(sql"INSERT INTO question_choices(question_id, position, choice_id, label) VALUES($next_q,$i,$ch,$ch)")?
+                }
+            }
+            _ => {}
         }
+        let unsettle_deltas = unsettle_captain_ancestors_tx(mut tx, tid, rev, now, s.ephemeral)?
         let updated_watches = apply_child_events_tx(mut tx, [(target, rev, .Question, "Thread ${target.thread.value} asked question #${qid.value}", now)])?
         let all_qs = load_pending_questions_tx(mut tx)?
-        let deltas: Vec<viz.core.Delta> = [.Questions { revision: rev, questions: all_qs }]
+        let deltas: Vec<viz.core.Delta> = []
+        for d in move unsettle_deltas { deltas.push(move d) }
+        deltas.push(.Questions { revision: rev, questions: all_qs })
         for w in move updated_watches {
             deltas.push(.WatchUpsert { revision: rev, watch: move w })
         }
@@ -180,13 +254,14 @@ pub fn Store.withdraw_question(
     false
 }
 
+/// Cancels all pending *blocking* ACP questions on server restart (preserving non-blocking `CaptainAsk` questions).
 pub fn Store.cancel_all_pending_questions(mut s: Store) -> bool needs { sql.Db } fails { sql.Error } {
     let token = "${s.instance.value}"
     let delta_opt = sql.tx_write(|mut tx: sql.Tx| -> Option<viz.core.Delta> {
-        let changed = tx.exec(sql"UPDATE questions SET status='cancelled' WHERE status='pending'")?
+        let changed = tx.exec(sql"UPDATE questions SET status='cancelled' WHERE status='pending' AND blocking=1")?
         if changed == 0 { return .None }
         let rev = viz.core.Revision { value: bump_head_tx(mut tx, token)?.revision }
-        .Some(.Questions { revision: rev, questions: [] })
+        .Some(.Questions { revision: rev, questions: load_pending_questions_tx(mut tx)? })
     })?
     if delta_opt is .Some(d) {
         let _ = s.events.push(move d)

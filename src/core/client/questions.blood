@@ -64,6 +64,20 @@ pub fn Client.pending_questions(c: Client, target: Option<viz.core.Target> = .No
     out
 }
 
+/// Returns all pending questions on `target` and every descendant thread in its subtree.
+pub fn Client.subtree_questions(c: Client, target: viz.core.Target) -> Vec<viz.core.PendingQuestion> {
+    let subtree = c.view.catalog.subtree(.Thread(target.thread))
+    let allowed = Set.new<viz.core.Target>()
+    for t in subtree { let _ = allowed.insert(t) }
+    let out: Vec<viz.core.PendingQuestion> = []
+    for q in c.view.questions {
+        if allowed.contains(q.target) {
+            out.push(q.clone())
+        }
+    }
+    out
+}
+
 /// Finds the next thread with a pending question, cycling deterministically after `after`.
 pub fn Client.next_blocked_thread(c: Client, after: Option<viz.core.Target> = .None) -> Option<viz.core.Target> {
     c.view.next_blocked_thread(after)

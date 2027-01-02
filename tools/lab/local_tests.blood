@@ -305,7 +305,7 @@ priv fn cut_setup_store(db_path: str) needs { std.sys.Fs, std.sys.Clock, std.sys
         let p_reply = r.submit_internal(cut_cmd(1u64, .NewProject { name: "SeedProj", cwd: proj_dir }), viz.core.Timestamp { value: 1u64 })?
         let .Some(.Project(pid)) = p_reply.allocated else { fail viz.runtime.Error.Storage }
         let lead = for t in r.catalog()?.threads {
-            if t.target.project == .Some(pid) && t.kind == .Lead { break t.target }
+            if t.target.project == .Some(pid) && t.kind == .Captain { break t.target }
         } else {
             fail viz.runtime.Error.Storage
         }
@@ -322,19 +322,19 @@ priv fn cut_run_commits(db_path: str) needs { std.sys.Fs, std.sys.Clock, std.sys
         let p_reply = r.submit_internal(cut_cmd(3u64, .NewProject { name: "CutProj", cwd: "/cut-proj" }), viz.core.Timestamp { value: 3u64 })?
         let .Some(.Project(pid)) = p_reply.allocated else { fail viz.runtime.Error.Storage }
         let cut_lead = for t in r.catalog()?.threads {
-            if t.target.project == .Some(pid) && t.kind == .Lead { break t.target }
+            if t.target.project == .Some(pid) && t.kind == .Captain { break t.target }
         } else {
             fail viz.runtime.Error.Storage
         }
         let s_reply = r.submit_internal(cut_cmd(4u64, .Send { thread: cut_lead.thread, prompt: "cut-turn" }), viz.core.Timestamp { value: 4u64 })?
         if !(s_reply.result is .Accepted(_)) { fail viz.runtime.Error.Storage }
-        let ops_ref = viz.core.ConnectorRef { kind: .Discord, profile: viz.core.ConnectorProfile.parse("ops")? }
-        let b_reply = r.submit_internal(cut_cmd(5u64, .CreateBot {
+        let ops_ref = viz.core.PlatformRef { kind: .Discord, profile: viz.core.PlatformProfile.parse("ops")? }
+        let b_reply = r.submit_internal(cut_cmd(5u64, .CreateCaptain {
             project: .None,
-            title: "CutBot",
+            title: viz.core.Label.parse("CutCaptain")?,
             cwd: .None,
             instructions: "cut-ops",
-            connectors: [ops_ref],
+            platforms: [ops_ref],
         }), viz.core.Timestamp { value: 5u64 })?
         if !(b_reply.result is .Accepted(_)) { fail viz.runtime.Error.Storage }
     }
@@ -357,9 +357,9 @@ priv fn cut_verify_store(db_path: str) -> bool needs { std.sys.Fs, std.sys.Clock
 
             let has_cut_proj = snap.catalog.projects.any { p => p.name == "CutProj" }
             let has_cut_turn = snap.turns.any { t => t.prompt == "cut-turn" }
-            let has_cut_bot = snap.catalog.threads.any { t => t.title == "CutBot" && t.kind == .Bot }
-            let .Ok(ops_ref) = try viz.core.ConnectorRef.parse("discord:ops") else { return false }
-            let ops_binding = r.find_thread_for_connector(ops_ref)
+            let has_cut_bot = snap.catalog.threads.any { t => t.title == "CutCaptain" && t.kind == .Captain }
+            let .Ok(ops_ref) = try viz.core.PlatformRef.parse("discord:ops") else { return false }
+            let ops_binding = r.find_thread_for_platform(ops_ref)
 
             let n_proj = snap.catalog.projects.len()
             let n_threads = snap.catalog.threads.len()
@@ -376,7 +376,7 @@ priv fn cut_verify_store(db_path: str) -> bool needs { std.sys.Fs, std.sys.Clock
                 return n_threads == 2u64 && n_turns == 2u64
             }
             let .Some((bound_target, _)) = ops_binding else { return false }
-            let bound_is_cut_bot = snap.catalog.threads.any { t => t.target == bound_target && t.title == "CutBot" && t.kind == .Bot }
+            let bound_is_cut_bot = snap.catalog.threads.any { t => t.target == bound_target && t.title == "CutCaptain" && t.kind == .Captain }
             n_threads == 3u64 && n_turns == 2u64 && bound_is_cut_bot
         }
     }

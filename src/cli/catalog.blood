@@ -5,7 +5,6 @@ priv struct Project {
     @std.Json(omit_empty) priv machine: Option<str> = .None
     @std.Json(omit_empty) priv machine_id: Option<u64> = .None
     @std.Json(omit_empty) priv is_local: Option<bool> = .None
-    priv lead: Option<u64>
     @std.Json(flatten) priv workspace: viz.core.Workspace
 }
 
@@ -46,9 +45,9 @@ priv fn unpack_machine_meta(meta: Option<(str, u64, bool)>) -> (Option<str>, Opt
     }
 }
 
-fn build_project_record(ws: viz.core.Workspace, lead: Option<u64>, machine_meta: Option<(str, u64, bool)> = .None) -> Project {
+fn build_project_record(ws: viz.core.Workspace, machine_meta: Option<(str, u64, bool)> = .None) -> Project {
     let (machine, machine_id, is_local) = unpack_machine_meta(machine_meta)
-    Project { machine, machine_id, is_local, lead, workspace: ws.clone() }
+    Project { machine, machine_id, is_local, workspace: ws.clone() }
 }
 
 fn build_thread_record(t: viz.core.Conversation, cwd: str, machine_meta: Option<(str, u64, bool)> = .None) -> Thread {
@@ -63,7 +62,7 @@ priv fn project_records(c: viz.core.client.Client, project: Option<viz.core.Proj
     let catalog = c.snapshot().catalog
     for p in catalog.projects {
         if project is .Some(pid) && pid != p.id { continue }
-        projects.push(build_project_record(p, c.project_lead(p.id.value)))
+        projects.push(build_project_record(p))
     }
     projects
 }
@@ -120,7 +119,9 @@ priv struct ThreadRowView {
     parent: Option<u64>
     title: str
     kind: viz.core.ThreadKind
-    connectors: Vec<viz.core.ConnectorRef>
+    status_text: Option<viz.core.StatusText>
+    needs_attention: bool
+    platforms: Vec<viz.core.PlatformRef>
     paused: bool
     archived: bool
     cwd: str
@@ -132,13 +133,17 @@ priv fn write_thread_row_view(mut out: std.io.StdoutWriter, row: ThreadRowView, 
     for _ in 0..depth { out.write_str("  ")? }
     let state = if row.archived { " [archived]" } else { "" }
     let kind_tag = match row.kind {
-        .Lead => " [lead]"
-        .Bot => " [bot]"
+        .Captain => " [captain]"
         .Thread => ""
     }
-    let conn_tag = ""
-    for c in row.connectors {
-        conn_tag.push(" [${c.format()}]")
+    let attn_tag = if row.needs_attention { " [!]" } else { "" }
+    let status_tag = match row.status_text {
+        .Some(st) => " — ${st.value}"
+        .None => ""
+    }
+    let plat_tag = ""
+    for p in row.platforms {
+        plat_tag.push(" [${p.format()}]")
     }
     let paused_tag = if row.paused { " [paused]" } else { "" }
     let active_tag = if row.active is .Some(a) {
@@ -156,7 +161,7 @@ priv fn write_thread_row_view(mut out: std.io.StdoutWriter, row: ThreadRowView, 
         .Some(p) if !p.is_empty() => "[$p]  "
         _ => ""
     }
-    out.write_str("$prefix${row.thread}  ${row.title}  (${row.project_name})  ${row.cwd}$kind_tag$conn_tag$paused_tag$active_tag$next_tag$state\n")?
+    out.write_str("$prefix${row.thread}  ${row.title}  (${row.project_name})  ${row.cwd}$kind_tag$attn_tag$status_tag$plat_tag$paused_tag$active_tag$next_tag$state\n")?
 }
 
 priv fn write_tree_branch_views(
@@ -209,6 +214,11 @@ priv fn write_threads(c: viz.core.client.Client, scope: viz.core.Scope, opts: Th
     let rows: Vec<ThreadRowView> = Vec.with_capacity(threads.len())
     for t in threads {
         let conv = t.conversation
+        let needs_attention = if conv.kind.is_captain() {
+            conv.needs_attention(c.subtree_questions(conv.target).view_of())
+        } else {
+            false
+        }
         rows.push(ThreadRowView {
             machine_prefix: .None,
             machine_id: .None,
@@ -217,7 +227,9 @@ priv fn write_threads(c: viz.core.client.Client, scope: viz.core.Scope, opts: Th
             parent: if conv.parent is .Some(p) { .Some(p.value) } else { .None },
             title: conv.title.clone(),
             kind: conv.kind,
-            connectors: conv.connectors.clone(),
+            status_text: conv.status_text.clone(),
+            needs_attention,
+            platforms: conv.platforms.clone(),
             paused: conv.paused,
             archived: conv.archived,
             cwd: conv.cwd.clone() ?? "",

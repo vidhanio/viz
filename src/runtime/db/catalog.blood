@@ -5,6 +5,7 @@ priv struct ProjectRow {
     priv id: u64
     priv name: str
     priv cwd: str
+    priv captain_thread_id: u64
 }
 
 @derive(sql.Row)
@@ -16,6 +17,12 @@ priv struct ThreadRow {
     priv cwd: Option<str>
     priv kind: str
     priv instructions: str
+    priv crew_instructions: str
+    priv instructions_rev: u64
+    priv crew_instructions_rev: u64
+    priv status_text: str
+    priv settled_at: Option<u64>
+    priv last_news_at: u64
     priv paused: u64
     priv wipe_gen: u64
     priv context_since: u64
@@ -27,9 +34,9 @@ priv struct ThreadRow {
 }
 
 @derive(sql.Row)
-priv struct ConnectorBindingRow {
+priv struct PlatformBindingRow {
     priv thread_id: u64
-    priv kind: str
+    priv platform: str
     priv profile: str
 }
 
@@ -41,6 +48,7 @@ priv struct TargetColsRow {
 
 @derive(Copy, sql.Row)
 priv struct ThreadEdgeRow {
+    priv project_id: Option<u64>
     priv id: u64
     priv parent_id: u64
 }
@@ -48,20 +56,66 @@ priv struct ThreadEdgeRow {
 @derive(sql.Row)
 priv struct ThreadFlagsRow {
     priv project_id: Option<u64>
+    priv title: str
+    priv parent_id: Option<u64>
     priv archived: u64
     priv paused: u64
     priv halted: u64
     priv kind: str
     priv wipe_gen: u64
     priv context_since: u64
+    priv status_text: str
 }
 
 @derive(Copy, sql.Row)
-priv struct ConnectorThreadRow {
+priv struct PlatformThreadRow {
     priv project_id: Option<u64>
     priv thread_id: u64
     priv paused: u64
 }
+
+@derive(sql.Row)
+priv struct ParentKindRow {
+    priv parent_id: Option<u64>
+    priv kind: str
+}
+
+@derive(sql.Row)
+priv struct UnreadUserQueueRow {
+    priv id: u64
+    priv prompt: str
+}
+
+/// Pending notice recorded in `captain_notices` to be surfaced to a Captain on its next non-slash turn.
+@derive(Eq)
+pub struct CaptainNotice {
+    pub id: u64
+    pub captain_thread_id: viz.core.Thread
+    pub subject_thread_id: viz.core.Thread
+    pub subject_title: str
+    pub kind: viz.core.CaptainNoticeKind
+    pub body: str
+    pub created_at: viz.core.Timestamp
+}
+
+@derive(sql.Row)
+priv struct CaptainNoticeRow {
+    priv id: u64
+    priv captain_thread_id: u64
+    priv subject_thread_id: u64
+    priv subject_title: str
+    priv kind: str
+    priv body: str
+    priv created_at: u64
+}
+
+@derive(Copy, sql.Row)
+priv struct ReadyMoveCaptainRow {
+    priv project_id: Option<u64>
+    priv captain_thread_id: u64
+}
+
+pub const CAPTAIN_MOVE_SETTLE_NS: u64 = 1_000_000_000u64
 
 priv fn check_name(name: str) fails { viz.core.Refusal } {
     let number: Option<u64> = try std.num.parse_u64(name)
@@ -117,7 +171,7 @@ fn thread_exists(target: viz.core.Target) -> bool needs { sql.Db } fails { sql.E
 fn resolve_thread_flags_tx(mut tx: sql.Tx, thread: viz.core.Thread) -> Option<(viz.core.Target, ThreadFlagsRow)> needs { sql.Db } fails { sql.Error } {
     if !valid_sql_id(thread.value) { return .None }
     let tid = thread.value
-    let .Some(row) = tx.query_opt<ThreadFlagsRow>(sql"SELECT project_id, archived, paused, halted, kind, wipe_gen, context_since FROM threads WHERE id=$tid")? else {
+    let .Some(row) = tx.query_opt<ThreadFlagsRow>(sql"SELECT project_id, title, parent_id, archived, paused, halted, kind, wipe_gen, context_since, status_text FROM threads WHERE id=$tid")? else {
         return .None
     }
     .Some((target_from_cols(row.project_id, tid), row))
@@ -161,20 +215,15 @@ fn subtree_targets_tx(mut tx: sql.Tx, scope: viz.core.Scope) -> Vec<viz.core.Tar
             let .Some(root) = resolve_thread_tx(mut tx, tid)? else { return [] }
             let root_id = root.thread.value
             // bsqlite does not support WITH RECURSIVE: probe immediate children via threads_by_parent
-            // (1 indexed query for leaf threads), then load same-project parent edges in 1 query for subtrees.
+            // (1 indexed query for leaf threads), then load all parent edges in 1 query for subtrees
+            // (supports cross-project children reparented under a standalone Captain).
             let direct = tx.query_as<TargetColsRow>(sql"SELECT project_id, id FROM threads WHERE parent_id=$root_id ORDER BY id ASC")?
             if direct.is_empty() { return [root] }
-            let edges = match root.project {
-                .Some(pid) => {
-                    let p = pid.value
-                    tx.query_as<ThreadEdgeRow>(sql"SELECT id, parent_id FROM threads WHERE project_id=$p AND parent_id IS NOT NULL ORDER BY id ASC")?
-                }
-                .None => tx.query_as<ThreadEdgeRow>(sql"SELECT id, parent_id FROM threads WHERE project_id IS NULL AND parent_id IS NOT NULL ORDER BY id ASC")?
-            }
-            let by_parent = Map.new<u64, Vec<u64>>()
+            let edges = tx.query_as<ThreadEdgeRow>(sql"SELECT project_id, id, parent_id FROM threads WHERE parent_id IS NOT NULL ORDER BY id ASC")?
+            let by_parent = Map.new<u64, Vec<viz.core.Target>>()
             for e in edges {
                 let list = by_parent.remove(e.parent_id) ?? []
-                list.push(e.id)
+                list.push(target_from_cols(e.project_id, e.id))
                 by_parent.insert(e.parent_id, move list)
             }
             let out: Vec<viz.core.Target> = [root]
@@ -185,9 +234,9 @@ fn subtree_targets_tx(mut tx: sql.Tx, scope: viz.core.Scope) -> Vec<viz.core.Tar
                 let cur_id = out[idx].thread.value
                 idx += 1
                 if by_parent.get_view(cur_id) is .Some(children) {
-                    for ch_id in children {
-                        if visited.insert(ch_id) {
-                            out.push(viz.core.Target { project: root.project, thread: viz.core.Thread { value: ch_id } })
+                    for ch in children {
+                        if visited.insert(ch.thread.value) {
+                            out.push(ch)
                         }
                     }
                 }
@@ -222,15 +271,22 @@ fn check_not_busy_tx(mut tx: sql.Tx, scope: viz.core.Scope) needs { sql.Db } fai
 
 priv fn build_conversation(
     row: ThreadRow,
-    connectors: Vec<viz.core.ConnectorRef>,
+    platforms: Vec<viz.core.PlatformRef>,
     ephemeral: view EphemeralActivity,
 ) -> viz.core.Conversation fails { sql.Error } {
     let target = target_from_cols(row.project_id, row.id)
     let parent: Option<viz.core.Thread> = row.parent_id.map { move p => viz.core.Thread { value: p } }
     let kind = thread_kind_from_str(row.kind)?
     let next_selection = parse_selection_cols(row.harness, row.model, row.effort)?
-    let sorted_conns = connectors.clone()
-    sorted_conns.sort()
+    let sorted_plats = platforms.clone()
+    sorted_plats.sort()
+    let status_text: Option<viz.core.StatusText> = if row.status_text.is_empty() {
+        .None
+    } else {
+        let .Ok(parsed) = try viz.core.StatusText.parse(row.status_text) else { fail .Decode }
+        .Some(parsed)
+    }
+    let settled_at: Option<viz.core.Timestamp> = row.settled_at.map { move ts => viz.core.Timestamp { value: ts } }
     viz.core.Conversation {
         target,
         title: row.title.clone(),
@@ -238,7 +294,13 @@ priv fn build_conversation(
         cwd: row.cwd.clone(),
         kind,
         instructions: row.instructions.clone(),
-        connectors: sorted_conns,
+        crew_instructions: row.crew_instructions.clone(),
+        instructions_rev: row.instructions_rev,
+        crew_instructions_rev: row.crew_instructions_rev,
+        status_text,
+        settled_at,
+        last_news_at: viz.core.Timestamp { value: row.last_news_at },
+        platforms: sorted_plats,
         paused: row.paused == 1,
         wipe_gen: viz.core.WipeGeneration { value: row.wipe_gen },
         context_since: viz.core.EntryPos { value: row.context_since },
@@ -255,16 +317,16 @@ fn load_thread_tx(
     ephemeral: view EphemeralActivity,
 ) -> Option<viz.core.Conversation> needs { sql.Db } fails { sql.Error } {
     if !valid_sql_id(tid) { return .None }
-    let .Some(row) = tx.query_opt<ThreadRow>(sql"SELECT id, project_id, title, parent_id, cwd, kind, instructions, paused, wipe_gen, context_since, archived, halted, harness, model, effort FROM threads WHERE id=$tid")? else {
+    let .Some(row) = tx.query_opt<ThreadRow>(sql"SELECT id, project_id, title, parent_id, cwd, kind, instructions, crew_instructions, instructions_rev, crew_instructions_rev, status_text, settled_at, last_news_at, paused, wipe_gen, context_since, archived, halted, harness, model, effort FROM threads WHERE id=$tid")? else {
         return .None
     }
-    let conns: Vec<viz.core.ConnectorRef> = []
-    for cb in (tx.query_as<ConnectorBindingRow>(sql"SELECT thread_id, kind, profile FROM connector_bindings WHERE thread_id=$tid ORDER BY kind ASC, profile ASC")?) {
-        let .Ok(k) = try viz.core.ConnectorKind.parse(cb.kind) else { fail .Decode }
-        let .Ok(p) = try viz.core.ConnectorProfile.parse(cb.profile) else { fail .Decode }
-        conns.push(viz.core.ConnectorRef { kind: k, profile: p })
+    let plats: Vec<viz.core.PlatformRef> = []
+    for pb in (tx.query_as<PlatformBindingRow>(sql"SELECT thread_id, platform, profile FROM platform_bindings WHERE thread_id=$tid ORDER BY platform ASC, profile ASC")?) {
+        let .Ok(k) = try viz.core.PlatformKind.parse(pb.platform) else { fail .Decode }
+        let .Ok(p) = try viz.core.PlatformProfile.parse(pb.profile) else { fail .Decode }
+        plats.push(viz.core.PlatformRef { kind: k, profile: p })
     }
-    .Some(build_conversation(row, conns, ephemeral)?)
+    .Some(build_conversation(row, plats, ephemeral)?)
 }
 
 fn load_catalog_with_projects_tx(
@@ -273,40 +335,44 @@ fn load_catalog_with_projects_tx(
     ephemeral: view EphemeralActivity,
 ) -> (viz.core.Catalog, Map<u64, Option<u64>>) needs { sql.Db } fails { sql.Error } {
     let catalog = viz.core.Catalog { default_cwd: default_cwd.clone() }
-    for row in (tx.query_as<ProjectRow>(sql"SELECT id, name, cwd FROM projects ORDER BY id ASC")?) {
+    for row in (tx.query_as<ProjectRow>(sql"SELECT id, name, cwd, captain_thread_id FROM projects ORDER BY id ASC")?) {
         catalog.projects.push(viz.core.Workspace {
             id: viz.core.Project { value: row.id },
             name: row.name.clone(),
             cwd: row.cwd.clone(),
+            captain: viz.core.Thread { value: row.captain_thread_id },
         })
     }
     let thread_projects = Map.new<u64, Option<u64>>()
-    let thread_persistent = Map.new<u64, bool>()
-    let bindings_by_thread = Map.new<u64, Vec<viz.core.ConnectorRef>>()
-    let thread_rows = tx.query_as<ThreadRow>(sql"SELECT id, project_id, title, parent_id, cwd, kind, instructions, paused, wipe_gen, context_since, archived, halted, harness, model, effort FROM threads ORDER BY id ASC")?
+    let thread_captain = Map.new<u64, bool>()
+    let bindings_by_thread = Map.new<u64, Vec<viz.core.PlatformRef>>()
+    let thread_rows = tx.query_as<ThreadRow>(sql"SELECT id, project_id, title, parent_id, cwd, kind, instructions, crew_instructions, instructions_rev, crew_instructions_rev, status_text, settled_at, last_news_at, paused, wipe_gen, context_since, archived, halted, harness, model, effort FROM threads ORDER BY id ASC")?
     for row in thread_rows {
         let kind = thread_kind_from_str(row.kind)?
         thread_projects.insert(row.id, row.project_id)
-        thread_persistent.insert(row.id, kind.is_persistent())
+        thread_captain.insert(row.id, kind.is_captain())
     }
-    for row in (tx.query_as<ConnectorBindingRow>(sql"SELECT thread_id, kind, profile FROM connector_bindings ORDER BY thread_id ASC, kind ASC, profile ASC")?) {
-        let .Some(true) = thread_persistent.lookup(row.thread_id) else { fail .Decode }
-        let .Ok(kind) = try viz.core.ConnectorKind.parse(row.kind) else { fail .Decode }
-        let .Ok(profile) = try viz.core.ConnectorProfile.parse(row.profile) else { fail .Decode }
+    for row in (tx.query_as<PlatformBindingRow>(sql"SELECT thread_id, platform, profile FROM platform_bindings ORDER BY thread_id ASC, platform ASC, profile ASC")?) {
+        let .Some(true) = thread_captain.lookup(row.thread_id) else { fail .Decode }
+        let .Ok(kind) = try viz.core.PlatformKind.parse(row.platform) else { fail .Decode }
+        let .Ok(profile) = try viz.core.PlatformProfile.parse(row.profile) else { fail .Decode }
         let list = bindings_by_thread.remove(row.thread_id) ?? []
-        list.push(viz.core.ConnectorRef { kind, profile })
+        list.push(viz.core.PlatformRef { kind, profile })
         bindings_by_thread.insert(row.thread_id, move list)
     }
     for row in thread_rows {
         let tid = row.id
-        let conns = bindings_by_thread.remove(tid) ?? []
-        catalog.threads.push(build_conversation(row, conns, ephemeral)?)
+        let plats = bindings_by_thread.remove(tid) ?? []
+        catalog.threads.push(build_conversation(row, plats, ephemeral)?)
     }
     for conv in catalog.threads {
         if conv.parent is .Some(parent_thread) {
             if parent_thread == conv.target.thread { fail .Decode }
             let .Some(parent_proj) = thread_projects.lookup(parent_thread.value) else { fail .Decode }
-            if parent_proj != conv.target.project_u64() { fail .Decode }
+            let child_proj: Option<u64> = conv.target.project.map { move p => p.value }
+            if parent_proj != child_proj && thread_captain.lookup(parent_thread.value) != .Some(true) {
+                fail .Decode
+            }
         }
     }
     (catalog, thread_projects)
@@ -342,6 +408,9 @@ priv struct ThreadRuntimeMetaRow {
     priv project_cwd: Option<str>
     priv kind: str
     priv instructions: str
+    priv instructions_rev: u64
+    priv parent_crew_instructions: str
+    priv parent_crew_instructions_rev: u64
     priv context_since: u64
     priv archived: u64
     priv harness: Option<str>
@@ -355,6 +424,9 @@ pub struct ThreadRuntimeMeta {
     pub cwd: str
     pub selection: viz.core.AgentSelection
     pub instructions: str
+    pub instructions_rev: u64
+    pub parent_crew_instructions: str
+    pub parent_crew_instructions_rev: u64
     pub kind: viz.core.ThreadKind
     pub context_since: viz.core.EntryPos
     pub archived: bool
@@ -376,7 +448,17 @@ pub fn Store.thread_directory(s: Store, target: viz.core.Target) -> str needs { 
 pub fn Store.thread_runtime_meta(s: Store, target: viz.core.Target) -> Option<ThreadRuntimeMeta> needs { sql.Db } fails { sql.Error } {
     if !valid_sql_id(target.thread.value) { return .None }
     let tid = target.thread.value
-    let .Some(row) = sql"SELECT t.project_id, t.id, t.cwd AS thread_cwd, p.cwd AS project_cwd, t.kind, t.instructions, t.context_since, t.archived, t.harness, t.model, t.effort FROM threads t LEFT JOIN projects p ON p.id = t.project_id WHERE t.id=$tid".query_opt<ThreadRuntimeMetaRow>()? else {
+    let .Some(row) = sql"""
+SELECT t.project_id, t.id, t.cwd AS thread_cwd, p.cwd AS project_cwd,
+       t.kind, t.instructions, t.instructions_rev,
+       COALESCE(par.crew_instructions, '') AS parent_crew_instructions,
+       COALESCE(par.crew_instructions_rev, 0) AS parent_crew_instructions_rev,
+       t.context_since, t.archived, t.harness, t.model, t.effort
+FROM threads t
+LEFT JOIN projects p ON p.id = t.project_id
+LEFT JOIN threads par ON par.id = t.parent_id AND par.kind = 'captain'
+WHERE t.id=$tid
+""".query_opt<ThreadRuntimeMetaRow>()? else {
         return .None
     }
     if target_from_cols(row.project_id, row.id) != target { return .None }
@@ -388,33 +470,145 @@ pub fn Store.thread_runtime_meta(s: Store, target: viz.core.Target) -> Option<Th
         cwd,
         selection,
         instructions: row.instructions,
+        instructions_rev: row.instructions_rev,
+        parent_crew_instructions: row.parent_crew_instructions,
+        parent_crew_instructions_rev: row.parent_crew_instructions_rev,
         kind,
         context_since: viz.core.EntryPos { value: row.context_since },
         archived: row.archived == 1,
     })
 }
 
-pub fn Store.project_lead(s: Store, project: viz.core.Project) -> Option<viz.core.Target> needs { sql.Db } fails { sql.Error } {
-    let _ = s.machine
-    if !valid_sql_id(project.value) { return .None }
-    let pid = project.value
-    let .Some(tid) = sql"SELECT id FROM threads WHERE project_id=$pid AND kind='lead' LIMIT 1".scalar_opt<u64>()? else {
-        return .None
-    }
-    .Some(viz.core.Target { project: .Some(project), thread: viz.core.Thread { value: tid } })
-}
-
-pub fn Store.find_thread_for_connector(
+pub fn Store.find_thread_for_platform(
     s: Store,
-    binding: viz.core.ConnectorRef,
+    binding: viz.core.PlatformRef,
 ) -> Option<(viz.core.Target, bool)> needs { sql.Db } fails { sql.Error } {
     let _ = s.machine
     let kind_str = binding.kind.as_str()
     let prof: str = binding.profile.value
-    let .Some(row) = sql"SELECT t.project_id, cb.thread_id, t.paused FROM connector_bindings cb JOIN threads t ON t.id = cb.thread_id WHERE cb.kind=$kind_str AND cb.profile=$prof AND t.kind IN ('lead','bot')".query_opt<ConnectorThreadRow>()? else {
+    let .Some(row) = sql"SELECT t.project_id, pb.thread_id, t.paused FROM platform_bindings pb JOIN threads t ON t.id = pb.thread_id WHERE pb.platform=$kind_str AND pb.profile=$prof AND t.kind='captain'".query_opt<PlatformThreadRow>()? else {
         return .None
     }
     .Some((target_from_cols(row.project_id, row.thread_id), row.paused == 1))
+}
+
+/// Walks `start_tid` and its ancestor `parent_id` chain, updating `last_news_at = now` and
+/// clearing `settled_at = NULL` on every owning `Captain`, returning `.ThreadUpsert` deltas.
+fn unsettle_captain_ancestors_tx(
+    mut tx: sql.Tx,
+    start_tid: u64,
+    revision: viz.core.Revision,
+    now: viz.core.Timestamp,
+    ephemeral: view EphemeralActivity,
+) -> Vec<viz.core.Delta> needs { sql.Db } fails { sql.Error } {
+    let deltas: Vec<viz.core.Delta> = []
+    let visited = Set.new<u64>()
+    let cur: Option<u64> = .Some(start_tid)
+    let ts = now.value
+    while cur is .Some(cid) {
+        if !visited.insert(cid) { break }
+        let .Some(row) = tx.query_opt<ParentKindRow>(sql"SELECT parent_id, kind FROM threads WHERE id=$cid")? else { break }
+        if row.kind == "captain" {
+            let _ = tx.exec(sql"UPDATE threads SET last_news_at=$ts, settled_at=NULL WHERE id=$cid")?
+            if load_thread_tx(mut tx, cid, ephemeral)? is .Some(conv) {
+                deltas.push(.ThreadUpsert { revision, thread: conv })
+            }
+        }
+        cur = row.parent_id
+    }
+    deltas
+}
+
+/// Inserts a `captain_notices` row when a user sends directly to a regular thread owned by a Captain.
+fn record_direct_worker_chat_notice_tx(
+    mut tx: sql.Tx,
+    subject_tid: u64,
+    subject_title: str,
+    parent_id: Option<u64>,
+    prompt: str,
+    now: viz.core.Timestamp,
+) needs { sql.Db } fails { sql.Error } {
+    let .Some(pid) = parent_id else { return }
+    let is_cap = tx.scalar_opt<u64>(sql"SELECT 1 FROM threads WHERE id=$pid AND kind='captain' LIMIT 1")?.is_some()
+    if !is_cap { return }
+    let body = truncate_utf8_bytes(prompt.trim(), 500u64)
+    let ts = now.value
+    let kind_str = viz.core.CaptainNoticeKind.Said.as_str()
+    let _ = tx.exec(sql"INSERT INTO captain_notices(captain_thread_id, subject_thread_id, subject_title, kind, body, created_at, told) VALUES($pid, $subject_tid, $subject_title, $kind_str, $body, $ts, 0)")?
+}
+
+/// Loads all untold `captain_notices` for `captain` in ascending ID order and marks them `told = 1`.
+pub fn Store.take_untold_captain_notices(
+    mut s: Store,
+    captain: viz.core.Thread,
+) -> Vec<CaptainNotice> needs { sql.Db } fails { sql.Error } {
+    let _ = s.machine
+    if !valid_sql_id(captain.value) { return [] }
+    let cid = captain.value
+    sql.tx_write(|mut tx: sql.Tx| -> Vec<CaptainNotice> {
+        let rows = tx.query_as<CaptainNoticeRow>(sql"SELECT id, captain_thread_id, subject_thread_id, subject_title, kind, body, created_at FROM captain_notices WHERE captain_thread_id=$cid AND told=0 ORDER BY id ASC")?
+        if rows.is_empty() { return [] }
+        let max_id = rows[rows.len() - 1].id
+        let _ = tx.exec(sql"UPDATE captain_notices SET told=1 WHERE captain_thread_id=$cid AND told=0 AND id<=$max_id")?
+        let out: Vec<CaptainNotice> = Vec.with_capacity(rows.len())
+        for r in rows {
+            let .Ok(kind) = try viz.core.CaptainNoticeKind.parse(r.kind) else { fail .Decode }
+            out.push(CaptainNotice {
+                id: r.id,
+                captain_thread_id: viz.core.Thread { value: r.captain_thread_id },
+                subject_thread_id: viz.core.Thread { value: r.subject_thread_id },
+                subject_title: r.subject_title.clone(),
+                kind,
+                body: r.body.clone(),
+                created_at: viz.core.Timestamp { value: r.created_at },
+            })
+        }
+        out
+    })?
+}
+
+/// Enqueues ONE `origin = .System` `MOVED_PROMPT` wakeup for each idle, unpaused, unhalted Captain
+/// whose untold `taken` notices have settled for at least 1 second (`CAPTAIN_MOVE_SETTLE_NS`).
+pub fn Store.tick_captain_moves(
+    mut s: Store,
+    now: viz.core.Timestamp,
+) -> Vec<viz.core.Target> needs { sql.Db } fails { sql.Error } {
+    if now.value < CAPTAIN_MOVE_SETTLE_NS { return [] }
+    let cutoff = now.value - CAPTAIN_MOVE_SETTLE_NS
+    let token = "${s.instance.value}"
+    let woken: Vec<viz.core.Target> = []
+    loop {
+        let next_res = sql.tx_write(|mut tx: sql.Tx| -> Option<(viz.core.Target, Vec<viz.core.Delta>)> {
+            let .Some(row) = tx.query_opt<ReadyMoveCaptainRow>(sql"""
+SELECT c.project_id, cn.captain_thread_id
+FROM captain_notices cn
+JOIN threads c ON c.id = cn.captain_thread_id
+WHERE cn.told = 0
+  AND cn.kind = 'taken'
+  AND c.kind = 'captain'
+  AND c.archived = 0
+  AND c.paused = 0
+  AND c.halted = 0
+  AND NOT EXISTS (SELECT 1 FROM turns tu WHERE tu.pending = 1 AND tu.thread_id = c.id)
+  AND NOT EXISTS (SELECT 1 FROM queue q WHERE q.thread_id = c.id AND q.state IN ('waiting', 'steering'))
+GROUP BY cn.captain_thread_id, c.project_id
+HAVING MAX(cn.created_at) <= $cutoff
+ORDER BY cn.captain_thread_id ASC
+LIMIT 1
+""")? else {
+                return .None
+            }
+            let target = target_from_cols(row.project_id, row.captain_thread_id)
+            let rev = viz.core.Revision { value: bump_head_tx(mut tx, token)?.revision }
+            let deltas = dispatch_synthetic_tx(mut tx, target, MOVED_PROMPT, rev, now, .System)?
+            if deltas.is_empty() { return .None }
+            .Some((target, deltas))
+        })?
+        let .Some((target, deltas)) = next_res else { break }
+        let _ = s.events.push_all(move deltas)
+        woken.push(target)
+    }
+    woken
 }
 
 priv fn insert_thread_row_tx(mut tx: sql.Tx, conv: view viz.core.Conversation) needs { sql.Db } fails { sql.Error } {
@@ -425,14 +619,17 @@ priv fn insert_thread_row_tx(mut tx: sql.Tx, conv: view viz.core.Conversation) n
     let cwd: Option<str> = conv.cwd.clone()
     let kind = conv.kind.as_str()
     let instr = conv.instructions
+    let crew_instr = conv.crew_instructions
+    let instr_rev = conv.instructions_rev
+    let crew_rev = conv.crew_instructions_rev
     let h: Option<str> = conv.next_selection.harness.clone().map { move x => x.value }
     let m: Option<str> = conv.next_selection.model.clone().map { move x => x.value }
     let e: Option<str> = conv.next_selection.effort.clone().map { move x => x.value }
-    let _ = tx.exec(sql"INSERT INTO threads(id, project_id, title, parent_id, cwd, kind, instructions, harness, model, effort) VALUES($tid, $pid_opt, $title, $parent_id, $cwd, $kind, $instr, $h, $m, $e)")?
-    for conn in conv.connectors {
-        let kind_str = conn.kind.as_str()
-        let prof: str = conn.profile.value
-        let _ = tx.exec(sql"INSERT INTO connector_bindings(thread_id, kind, profile) VALUES($tid, $kind_str, $prof)")?
+    let _ = tx.exec(sql"INSERT INTO threads(id, project_id, title, parent_id, cwd, kind, instructions, crew_instructions, instructions_rev, crew_instructions_rev, harness, model, effort) VALUES($tid, $pid_opt, $title, $parent_id, $cwd, $kind, $instr, $crew_instr, $instr_rev, $crew_rev, $h, $m, $e)")?
+    for plat in conv.platforms {
+        let kind_str = plat.kind.as_str()
+        let prof: str = plat.profile.value
+        let _ = tx.exec(sql"INSERT INTO platform_bindings(thread_id, platform, profile) VALUES($tid, $kind_str, $prof)")?
     }
 }
 
@@ -451,13 +648,13 @@ priv fn tx_new_project(
     let next_t = tx.scalar<u64>(sql"SELECT next_thread FROM head WHERE singleton=1")?
     if next_p >= std.i64.MAX.to_u64() || next_t >= std.i64.MAX.to_u64() { fail viz.core.Refusal.Invalid }
     let pid = viz.core.Project { value: next_p }
-    let lead = viz.core.Conversation {
+    let captain = viz.core.Conversation {
         target: viz.core.Target { project: .Some(pid), thread: viz.core.Thread { value: next_t } },
-        title: "$name lead",
-        kind: .Lead,
+        title: "$name captain",
+        kind: .Captain,
     }
-    let _ = tx.exec(sql"INSERT INTO projects(id, name, cwd) VALUES($next_p, $name, $cwd)")?
-    insert_thread_row_tx(mut tx, lead)?
+    let _ = tx.exec(sql"INSERT INTO projects(id, name, cwd, captain_thread_id) VALUES($next_p, $name, $cwd, $next_t)")?
+    insert_thread_row_tx(mut tx, captain)?
     let np1 = next_p + 1
     let nt1 = next_t + 1
     let _ = tx.exec(sql"UPDATE head SET next_project=$np1, next_thread=$nt1 WHERE singleton=1")?
@@ -522,14 +719,15 @@ priv fn tx_start_thread(
     }
 }
 
-priv fn tx_create_bot(
+priv fn tx_create_captain(
     mut tx: sql.Tx,
     default_cwd: str,
     project: Option<viz.core.Project>,
-    title: str,
+    title: viz.core.Label,
     cwd: Option<str>,
     instructions: str,
-    connectors: Vec<viz.core.ConnectorRef>,
+    crew_instructions: str,
+    platforms: Vec<viz.core.PlatformRef>,
     revision: viz.core.Revision,
     dir_ok: bool,
     ephemeral: view EphemeralActivity,
@@ -540,8 +738,8 @@ priv fn tx_create_bot(
     let next_t = tx.scalar<u64>(sql"SELECT next_thread FROM head WHERE singleton=1")?
     if next_t >= std.i64.MAX.to_u64() { fail viz.core.Refusal.Invalid }
     let resolved = viz.core.Target { project, thread: viz.core.Thread { value: next_t } }
-    let resolved_title = if title.is_empty() { "Bot $next_t" } else { title.clone() }
-    check_name(resolved_title)?
+    let title_str: str = title.value
+    check_name(title_str)?
     let resolved_cwd: Option<str> = match cwd {
         .Some(dir) => {
             check_path(dir, dir_ok)?
@@ -549,25 +747,29 @@ priv fn tx_create_bot(
         }
         .None => .None
     }
-    if instructions.contains("\0") { fail viz.core.Refusal.Invalid }
-    let seen_kinds = Set.new<viz.core.ConnectorKind>()
-    for c in connectors {
-        if !seen_kinds.insert(c.kind) { fail viz.core.Refusal.Invalid }
-        let kind_str = c.kind.as_str()
-        let prof: str = c.profile.value
-        if tx.scalar<u64>(sql"SELECT COUNT(*) FROM connector_bindings WHERE kind=$kind_str AND profile=$prof")? > 0 {
+    if instructions.contains("\0") || crew_instructions.contains("\0") { fail viz.core.Refusal.Invalid }
+    let seen_kinds = Set.new<viz.core.PlatformKind>()
+    for p in platforms {
+        if !seen_kinds.insert(p.kind) { fail viz.core.Refusal.Invalid }
+        let kind_str = p.kind.as_str()
+        let prof: str = p.profile.value
+        if tx.scalar<u64>(sql"SELECT COUNT(*) FROM platform_bindings WHERE platform=$kind_str AND profile=$prof")? > 0 {
             fail viz.core.Refusal.AlreadyCreated
         }
     }
-    let sorted_connectors = connectors.clone()
-    sorted_connectors.sort()
+    let sorted_platforms = platforms.clone()
+    sorted_platforms.sort()
+    let crew_rev: u64 = if crew_instructions.trim().is_empty() { 0u64 } else { 1u64 }
     let conv = viz.core.Conversation {
         target: resolved,
-        title: resolved_title,
+        title: title_str.clone(),
         cwd: resolved_cwd,
-        kind: .Bot,
+        kind: .Captain,
         instructions: instructions.clone(),
-        connectors: sorted_connectors,
+        crew_instructions: crew_instructions.clone(),
+        instructions_rev: 1u64,
+        crew_instructions_rev: crew_rev,
+        platforms: sorted_platforms,
     }
     insert_thread_row_tx(mut tx, conv)?
     let nt1 = next_t + 1
@@ -690,8 +892,9 @@ priv fn tx_delete(
     if seen != current_rev { fail viz.core.Refusal.Invalid }
     if target is .Thread(tid) {
         let tv = tid.value
-        let kind = tx.scalar<str>(sql"SELECT kind FROM threads WHERE id=$tv")?
-        if kind == "lead" { fail viz.core.Refusal.Invalid }
+        if tx.scalar_opt<u64>(sql"SELECT 1 FROM projects WHERE captain_thread_id=$tv LIMIT 1")?.is_some() {
+            fail viz.core.Refusal.Invalid
+        }
         if tx.scalar<u64>(sql"SELECT COUNT(*) FROM threads WHERE parent_id=$tv")? > 0 {
             fail viz.core.Refusal.HasChildren
         }
@@ -729,53 +932,233 @@ priv fn tx_select(
     TxMutation { deltas: [.ThreadUpsert { revision, thread: conv }] }
 }
 
-priv fn tx_update_bot(
+priv fn tx_update_captain(
     mut tx: sql.Tx,
     thread: viz.core.Thread,
     instructions: Option<str>,
-    connector: viz.core.ConnectorBindingPatch,
+    crew_instructions: Option<str>,
+    platform: viz.core.PlatformBindingPatch,
     revision: viz.core.Revision,
     ephemeral: view EphemeralActivity,
 ) -> TxMutation needs { sql.Db } fails { sql.Error, viz.core.Refusal } {
     let .Some((target, flags)) = resolve_thread_flags_tx(mut tx, thread)? else { fail viz.core.Refusal.UnknownThread }
     if flags.archived == 1 { fail viz.core.Refusal.Archived }
-    if instructions.is_none() && connector == .Unchanged { fail viz.core.Refusal.Invalid }
-    if !thread_kind_from_str(flags.kind)?.is_persistent() { fail viz.core.Refusal.Invalid }
+    if instructions.is_none() && crew_instructions.is_none() && platform == .Unchanged { fail viz.core.Refusal.Invalid }
+    if !thread_kind_from_str(flags.kind)?.is_captain() { fail viz.core.Refusal.Invalid }
     if instructions is .Some(text) && text.contains("\0") { fail viz.core.Refusal.Invalid }
+    if crew_instructions is .Some(text) && text.contains("\0") { fail viz.core.Refusal.Invalid }
     let tid = target.thread.value
-    if connector is .Bind(cref) {
-        let kind_str = cref.kind.as_str()
-        let prof: str = cref.profile.value
-        if tx.scalar<u64>(sql"SELECT COUNT(*) FROM connector_bindings WHERE kind=$kind_str AND profile=$prof AND thread_id<>$tid")? > 0 {
+    if platform is .Bind(pref) {
+        let kind_str = pref.kind.as_str()
+        let prof: str = pref.profile.value
+        if tx.scalar<u64>(sql"SELECT COUNT(*) FROM platform_bindings WHERE platform=$kind_str AND profile=$prof AND thread_id<>$tid")? > 0 {
             fail viz.core.Refusal.AlreadyCreated
         }
     }
     if instructions is .Some(text) {
-        let n = tx.exec(sql"UPDATE threads SET instructions=$text WHERE id=$tid")?
+        let n = tx.exec(sql"UPDATE threads SET instructions=$text, instructions_rev=instructions_rev+1 WHERE id=$tid")?
         if n != 1 { fail sql.Error.Decode }
-        let _ = tx.exec(sql"DELETE FROM sessions WHERE thread_id=$tid")?
     }
-    match connector {
+    if crew_instructions is .Some(text) {
+        let n = tx.exec(sql"UPDATE threads SET crew_instructions=$text, crew_instructions_rev=crew_instructions_rev+1 WHERE id=$tid")?
+        if n != 1 { fail sql.Error.Decode }
+    }
+    match platform {
         .Unchanged => {}
-        .Bind(cref) => {
-            let kind_str = cref.kind.as_str()
-            let prof: str = cref.profile.value
+        .Bind(pref) => {
+            let kind_str = pref.kind.as_str()
+            let prof: str = pref.profile.value
             let _ = tx.exec(sql"""
-INSERT INTO connector_bindings(thread_id, kind, profile)
+INSERT INTO platform_bindings(thread_id, platform, profile)
 VALUES($tid, $kind_str, $prof)
-ON CONFLICT(thread_id, kind) DO UPDATE SET profile = excluded.profile
+ON CONFLICT(thread_id, platform) DO UPDATE SET profile = excluded.profile
 """)?
         }
         .Unbind(kind) => {
             let kind_str = kind.as_str()
-            let _ = tx.exec(sql"DELETE FROM connector_bindings WHERE thread_id=$tid AND kind=$kind_str")?
+            let _ = tx.exec(sql"DELETE FROM platform_bindings WHERE thread_id=$tid AND platform=$kind_str")?
         }
         .ClearAll => {
-            let _ = tx.exec(sql"DELETE FROM connector_bindings WHERE thread_id=$tid")?
+            let _ = tx.exec(sql"DELETE FROM platform_bindings WHERE thread_id=$tid")?
         }
     }
     let .Some(conv) = load_thread_tx(mut tx, tid, ephemeral)? else { fail sql.Error.Decode }
     TxMutation { deltas: [.ThreadUpsert { revision, thread: conv }] }
+}
+
+priv fn tx_set_status_text(
+    mut tx: sql.Tx,
+    thread: viz.core.Thread,
+    status: Option<viz.core.StatusText>,
+    revision: viz.core.Revision,
+    ephemeral: view EphemeralActivity,
+) -> TxMutation needs { sql.Db } fails { sql.Error, viz.core.Refusal } {
+    let .Some((target, flags)) = resolve_thread_flags_tx(mut tx, thread)? else { fail viz.core.Refusal.UnknownThread }
+    if flags.archived == 1 { fail viz.core.Refusal.Archived }
+    if !thread_kind_from_str(flags.kind)?.is_captain() { fail viz.core.Refusal.Invalid }
+    let tid = target.thread.value
+    let val: str = match status {
+        .Some(st) => st.value.clone()
+        .None => ""
+    }
+    let n = tx.exec(sql"UPDATE threads SET status_text=$val WHERE id=$tid")?
+    if n != 1 { fail sql.Error.Decode }
+    let .Some(conv) = load_thread_tx(mut tx, tid, ephemeral)? else { fail sql.Error.Decode }
+    TxMutation { deltas: [.ThreadUpsert { revision, thread: conv }] }
+}
+
+priv fn tx_settle_thread(
+    mut tx: sql.Tx,
+    thread: viz.core.Thread,
+    settled: bool,
+    revision: viz.core.Revision,
+    now: viz.core.Timestamp,
+    ephemeral: view EphemeralActivity,
+) -> TxMutation needs { sql.Db } fails { sql.Error, viz.core.Refusal } {
+    let .Some((target, flags)) = resolve_thread_flags_tx(mut tx, thread)? else { fail viz.core.Refusal.UnknownThread }
+    if flags.archived == 1 { fail viz.core.Refusal.Archived }
+    let tid = target.thread.value
+    let ts = now.value
+    let n = if settled {
+        tx.exec(sql"UPDATE threads SET settled_at=$ts WHERE id=$tid")?
+    } else {
+        tx.exec(sql"UPDATE threads SET settled_at=NULL, last_news_at=CASE WHEN last_news_at < $ts THEN $ts ELSE last_news_at END WHERE id=$tid")?
+    }
+    if n != 1 { fail sql.Error.Decode }
+    let .Some(conv) = load_thread_tx(mut tx, tid, ephemeral)? else { fail sql.Error.Decode }
+    TxMutation { deltas: [.ThreadUpsert { revision, thread: conv }] }
+}
+
+priv fn tx_reparent_thread(
+    mut tx: sql.Tx,
+    thread: viz.core.Thread,
+    parent: Option<viz.core.Thread>,
+    by_captain: bool,
+    revision: viz.core.Revision,
+    now: viz.core.Timestamp,
+    ephemeral: view EphemeralActivity,
+) -> TxMutation needs { sql.Db } fails { sql.Error, viz.core.Refusal } {
+    let .Some((target, flags)) = resolve_thread_flags_tx(mut tx, thread)? else { fail viz.core.Refusal.UnknownThread }
+    if flags.archived == 1 { fail viz.core.Refusal.Archived }
+    let tid = target.thread.value
+    let new_pid_opt: Option<u64> = parent.map { move p => p.value }
+    if new_pid_opt == flags.parent_id {
+        return TxMutation { noop: true }
+    }
+    if parent is .Some(new_parent) {
+        if new_parent == thread { fail viz.core.Refusal.Invalid }
+        let .Some((_, pflags)) = resolve_thread_flags_tx(mut tx, new_parent)? else { fail viz.core.Refusal.UnknownThread }
+        if pflags.archived == 1 { fail viz.core.Refusal.Archived }
+        if !thread_kind_from_str(pflags.kind)?.is_captain() { fail viz.core.Refusal.Invalid }
+        // Cycle detection: walk ancestors of new_parent and reject if `tid` is reached.
+        let visited = Set.new<u64>()
+        let cur: Option<u64> = .Some(new_parent.value)
+        while cur is .Some(cid) {
+            if cid == tid { fail viz.core.Refusal.Invalid }
+            if !visited.insert(cid) { fail viz.core.Refusal.Invalid }
+            cur = match tx.query_opt<ParentKindRow>(sql"SELECT parent_id, kind FROM threads WHERE id=$cid")? {
+                .Some(row) => row.parent_id
+                .None => .None
+            }
+        }
+    }
+    let n = tx.exec(sql"UPDATE threads SET parent_id=$new_pid_opt WHERE id=$tid")?
+    if n != 1 { fail sql.Error.Decode }
+    if !by_captain {
+        let ts = now.value
+        let subject_title = flags.title.clone()
+        if flags.parent_id is .Some(old_pid) {
+            let old_is_cap = tx.scalar_opt<u64>(sql"SELECT 1 FROM threads WHERE id=$old_pid AND kind='captain' LIMIT 1")?.is_some()
+            if old_is_cap {
+                let kind_str = viz.core.CaptainNoticeKind.GivenBack.as_str()
+                let _ = tx.exec(sql"INSERT INTO captain_notices(captain_thread_id, subject_thread_id, subject_title, kind, body, created_at, told) VALUES($old_pid, $tid, $subject_title, $kind_str, '', $ts, 0)")?
+            }
+        }
+        if new_pid_opt is .Some(new_pid) {
+            let kind_str = viz.core.CaptainNoticeKind.Taken.as_str()
+            let _ = tx.exec(sql"INSERT INTO captain_notices(captain_thread_id, subject_thread_id, subject_title, kind, body, created_at, told) VALUES($new_pid, $tid, $subject_title, $kind_str, '', $ts, 0)")?
+        }
+    }
+    let .Some(conv) = load_thread_tx(mut tx, tid, ephemeral)? else { fail sql.Error.Decode }
+    TxMutation { deltas: [.ThreadUpsert { revision, thread: conv }] }
+}
+
+priv fn tx_captain_message(
+    mut tx: sql.Tx,
+    op: viz.core.Operation,
+    thread: viz.core.Thread,
+    message: str,
+    platform: Option<viz.core.PlatformRef>,
+    question: Option<viz.core.CaptainAskSpec>,
+    seen_unread: Set<viz.core.QueueId>,
+    revision: viz.core.Revision,
+    now: viz.core.Timestamp,
+    ephemeral: view EphemeralActivity,
+) -> TxMutation needs { sql.Db } fails { sql.Error, viz.core.Refusal } {
+    let .Some((target, flags)) = resolve_thread_flags_tx(mut tx, thread)? else { fail viz.core.Refusal.UnknownThread }
+    if flags.archived == 1 { fail viz.core.Refusal.Archived }
+    if !thread_kind_from_str(flags.kind)?.is_captain() { fail viz.core.Refusal.Invalid }
+    if message.trim().is_empty() || message.contains("\0") { fail viz.core.Refusal.Invalid }
+    if question is .Some(spec) {
+        if spec.text.trim().is_empty() || spec.text.contains("\0") { fail viz.core.Refusal.Invalid }
+        for ch in spec.choices {
+            if ch.trim().is_empty() || ch.contains("\0") { fail viz.core.Refusal.Invalid }
+        }
+    }
+
+    let tid = target.thread.value
+    // T3 unread-user interlock: refuse AT MOST ONCE per unread `origin='user'` queued message.
+    let unread_rows = tx.query_as<UnreadUserQueueRow>(sql"SELECT id, prompt FROM queue WHERE thread_id=$tid AND origin='user' AND state IN ('waiting','steering') ORDER BY position ASC, id ASC")?
+    let post_commit: PostCommit = .Noop
+    if unread_rows.is_empty() {
+        post_commit = .ClearUnreadSeen(thread)
+    } else {
+        let fresh_ids: Vec<viz.core.QueueId> = []
+        let fresh_texts: Vec<str> = []
+        for r in unread_rows {
+            let qid = viz.core.QueueId { value: r.id }
+            if !seen_unread.contains(qid) {
+                fresh_ids.push(qid)
+                fresh_texts.push(r.prompt.clone())
+            }
+        }
+        if !fresh_ids.is_empty() {
+            let joined = std.text.join(fresh_texts, "\n\n")
+            let notice = "Not sent. The user wrote while you were working:\n\n$joined\n\nAccount for this message, then call message_user again."
+            return TxMutation {
+                refused_unread: .Some((.Busy, notice)),
+                post_commit: .MarkUnreadSeen { thread, ids: fresh_ids },
+            }
+        }
+    }
+
+    index_captain_message(mut tx, op, target, revision, message, platform)?
+    let deltas: Vec<viz.core.Delta> = []
+    let quiet_cleared = tx.exec(sql"UPDATE turns SET quiet=0 WHERE thread_id=$tid AND pending=1 AND quiet=1")?
+    if quiet_cleared > 0 {
+        if load_active_turn_tx(mut tx, target)? is .Some(active_turn) {
+            deltas.push(.TurnUpsert { revision, turn: active_turn })
+        }
+    }
+    let ts = now.value
+    let _ = tx.exec(sql"UPDATE threads SET last_news_at=$ts, settled_at=NULL WHERE id=$tid")?
+    if load_thread_tx(mut tx, tid, ephemeral)? is .Some(conv) {
+        deltas.push(.ThreadUpsert { revision, thread: conv })
+    }
+    if question is .Some(spec) {
+        let max_id = std.i64.MAX.to_u64()
+        let .Some(next_q) = tx.scalar_opt<u64>(sql"UPDATE head SET next_question=next_question+1 WHERE singleton=1 AND next_question<$max_id RETURNING next_question - 1")? else {
+            fail viz.core.Refusal.Invalid
+        }
+        let qtext = spec.text
+        let _ = tx.exec(sql"INSERT INTO questions(id, thread_id, kind, prompt, detail, blocking, status, created_at) VALUES($next_q, $tid, 'captain_ask', $qtext, '', 0, 'pending', $ts)")?
+        for i in 0..spec.choices.len() {
+            let ch = spec.choices[i]
+            let _ = tx.exec(sql"INSERT INTO question_choices(question_id, position, choice_id, label) VALUES($next_q, $i, $ch, $ch)")?
+        }
+        deltas.push(.Questions { revision, questions: load_pending_questions_tx(mut tx)? })
+    }
+    TxMutation { deltas, post_commit }
 }
 
 priv fn tx_set_paused(
@@ -817,5 +1200,6 @@ priv fn tx_wipe(
     TxMutation {
         deltas: [.ThreadUpsert { revision, thread: conv }],
         side_effect: SubmitSideEffect { wiped_target: .Some(target) },
+        post_commit: .ClearUnreadSeen(thread),
     }
 }

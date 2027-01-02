@@ -109,13 +109,13 @@ fn ingest_attachments(
     slots
 }
 
-/// Ingest each `--attach PATH` file for an outbound connector message, preserving each
+/// Ingest each `--attach PATH` file for an outbound platform message, preserving each
 /// caller-requested basename and guessed MIME type even when blob bytes were deduplicated.
-fn ingest_connector_uploads(
+fn ingest_platform_uploads(
     paths: [PathArg],
     mut link: viz.runtime.HttpClient,
-) -> Vec<viz.runtime.ConnectorUpload> needs { http.Tls, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { Exit } {
-    let uploads: Vec<viz.runtime.ConnectorUpload> = Vec.with_capacity(paths.len)
+) -> Vec<viz.runtime.PlatformUpload> needs { http.Tls, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { Exit } {
+    let uploads: Vec<viz.runtime.PlatformUpload> = Vec.with_capacity(paths.len)
     for i in 0..paths.len {
         let raw_name = std.path.file_name(paths[i].value) catch { NotFound => paths[i].value.clone() }
         let filename = viz.core.UploadFilename.parse(raw_name) catch {
@@ -125,7 +125,7 @@ fn ingest_connector_uploads(
             }
         }
         let (stored, _, mime) = upload_attachment_file(paths[i].value, mut link)?
-        uploads.push(viz.runtime.ConnectorUpload {
+        uploads.push(viz.runtime.PlatformUpload {
             digest: stored.digest,
             filename,
             mime,

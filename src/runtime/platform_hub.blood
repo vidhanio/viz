@@ -1,0 +1,168 @@
+/// Generic, transport-agnostic external platform hub.
+///
+/// Coordinates configured platform drivers (currently Discord; designed for future Slack,
+/// iMessage/BlueBubbles, etc.) with generic SQLite `platform_bindings` inbound routing,
+/// shared caller-to-profile resolution for `http.WorkerLane` outbound handlers, and unified
+/// `PlatformInfo` status projection.
+namespace viz.runtime
+
+/// Typed classification for external platform RPC rejections.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum PlatformErrorKind {
+    Usage
+    Refused
+}
+
+/// Structured error returned by outbound platform worker handlers.
+@derive(Eq, Show, std.Json)
+pub struct PlatformRpcError {
+    pub kind: PlatformErrorKind = .Refused
+    pub message: str
+}
+
+/// Attachment descriptor for outbound platform sends, preserving caller filename and optional MIME.
+@derive(Eq, std.Json)
+pub struct PlatformUpload {
+    pub digest: viz.core.BlobDigest
+    pub filename: viz.core.UploadFilename
+    pub mime: Option<str> = .None
+}
+
+/// Outcome of routing an authorized inbound platform message to its bound `.Captain` thread.
+@derive(Copy, Eq)
+pub enum InboundRouteResult {
+    Routed { target: viz.core.Target }
+    Unbound
+    Paused { target: viz.core.Target }
+    Refused { target: viz.core.Target, reason: viz.core.Refusal }
+}
+
+/// Generic inbound platform router: looks up the bound `.Captain` thread in SQLite
+/// `platform_bindings` and enqueues `prompt` (`origin = .User`) if not paused. Zero platform-specific
+/// logic leaks into `Store` or `serve.blood`.
+pub fn route_inbound_message(
+    mut r: Runtime,
+    binding: viz.core.PlatformRef,
+    prompt: str,
+    op: viz.core.Operation,
+    wall_now: viz.core.Timestamp,
+) -> InboundRouteResult needs { sql.Db, std.sys.Fs } fails { Error } {
+    let .Some((target, paused)) = r.find_thread_for_platform(binding) else {
+        return .Unbound
+    }
+    if paused {
+        return .Paused { target }
+    }
+    let cmd = viz.core.Command {
+        id: op,
+        machine: r.machine(),
+        intent: .Queue { thread: target.thread, prompt: prompt.clone(), origin: .User },
+    }
+    let reply = r.submit_internal(cmd, wall_now)?
+    match reply.result {
+        .Accepted(_) => .Routed { target }
+        .Refused(reason) => .Refused { target, reason }
+    }
+}
+
+/// Shareable snapshot of `(PlatformKind, Thread) -> PlatformProfile` synced from SQLite
+/// `platform_bindings` so `http.WorkerLane` outbound handlers resolve caller bindings
+/// without touching the reactor's `sql.Db` connection.
+pub struct PlatformBindingTable {
+    priv inner: std.sync.Shared<std.sync.Mutex<Map<(viz.core.PlatformKind, viz.core.Thread), viz.core.PlatformProfile>>>
+}
+
+pub fn PlatformBindingTable.new() -> PlatformBindingTable {
+    PlatformBindingTable {
+        inner: std.sync.Shared.new_mutex(Map.new<(viz.core.PlatformKind, viz.core.Thread), viz.core.PlatformProfile>()),
+    }
+}
+
+pub fn PlatformBindingTable.share(c: PlatformBindingTable) -> PlatformBindingTable {
+    PlatformBindingTable { inner: std.sync.Shared.share(c.inner) }
+}
+
+pub fn PlatformBindingTable.release(move c: PlatformBindingTable) {
+    let PlatformBindingTable { inner } = move c
+    std.sync.Shared.release_mutex(move inner)
+}
+
+pub fn PlatformBindingTable.sync_from_catalog(c: PlatformBindingTable, catalog: view viz.core.Catalog) {
+    let fresh = Map.new<(viz.core.PlatformKind, viz.core.Thread), viz.core.PlatformProfile>()
+    for conv in catalog.threads {
+        if !conv.kind.is_captain() { continue }
+        for binding in conv.platforms {
+            fresh.insert((binding.kind, conv.target.thread), binding.profile.clone())
+        }
+    }
+    c.inner.with_mutex { mut map =>
+        map = move fresh
+    }
+}
+
+pub fn PlatformBindingTable.find(
+    c: PlatformBindingTable,
+    kind: viz.core.PlatformKind,
+    thread: viz.core.Thread,
+) -> Option<viz.core.PlatformProfile> {
+    c.inner.with_mutex { map =>
+        map.lookup((kind, thread))
+    }
+}
+
+/// Shareable outbound platform REST hub passed to `http.WorkerHandler` (runs concurrently
+/// on `http.WorkerLane.FromPool` without blocking the main reactor).
+pub struct PlatformWorkerHub {
+    pub discord: DiscordRestHub
+}
+
+pub fn PlatformWorkerHub.release(move h: PlatformWorkerHub) {
+    let PlatformWorkerHub { discord } = move h
+    discord.release()
+}
+
+/// Reactor-owned external platform coordinator driving inbound streams/gateways on `Ticker`
+/// and exposing `PlatformWorkerHub` for concurrent outbound REST execution.
+pub linear struct PlatformHub {
+    priv discord: DiscordDriver
+    priv bindings: PlatformBindingTable
+}
+
+pub fn PlatformHub.new(
+    config: LoadedConfig,
+    blobs: BlobStore,
+    discord_buckets: discord.BucketConfig = discord.BucketConfig {},
+) -> PlatformHub needs { std.sys.Env, std.sys.Random } {
+    let bindings = PlatformBindingTable.new()
+    let discord = DiscordDriver.new(config.discord.view_of(), blobs, bindings.share(), discord_buckets)
+    PlatformHub { discord, bindings }
+}
+
+pub fn PlatformHub.worker_hub(h: PlatformHub) -> PlatformWorkerHub {
+    PlatformWorkerHub { discord: h.discord.rest_hub() }
+}
+
+pub fn PlatformHub.sync_bindings(h: PlatformHub, catalog: view viz.core.Catalog) {
+    h.bindings.sync_from_catalog(catalog)
+}
+
+pub fn PlatformHub.platform_infos(h: PlatformHub, catalog: view viz.core.Catalog) -> Vec<viz.core.PlatformInfo> {
+    h.discord.platform_infos(catalog)
+}
+
+pub fn PlatformHub.step(
+    mut h: PlatformHub,
+    mut r: Runtime,
+    ops: ServerOps,
+    now_ns: u64,
+    wall_now: viz.core.Timestamp,
+) -> bool needs { DiscordTransport, sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    h.discord.step(mut r, ops, now_ns, wall_now)?
+}
+
+pub fn PlatformHub.close(move h: PlatformHub) needs { DiscordTransport } {
+    let PlatformHub { discord, bindings } = move h
+    DiscordDriver.close(move discord)
+    bindings.release()
+}

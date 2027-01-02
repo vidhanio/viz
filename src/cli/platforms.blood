@@ -14,21 +14,21 @@ priv struct DiscordReactJson {
     priv reacted: bool
 }
 
-priv fn report_connector_failure(err: viz.runtime.ClientFailure) -> u8 needs { std.sys.Stdio } {
+priv fn report_platform_failure(err: viz.runtime.ClientFailure) -> u8 needs { std.sys.Stdio } {
     match err {
-        .Connector { kind, message } => {
-            std.sys.Stdio.eprintln("connector error: $message")
+        .Platform { kind, message } => {
+            std.sys.Stdio.eprintln("platform error: $message")
             match kind {
                 .Usage => EXIT_USAGE
                 .Refused => EXIT_REFUSED
             }
         }
         .Transport(.TimedOut) => {
-            std.sys.Stdio.eprintln("timed out waiting for connector response")
+            std.sys.Stdio.eprintln("timed out waiting for platform response")
             EXIT_TIMEOUT
         }
         _ => {
-            std.sys.Stdio.eprintln("connection lost while talking to connector")
+            std.sys.Stdio.eprintln("connection lost while talking to platform")
             EXIT_CONNECTION
         }
     }
@@ -36,7 +36,7 @@ priv fn report_connector_failure(err: viz.runtime.ClientFailure) -> u8 needs { s
 
 fn discord_send_command(
     channel: viz.core.DiscordChannelId,
-    profile: Option<viz.core.ConnectorProfile>,
+    profile: Option<viz.core.PlatformProfile>,
     caller_arg: Option<PositiveId>,
     reply_to: Option<viz.core.DiscordMessageId>,
     prompt: PromptSource,
@@ -45,7 +45,7 @@ fn discord_send_command(
     mut link: viz.runtime.HttpClient,
 ) -> u8 needs { http.Tls, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { Exit, std.sys.IoError } {
     let text = read_prompt(prompt, attachments.len > 0)?
-    let uploads = ingest_connector_uploads(attachments, mut link)?
+    let uploads = ingest_platform_uploads(attachments, mut link)?
     let caller = caller_arg.map { move c => viz.core.Thread { value: c.value } }
     let ids = link.discord_send(
         channel,
@@ -54,7 +54,7 @@ fn discord_send_command(
         reply_to,
         text,
         uploads,
-    ) catch { err => return report_connector_failure(err) }
+    ) catch { err => return report_platform_failure(err) }
     if json {
         write_json_line(DiscordSentJson { channel, message_ids: ids })?
         return EXIT_OK
@@ -98,7 +98,7 @@ priv fn render_discord_messages_human(items: [viz.core.DiscordMessage]) -> str {
 
 fn discord_read_command(
     channel: viz.core.DiscordChannelId,
-    profile: Option<viz.core.ConnectorProfile>,
+    profile: Option<viz.core.PlatformProfile>,
     caller_arg: Option<PositiveId>,
     limit: viz.core.DiscordReadLimit,
     before: Option<viz.core.DiscordMessageId>,
@@ -107,7 +107,7 @@ fn discord_read_command(
 ) -> u8 needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { std.sys.IoError } {
     let caller = caller_arg.map { move c => viz.core.Thread { value: c.value } }
     let msgs = link.discord_read(channel, profile, caller, limit, before) catch {
-        err => return report_connector_failure(err)
+        err => return report_platform_failure(err)
     }
     if json {
         write_json_line(msgs)?
@@ -119,7 +119,7 @@ fn discord_read_command(
 
 fn discord_react_command(
     channel: viz.core.DiscordChannelId,
-    profile: Option<viz.core.ConnectorProfile>,
+    profile: Option<viz.core.PlatformProfile>,
     caller_arg: Option<PositiveId>,
     message: viz.core.DiscordMessageId,
     emoji: viz.core.ReactionEmoji,
@@ -128,7 +128,7 @@ fn discord_react_command(
 ) -> u8 needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { std.sys.IoError } {
     let caller = caller_arg.map { move c => viz.core.Thread { value: c.value } }
     link.discord_react(channel, profile, caller, message, emoji) catch {
-        err => return report_connector_failure(err)
+        err => return report_platform_failure(err)
     }
     if json {
         write_json_line(DiscordReactJson {

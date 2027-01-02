@@ -71,17 +71,17 @@ priv fn write_thread_output(
     }
 }
 
-fn connectors_command(
+fn platforms_command(
     json: bool,
     mut link: viz.runtime.HttpClient,
 ) needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { viz.runtime.ClientFailure, std.sys.IoError } {
-    let items = link.connectors()?
+    let items = link.platforms()?
     if json {
         write_json_line(items)?
         return
     }
     if items.is_empty() {
-        std.sys.Stdio.write_out("no connectors configured\n")?
+        std.sys.Stdio.write_out("no platforms configured\n")?
         return
     }
     let out = std.io.StdoutWriter.new()
@@ -102,29 +102,33 @@ fn connectors_command(
     out.finish()?
 }
 
-fn bot_command(
-    action: BotAction,
+fn captain_command(
+    action: CaptainAction,
     json: bool,
     mut link: viz.runtime.HttpClient,
     mut c: viz.core.client.Client,
 ) needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
     match action {
-        .Create { dir, instructions, connector, project, title } => {
+        .Create { dir, instructions, crew_instructions, platform, project, title } => {
             let project_opt: Option<viz.core.Project> = match project {
                 .Some(proj_ref) => .Some(c.locate_project(proj_ref.as_key())?)
                 .None => .None
             }
-            let bot_dir: Option<str> = match dir {
+            let cap_dir: Option<str> = match dir {
                 .Some(d) => .Some(d.value.clone())
                 .None => .None
             }
-            let connectors: Vec<viz.core.ConnectorRef> = connector.clone()
-            let cmd = c.issue(.CreateBot {
+            let title_label = viz.core.Label.parse(title.value) catch {
+                std.Malformed { .. } => fail .Denied(.Invalid)
+            }
+            let platforms: Vec<viz.core.PlatformRef> = platform.clone()
+            let cmd = c.issue(.CreateCaptain {
                 project: project_opt,
-                title: title.value.clone(),
-                cwd: bot_dir,
+                title: title_label,
+                cwd: cap_dir,
                 instructions: instructions.clone() ?? "",
-                connectors,
+                crew_instructions: crew_instructions.clone() ?? "",
+                platforms,
             })
             link.perform(mut c, cmd)?
             let .Some(resolved) = c.take_outcome(cmd.id) else { fail .Transport(.Closed("")) }
@@ -132,19 +136,24 @@ fn bot_command(
             let .Some(.Thread(created)) = resolved.allocated else { fail .Transport(.Closed("")) }
             write_thread_output(c, created.thread, if json { .Json } else { .PlainId })?
         }
-        .Set { instructions, connector, no_connector, thread } => {
+        .Set { instructions, crew_instructions, platform, no_platform, thread } => {
             let t = c.locate(thread.as_key())?
-            let patch: viz.core.ConnectorBindingPatch = if no_connector is .Some(unbind) {
+            let patch: viz.core.PlatformBindingPatch = if no_platform is .Some(unbind) {
                 match unbind {
                     .Kind(k) => .Unbind(k)
                     .All => .ClearAll
                 }
-            } else if connector is .Some(cref) {
-                .Bind(cref.clone())
+            } else if platform is .Some(pref) {
+                .Bind(pref.clone())
             } else {
                 .Unchanged
             }
-            let cmd = c.issue(.UpdateBot { thread: t.thread, instructions: instructions.clone(), connector: patch })
+            let cmd = c.issue(.UpdateCaptain {
+                thread: t.thread,
+                instructions: instructions.clone(),
+                crew_instructions: crew_instructions.clone(),
+                platform: patch,
+            })
             link.perform(mut c, cmd)?
             link.sync_snapshot(mut c)?
             write_thread_output(c, t.thread, if json { .Json } else { .Silent })?
@@ -158,6 +167,28 @@ fn bot_command(
                 _ => fail .Denied(.Invalid)
             }
             let cmd = c.issue(intent)
+            link.perform(mut c, cmd)?
+            link.sync_snapshot(mut c)?
+            write_thread_output(c, t.thread, if json { .Json } else { .Silent })?
+        }
+        .Settle { unset, thread } => {
+            let t = c.locate(thread.as_key())?
+            let cmd = c.issue(.SettleThread { thread: t.thread, settled: !unset })
+            link.perform(mut c, cmd)?
+            link.sync_snapshot(mut c)?
+            write_thread_output(c, t.thread, if json { .Json } else { .Silent })?
+        }
+        .TakeOver { thread, captain } => {
+            let t = c.locate(thread.as_key())?
+            let cap = c.locate(captain.as_key())?
+            let cmd = c.issue(.ReparentThread { thread: t.thread, parent: .Some(cap.thread), by_captain: false })
+            link.perform(mut c, cmd)?
+            link.sync_snapshot(mut c)?
+            write_thread_output(c, t.thread, if json { .Json } else { .Silent })?
+        }
+        .GiveBack { thread } => {
+            let t = c.locate(thread.as_key())?
+            let cmd = c.issue(.ReparentThread { thread: t.thread, parent: .None, by_captain: false })
             link.perform(mut c, cmd)?
             link.sync_snapshot(mut c)?
             write_thread_output(c, t.thread, if json { .Json } else { .Silent })?
@@ -261,11 +292,12 @@ priv fn wait_state_row(c: viz.core.client.Client, target: viz.core.Target) -> Wa
         }
     }
     for q in snap.questions {
-        if q.target == target {
+        if q.target == target && q.blocking {
             let prompt = match q.kind {
                 .Permission { title: qtitle, .. } => qtitle.clone()
                 .Form { message, .. } => message.clone()
                 .Url { message, .. } => message.clone()
+                .CaptainAsk { text, .. } => text.clone()
             }
             return WaitThreadJson {
                 project: target.project_u64(),
@@ -442,7 +474,7 @@ fn wait_command(
         viz.runtime.ClientFailure.Transport(e) => fail .Transport(e.clone())
         viz.runtime.ClientFailure.Denied(r) => fail .Denied(r)
         viz.runtime.ClientFailure.Blob(b) => fail .Blob(b)
-        viz.runtime.ClientFailure.Connector { kind, message } => fail .Connector { kind, message: message.clone() }
+        viz.runtime.ClientFailure.Platform { kind, message } => fail .Platform { kind, message: message.clone() }
     }
     defer events.close()
     loop {
@@ -482,7 +514,7 @@ fn wait_command(
             viz.runtime.ClientFailure.Transport(e) => fail .Transport(e.clone())
             viz.runtime.ClientFailure.Denied(r) => fail .Denied(r)
             viz.runtime.ClientFailure.Blob(b) => fail .Blob(b)
-            viz.runtime.ClientFailure.Connector { kind, message } => fail .Connector { kind, message: message.clone() }
+            viz.runtime.ClientFailure.Platform { kind, message } => fail .Platform { kind, message: message.clone() }
         }
     }
 }

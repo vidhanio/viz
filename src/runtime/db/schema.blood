@@ -1,9 +1,9 @@
 namespace viz.runtime
 
-// Direct relational STRICT SQLite schema v8 (`viz_relational_v8`).
+// Direct relational STRICT SQLite schema v9 (`viz_relational_v9`).
 // SQLite is the Single Source of Truth for all durable server state.
-priv const SCHEMA_FORMAT: u64 = 8
-priv const MIGRATION_NAME: str = "viz_relational_v8"
+priv const SCHEMA_FORMAT: u64 = 9
+priv const MIGRATION_NAME: str = "viz_relational_v9"
 
 priv const SCHEMA: str = """
 CREATE TABLE head (
@@ -24,7 +24,8 @@ CREATE TABLE head (
 CREATE TABLE projects (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL CHECK (name <> ''),
-    cwd TEXT NOT NULL
+    cwd TEXT NOT NULL,
+    captain_thread_id INTEGER NOT NULL CHECK (captain_thread_id > 0)
 ) STRICT;
 CREATE TABLE threads (
     id INTEGER PRIMARY KEY,
@@ -32,8 +33,14 @@ CREATE TABLE threads (
     title TEXT NOT NULL CHECK (title <> ''),
     parent_id INTEGER REFERENCES threads(id) ON DELETE SET NULL,
     cwd TEXT,
-    kind TEXT NOT NULL DEFAULT 'thread' CHECK (kind IN ('thread','lead','bot')),
+    kind TEXT NOT NULL DEFAULT 'thread' CHECK (kind IN ('thread','captain')),
     instructions TEXT NOT NULL DEFAULT '',
+    crew_instructions TEXT NOT NULL DEFAULT '',
+    instructions_rev INTEGER NOT NULL DEFAULT 1,
+    crew_instructions_rev INTEGER NOT NULL DEFAULT 0,
+    status_text TEXT NOT NULL DEFAULT '' CHECK (length(status_text) <= 80),
+    settled_at INTEGER,
+    last_news_at INTEGER NOT NULL DEFAULT 0,
     paused INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0, 1)),
     wipe_gen INTEGER NOT NULL DEFAULT 0,
     context_since INTEGER NOT NULL DEFAULT 0,
@@ -41,18 +48,16 @@ CREATE TABLE threads (
     halted INTEGER NOT NULL DEFAULT 0 CHECK (halted IN (0, 1)),
     harness TEXT,
     model TEXT,
-    effort TEXT,
-    CHECK (kind <> 'lead' OR project_id IS NOT NULL)
+    effort TEXT
 ) STRICT;
 CREATE INDEX threads_by_project ON threads(project_id);
 CREATE INDEX threads_by_parent ON threads(parent_id);
-CREATE UNIQUE INDEX threads_one_lead ON threads(project_id) WHERE kind = 'lead' AND project_id IS NOT NULL;
-CREATE TABLE connector_bindings (
+CREATE TABLE platform_bindings (
     thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
-    kind TEXT NOT NULL CHECK (kind IN ('discord')),
+    platform TEXT NOT NULL CHECK (platform IN ('discord')),
     profile TEXT NOT NULL CHECK (profile <> ''),
-    PRIMARY KEY (thread_id, kind),
-    UNIQUE (kind, profile)
+    PRIMARY KEY (thread_id, platform),
+    UNIQUE (platform, profile)
 ) STRICT;
 CREATE TABLE turns (
     revision INTEGER PRIMARY KEY,
@@ -63,6 +68,8 @@ CREATE TABLE turns (
     prompt TEXT NOT NULL,
     diagnostic TEXT NOT NULL,
     accepted_at INTEGER NOT NULL,
+    origin TEXT NOT NULL DEFAULT 'user' CHECK (origin IN ('user','agent','system','timer')),
+    quiet INTEGER NOT NULL DEFAULT 0 CHECK (quiet IN (0, 1)),
     pending INTEGER NOT NULL CHECK (pending IN (0, 1)),
     attempted INTEGER NOT NULL CHECK (attempted IN (0, 1)),
     output_bytes INTEGER NOT NULL DEFAULT 0,
@@ -86,6 +93,7 @@ CREATE TABLE queue (
     prompt TEXT NOT NULL,
     mode TEXT NOT NULL CHECK (mode IN ('steer','queue')),
     state TEXT NOT NULL CHECK (state IN ('waiting','steering','halted')),
+    origin TEXT NOT NULL DEFAULT 'user' CHECK (origin IN ('user','agent','system','timer')),
     note TEXT NOT NULL,
     accepted_at INTEGER NOT NULL,
     position INTEGER NOT NULL
@@ -96,14 +104,16 @@ CREATE UNIQUE INDEX queue_one_steering ON queue(thread_id) WHERE state = 'steeri
 CREATE TABLE questions (
     id INTEGER PRIMARY KEY,
     thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
-    kind TEXT NOT NULL CHECK (kind IN ('permission','form','url')),
+    kind TEXT NOT NULL CHECK (kind IN ('permission','form','url','captain_ask')),
     prompt TEXT NOT NULL,
     detail TEXT NOT NULL,
+    blocking INTEGER NOT NULL DEFAULT 1 CHECK (blocking IN (0, 1)),
     status TEXT NOT NULL CHECK (status IN ('pending','answered','declined','cancelled')),
     created_at INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX questions_by_thread ON questions(thread_id, id);
 CREATE INDEX questions_by_status ON questions(status, thread_id, id);
+CREATE INDEX questions_by_status_blocking ON questions(status, blocking, thread_id, id);
 CREATE TABLE question_choices (
     question_id INTEGER NOT NULL REFERENCES questions(id) ON DELETE CASCADE,
     position INTEGER NOT NULL,
@@ -167,6 +177,17 @@ CREATE TABLE pending_wakeups (
     UNIQUE(subscriber_thread, source_thread, revision, trigger_kind)
 ) STRICT;
 CREATE INDEX pending_wakeups_by_sub ON pending_wakeups(subscriber_thread, id);
+CREATE TABLE captain_notices (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    captain_thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    subject_thread_id INTEGER NOT NULL,
+    subject_title TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('taken','given_back','said')),
+    body TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    told INTEGER NOT NULL DEFAULT 0 CHECK (told IN (0, 1))
+) STRICT;
+CREATE INDEX captain_notices_pending ON captain_notices(captain_thread_id, told, id);
 CREATE TABLE sessions (
     thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     harness TEXT NOT NULL,
@@ -176,7 +197,9 @@ CREATE TABLE sessions (
     session_id TEXT NOT NULL,
     updated_version INTEGER NOT NULL,
     last_turn INTEGER NOT NULL DEFAULT 0,
-    instructions_delivered INTEGER NOT NULL DEFAULT 0 CHECK (instructions_delivered IN (0, 1)),
+    brief_rev INTEGER NOT NULL DEFAULT 0,
+    brief_file_mtime INTEGER NOT NULL DEFAULT 0,
+    crew_rev INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (thread_id, harness)
 ) STRICT;
 CREATE TABLE thread_usage (
@@ -194,6 +217,7 @@ CREATE TABLE receipts (
     command_hash BLOB NOT NULL CHECK (length(command_hash) = 32),
     revision INTEGER,
     refusal TEXT,
+    unread_user TEXT,
     allocated_kind TEXT CHECK (allocated_kind IS NULL OR allocated_kind IN ('project','thread','timer','watch')),
     allocated_project INTEGER,
     allocated_id INTEGER,
@@ -282,8 +306,9 @@ CREATE TABLE entries (
     thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     turn INTEGER NOT NULL,
     entry INTEGER NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ('prompt','assistant','accepted','started','stopping','done','cancelled','interrupted')),
+    kind TEXT NOT NULL CHECK (kind IN ('prompt','assistant','captain_message','accepted','started','stopping','done','cancelled','interrupted')),
     body TEXT NOT NULL,
+    platform TEXT NOT NULL DEFAULT '',
     session TEXT NOT NULL,
     sequence TEXT NOT NULL,
     UNIQUE(thread_id, entry)
@@ -431,10 +456,25 @@ fn delivery_state_from_str(text: str) -> viz.core.DeliveryState fails { sql.Erro
 fn thread_kind_from_str(text: str) -> viz.core.ThreadKind fails { sql.Error } {
     match text {
         "thread" => .Thread
-        "lead" => .Lead
-        "bot" => .Bot
+        "captain" => .Captain
         _ => fail .Decode
     }
+}
+
+fn turn_origin_from_str(text: str) -> viz.core.TurnOrigin fails { sql.Error } {
+    match text {
+        "user" => .User
+        "agent" => .Agent
+        "system" => .System
+        "timer" => .Timer
+        _ => fail .Decode
+    }
+}
+
+fn truncate_utf8_bytes(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let cut = s.floor_char_boundary(max_bytes)
+    s[0u64..cut].clone()
 }
 
 fn watch_mode_from_str(text: str) -> viz.core.WatchMode fails { sql.Error } {
@@ -489,6 +529,7 @@ fn refusal_from_str(text: str) -> viz.core.Refusal fails { sql.Error } {
 enum EntryKind {
     Prompt
     Assistant
+    CaptainMessage
     Accepted
     Started
     Stopping
@@ -501,6 +542,7 @@ fn EntryKind.as_str(k: EntryKind) -> str {
     match k {
         .Prompt => "prompt"
         .Assistant => "assistant"
+        .CaptainMessage => "captain_message"
         .Accepted => "accepted"
         .Started => "started"
         .Stopping => "stopping"
@@ -514,6 +556,7 @@ fn EntryKind.from_str(text: str) -> EntryKind fails { sql.Error } {
     match text {
         "prompt" => .Prompt
         "assistant" => .Assistant
+        "captain_message" => .CaptainMessage
         "accepted" => .Accepted
         "started" => .Started
         "stopping" => .Stopping
@@ -528,6 +571,7 @@ fn EntryKind.to_contract(k: EntryKind) -> viz.core.Kind {
     match k {
         .Prompt => .Prompt
         .Assistant => .Assistant
+        .CaptainMessage => .CaptainMessage
         .Accepted => .State(.Accepted)
         .Started => .State(.Running)
         .Stopping => .State(.Stopping)

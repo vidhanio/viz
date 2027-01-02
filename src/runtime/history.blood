@@ -107,11 +107,33 @@ fn index_relayed_message(mut tx: sql.Tx, op: viz.core.Operation, msg: view Relay
     let _ = tx.exec(sql"INSERT INTO entries(thread_id, turn, entry, kind, body, session, sequence) VALUES($tid, $rev, $next_entry, $prompt_k, $text, $session, $sequence)")?
 }
 
+fn index_captain_message(
+    mut tx: sql.Tx,
+    op: viz.core.Operation,
+    target: viz.core.Target,
+    revision: viz.core.Revision,
+    message: str,
+    platform: Option<viz.core.PlatformRef>,
+) needs { sql.Db } fails { sql.Error } {
+    let rev = revision.value
+    let session = "${op.session.value}"
+    let sequence = "${op.sequence}"
+    let tid = target.thread.value
+    let cap_k = EntryKind.as_str(.CaptainMessage)
+    let plat_str = match platform {
+        .Some(p) => p.format()
+        .None => ""
+    }
+    let next_entry = tx.scalar<u64>(sql"SELECT COALESCE(MAX(entry), 0) + 1 FROM entries WHERE thread_id=$tid")?
+    let _ = tx.exec(sql"INSERT INTO entries(thread_id, turn, entry, kind, body, platform, session, sequence) VALUES($tid, $rev, $next_entry, $cap_k, $message, $plat_str, $session, $sequence)")?
+}
+
 fn set_state_entry(mut tx: sql.Tx, session: str, sequence: str, kind: EntryKind, body: str) needs { sql.Db } fails { sql.Error } {
     let stage = EntryKind.as_str(kind)
     let prompt_k = EntryKind.as_str(.Prompt)
     let assistant_k = EntryKind.as_str(.Assistant)
-    let n = tx.exec(sql"UPDATE entries SET kind=$stage, body=$body WHERE session=$session AND sequence=$sequence AND kind NOT IN ($prompt_k,$assistant_k)")?
+    let cap_k = EntryKind.as_str(.CaptainMessage)
+    let n = tx.exec(sql"UPDATE entries SET kind=$stage, body=$body WHERE session=$session AND sequence=$sequence AND kind NOT IN ($prompt_k,$assistant_k,$cap_k)")?
     if n != 1 { fail .Decode }
 }
 
@@ -205,6 +227,7 @@ struct Hit {
     cursor: u64
     kind: str
     body: str
+    platform: str
 }
 
 fn batch_load_entry_attachments_tx(mut tx: sql.Tx, hits: [Hit]) -> Map<u64, Vec<viz.core.AttachmentSlot>> needs { sql.Db } fails { sql.Error } {
@@ -240,6 +263,12 @@ priv fn Hit.entry_value(
     } else {
         []
     }
+    let platform: Option<viz.core.PlatformRef> = if h.platform.is_empty() {
+        .None
+    } else {
+        let .Ok(parsed) = try viz.core.PlatformRef.parse(h.platform) else { fail .Decode }
+        .Some(parsed)
+    }
     viz.core.Entry {
         target: target_from_cols(h.project_id, h.thread_id),
         title: h.title.clone(),
@@ -249,6 +278,7 @@ priv fn Hit.entry_value(
         cursor: viz.core.Cursor { value: h.cursor },
         kind,
         text: h.body.clone(),
+        platform,
         attachments,
     }
 }
@@ -260,13 +290,14 @@ fn read_history(q: viz.core.Query) -> viz.core.Page needs { sql.Db } fails { sql
         .Thread(t) => (.None, .Some(t.value))
     }
     let n = q.limit
+    let hide_cap_act: u64 = if q.include_activity { 0u64 } else { 1u64 }
     sql.tx(|mut tx: sql.Tx| -> viz.core.Page {
         let rev = viz.core.Revision { value: tx.scalar<u64>(sql"SELECT revision FROM head WHERE singleton=1")? }
         let page = viz.core.Page { revision: rev }
         let (hits, reverse) = match q.kind {
             .Search { term, before } => {
                 let end: u64 = if before.value == 0 { std.i64.MAX.to_u64() } else { before.value }
-                let rows = tx.query_as<Hit>(sql"SELECT t.project_id, COALESCE(p.name, '') AS project_name, e.thread_id, t.title, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id LEFT JOIN projects p ON p.id = t.project_id WHERE ($tid IS NULL OR e.thread_id=$tid) AND ($pid IS NULL OR t.project_id=$pid) AND e.cursor<$end AND instr(lower(e.body), lower($term))>0 ORDER BY e.cursor DESC LIMIT $n")?
+                let rows = tx.query_as<Hit>(sql"SELECT t.project_id, COALESCE(p.name, '') AS project_name, e.thread_id, t.title, e.turn, e.entry, e.cursor, e.kind, e.body, e.platform FROM entries e JOIN threads t ON t.id = e.thread_id LEFT JOIN projects p ON p.id = t.project_id WHERE ($tid IS NULL OR e.thread_id=$tid) AND ($pid IS NULL OR t.project_id=$pid) AND NOT ($hide_cap_act = 1 AND t.kind = 'captain' AND e.kind = 'assistant') AND e.cursor<$end AND instr(lower(e.body), lower($term))>0 ORDER BY e.cursor DESC LIMIT $n")?
                 let active_chunks = load_scoped_search_chunks_tx(mut tx, pid, tid)?
                 if !active_chunks.is_empty() {
                     let needle = term.lower()
@@ -286,7 +317,7 @@ fn read_history(q: viz.core.Query) -> viz.core.Page needs { sql.Db } fails { sql
                         let chunk_end = std.num.min(off + SQL_IN_CHUNK, active_revs.len())
                         let rev_chunk = active_revs.slice(off, chunk_end)
                         let in_revs = sql.list(rev_chunk.view_of())
-                        let cand_rows = tx.query_as<Hit>(sql"SELECT t.project_id, COALESCE(p.name, '') AS project_name, e.thread_id, t.title, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id LEFT JOIN projects p ON p.id = t.project_id WHERE e.turn IN $in_revs AND e.kind=$assistant_k AND ($tid IS NULL OR e.thread_id=$tid) AND ($pid IS NULL OR t.project_id=$pid) AND e.cursor<$end")?
+                        let cand_rows = tx.query_as<Hit>(sql"SELECT t.project_id, COALESCE(p.name, '') AS project_name, e.thread_id, t.title, e.turn, e.entry, e.cursor, e.kind, e.body, e.platform FROM entries e JOIN threads t ON t.id = e.thread_id LEFT JOIN projects p ON p.id = t.project_id WHERE e.turn IN $in_revs AND e.kind=$assistant_k AND NOT ($hide_cap_act = 1 AND t.kind = 'captain') AND ($tid IS NULL OR e.thread_id=$tid) AND ($pid IS NULL OR t.project_id=$pid) AND e.cursor<$end")?
                         for cr in move cand_rows {
                             if seen_cursors.contains(cr.cursor) { continue }
                             if active_chunks.lookup(cr.turn) is .Some(extra) { cr.body.push(extra) }
@@ -313,10 +344,10 @@ fn read_history(q: viz.core.Query) -> viz.core.Page needs { sql.Db } fails { sql
                 let pos = cursor.value
                 let end: u64 = if pos == 0 { std.i64.MAX.to_u64() } else { pos }
                 let rows = match direction {
-                    .Before => tx.query_as<Hit>(sql"SELECT t.project_id, COALESCE(p.name, '') AS project_name, e.thread_id, t.title, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id LEFT JOIN projects p ON p.id = t.project_id WHERE e.thread_id=$page_tid AND e.entry<$end ORDER BY e.entry DESC LIMIT $n")?
-                    .After => tx.query_as<Hit>(sql"SELECT t.project_id, COALESCE(p.name, '') AS project_name, e.thread_id, t.title, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id LEFT JOIN projects p ON p.id = t.project_id WHERE e.thread_id=$page_tid AND e.entry>$pos ORDER BY e.entry LIMIT $n")?
-                    .At => tx.query_as<Hit>(sql"SELECT t.project_id, COALESCE(p.name, '') AS project_name, e.thread_id, t.title, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id LEFT JOIN projects p ON p.id = t.project_id WHERE e.thread_id=$page_tid AND e.entry>=$pos ORDER BY e.entry LIMIT $n")?
-                    .Turn => tx.query_as<Hit>(sql"SELECT t.project_id, COALESCE(p.name, '') AS project_name, e.thread_id, t.title, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id LEFT JOIN projects p ON p.id = t.project_id WHERE e.thread_id=$page_tid AND e.turn=$pos ORDER BY e.entry LIMIT $n")?
+                    .Before => tx.query_as<Hit>(sql"SELECT t.project_id, COALESCE(p.name, '') AS project_name, e.thread_id, t.title, e.turn, e.entry, e.cursor, e.kind, e.body, e.platform FROM entries e JOIN threads t ON t.id = e.thread_id LEFT JOIN projects p ON p.id = t.project_id WHERE e.thread_id=$page_tid AND NOT ($hide_cap_act = 1 AND t.kind = 'captain' AND e.kind = 'assistant') AND e.entry<$end ORDER BY e.entry DESC LIMIT $n")?
+                    .After => tx.query_as<Hit>(sql"SELECT t.project_id, COALESCE(p.name, '') AS project_name, e.thread_id, t.title, e.turn, e.entry, e.cursor, e.kind, e.body, e.platform FROM entries e JOIN threads t ON t.id = e.thread_id LEFT JOIN projects p ON p.id = t.project_id WHERE e.thread_id=$page_tid AND NOT ($hide_cap_act = 1 AND t.kind = 'captain' AND e.kind = 'assistant') AND e.entry>$pos ORDER BY e.entry LIMIT $n")?
+                    .At => tx.query_as<Hit>(sql"SELECT t.project_id, COALESCE(p.name, '') AS project_name, e.thread_id, t.title, e.turn, e.entry, e.cursor, e.kind, e.body, e.platform FROM entries e JOIN threads t ON t.id = e.thread_id LEFT JOIN projects p ON p.id = t.project_id WHERE e.thread_id=$page_tid AND NOT ($hide_cap_act = 1 AND t.kind = 'captain' AND e.kind = 'assistant') AND e.entry>=$pos ORDER BY e.entry LIMIT $n")?
+                    .Turn => tx.query_as<Hit>(sql"SELECT t.project_id, COALESCE(p.name, '') AS project_name, e.thread_id, t.title, e.turn, e.entry, e.cursor, e.kind, e.body, e.platform FROM entries e JOIN threads t ON t.id = e.thread_id LEFT JOIN projects p ON p.id = t.project_id WHERE e.thread_id=$page_tid AND NOT ($hide_cap_act = 1 AND t.kind = 'captain' AND e.kind = 'assistant') AND e.turn=$pos ORDER BY e.entry LIMIT $n")?
                 }
                 let assistant_revs: Vec<u64> = []
                 for r in rows {

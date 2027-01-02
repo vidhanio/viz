@@ -1,0 +1,269 @@
+namespace viz.runtime
+
+priv fn cl_cmd(machine: viz.core.Machine, seq: u64, move intent: viz.core.Intent) -> viz.core.Command {
+    viz.core.Command {
+        machine,
+        id: viz.core.Operation { session: viz.core.SessionId { value: 9 }, sequence: seq },
+        intent,
+    }
+}
+
+test "Captain unread-user interlock refuses at most once per unseen queue item and never loops" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        let machine = viz.core.Machine { value: 71 }
+        let store = Store.open(false, machine, "/work")?
+        let t0 = viz.core.Timestamp { value: 1_000_000_000u64 }
+
+        let cap_r = submit_cmd(mut store, cl_cmd(machine, 1, .CreateCaptain {
+            title: viz.core.Label.parse("Ops")?,
+        }), t0)?
+        let .Some(.Thread(cap)) = cap_r.allocated else { assert false; return }
+
+        // Start a user turn on the Captain.
+        let s1 = cl_cmd(machine, 2, .Send { thread: cap.thread, prompt: "first question" })
+        assert submit_cmd(mut store, s1, t0)?.result is .Accepted(_)
+        let _ = store.attempt(s1.id)?
+        let owner = Finished { machine, target: cap, id: s1.id }
+        store.advance(owner, .Started, t0)?
+
+        // While Captain is running, user queues a follow-up message (origin = .User).
+        assert submit_cmd(mut store, cl_cmd(machine, 3, .Queue { thread: cap.thread, prompt: "wait, also check auth!" }), t0)?.result is .Accepted(_)
+
+        // First CaptainMessage attempt is refused with unread_user text and records NO CaptainMessage entry.
+        let msg1 = submit_cmd(mut store, cl_cmd(machine, 4, .CaptainMessage { thread: cap.thread, message: "Draft answer" }), t0)?
+        assert msg1.result == .Refused(.Busy)
+        let .Some(unread_txt) = msg1.unread_user else { assert false; return }
+        assert unread_txt.contains("Not sent. The user wrote while you were working:")
+        assert unread_txt.contains("wait, also check auth!")
+        assert unread_txt.contains("Account for this message, then call message_user again.")
+        let hist_before = read_history(viz.core.Query { scope: .Thread(cap.thread), kind: .Page { direction: .Before, cursor: viz.core.Cursor { value: 0 } }, limit: 20 })?
+        assert !hist_before.entries.any { e => e.kind == .CaptainMessage }
+
+        // Second CaptainMessage attempt (with same unseen queue item already surfaced) SUCCEEDS (never loops!).
+        let msg2 = submit_cmd(mut store, cl_cmd(machine, 5, .CaptainMessage { thread: cap.thread, message: "Updated answer covering auth" }), t0)?
+        assert msg2.result is .Accepted(_) && msg2.unread_user.is_none()
+        let hist_after = read_history(viz.core.Query { scope: .Thread(cap.thread), kind: .Page { direction: .Before, cursor: viz.core.Cursor { value: 0 } }, limit: 20 })?
+        assert hist_after.entries.any { e => e.kind == .CaptainMessage && e.text == "Updated answer covering auth" }
+
+        // A NEW queued user message triggers one more refusal, then succeeds on retry.
+        assert submit_cmd(mut store, cl_cmd(machine, 6, .Queue { thread: cap.thread, prompt: "one more thing" }), t0)?.result is .Accepted(_)
+        let msg3 = submit_cmd(mut store, cl_cmd(machine, 7, .CaptainMessage { thread: cap.thread, message: "Another update" }), t0)?
+        assert msg3.result == .Refused(.Busy) && msg3.unread_user.is_some()
+        let msg4 = submit_cmd(mut store, cl_cmd(machine, 8, .CaptainMessage { thread: cap.thread, message: "Final update" }), t0)?
+        assert msg4.result is .Accepted(_) && msg4.unread_user.is_none()
+
+        // Complete active turn: since CaptainMessage flipped quiet=0, NO anti-silence reminder fires!
+        store.advance(owner, .Completed, t0)?
+        let snap = store.snapshot()?
+        assert !snap.turns.any { tr => tr.origin == .System }
+    }
+}
+
+test "Captain non-blocking CaptainAsk auto-closes on user send and never blocks queue promotion" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        let machine = viz.core.Machine { value: 72 }
+        let store = Store.open(false, machine, "/work")?
+        let t0 = viz.core.Timestamp { value: 2_000_000_000u64 }
+
+        let cap_r = submit_cmd(mut store, cl_cmd(machine, 1, .CreateCaptain {
+            title: viz.core.Label.parse("AskCap")?,
+        }), t0)?
+        let .Some(.Thread(cap)) = cap_r.allocated else { assert false; return }
+
+        // Captain sends message with a non-blocking CaptainAsk question.
+        let ask_r = submit_cmd(mut store, cl_cmd(machine, 2, .CaptainMessage {
+            thread: cap.thread,
+            message: "Should I deploy now?",
+            question: .Some(viz.core.CaptainAskSpec { text: "Deploy to prod?", choices: ["Yes", "No"] }),
+        }), t0)?
+        assert ask_r.result is .Accepted(_)
+        let s1 = store.snapshot()?
+        assert s1.questions.len() == 1u64
+        assert !s1.questions[0].blocking
+        assert s1.questions[0].kind == .CaptainAsk { text: "Deploy to prod?", choices: ["Yes", "No"] }
+
+        // Crash recovery cancel_all_pending_questions preserves non-blocking CaptainAsk!
+        store.cancel_all_pending_questions()?
+        assert store.snapshot()?.questions.len() == 1u64
+
+        // Non-blocking CaptainAsk does NOT block a new Send, and a human Send (origin=.User) auto-closes it!
+        let reply_cmd = cl_cmd(machine, 3, .Send { thread: cap.thread, prompt: "Yes, go ahead" })
+        let reply_res = submit_cmd(mut store, reply_cmd, t0)?
+        assert reply_res.result is .Accepted(_)
+        assert reply_res.disposition == .Some(.Started(reply_cmd.id))
+        assert store.snapshot()?.questions.is_empty()
+    }
+}
+
+test "Captain one-shot anti-silence reminder, status auto-clear, and Captain history visibility" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        let machine = viz.core.Machine { value: 73 }
+        let store = Store.open(false, machine, "/work")?
+        let t0 = viz.core.Timestamp { value: 3_000_000_000u64 }
+
+        let cap_r = submit_cmd(mut store, cl_cmd(machine, 1, .CreateCaptain {
+            title: viz.core.Label.parse("SilentCap")?,
+        }), t0)?
+        let .Some(.Thread(cap)) = cap_r.allocated else { assert false; return }
+
+        // Set status text (validated @sealed StatusText).
+        assert (try viz.core.StatusText.parse("")).is_err()
+        assert (try viz.core.StatusText.parse("line1\nline2")).is_err()
+        assert (try viz.core.StatusText.parse(std.text.repeat("x", 81u64))).is_err()
+        let st = viz.core.StatusText.parse("Reviewing PR #42")?
+        assert submit_cmd(mut store, cl_cmd(machine, 2, .SetStatusText { thread: cap.thread, status: .Some(st.clone()) }), t0)?.result is .Accepted(_)
+        assert store.snapshot()?.catalog.threads[0].status_text == .Some(st.clone())
+
+        // 1. User-origin turn completing WITHOUT CaptainMessage triggers ONE origin=.System reminder; status is preserved on .Completed.
+        let u1 = cl_cmd(machine, 3, .Send { thread: cap.thread, prompt: "hello captain" })
+        assert submit_cmd(mut store, u1, t0)?.result is .Accepted(_)
+        let _ = store.attempt(u1.id)?
+        let o1 = Finished { machine, target: cap, id: u1.id }
+        store.advance(o1, .Started, t0)?
+        store.advance(o1, .Chunk("internal thinking only"), t0)?
+        store.advance(o1, .Completed, t0)?
+
+        let s_after1 = store.snapshot()?
+        assert s_after1.catalog.threads[0].status_text == .Some(st.clone())
+        let pending1 = s_after1.turns.filter { tr => tr.status is .Accepted | .Running | .Stopping }
+        assert pending1.len() == 1u64
+        let rem_turn = pending1[0].clone()
+        assert rem_turn.origin == .System && rem_turn.prompt == UNANSWERED_PROMPT
+
+        // 2. Completing the .System reminder silently does NOT enqueue a second reminder!
+        let _ = store.attempt(rem_turn.id)?
+        let o_rem = Finished { machine, target: cap, id: rem_turn.id }
+        store.advance(o_rem, .Started, t0)?
+        store.advance(o_rem, .Completed, t0)?
+        assert !store.snapshot()?.turns.any { tr => tr.status is .Accepted | .Running | .Stopping }
+
+        // 3. Literal slash command on Captain does NOT trigger anti-silence reminder.
+        let sl = cl_cmd(machine, 4, .Send { thread: cap.thread, prompt: "/review" })
+        assert submit_cmd(mut store, sl, t0)?.result is .Accepted(_)
+        let _ = store.attempt(sl.id)?
+        let o_sl = Finished { machine, target: cap, id: sl.id }
+        store.advance(o_sl, .Started, t0)?
+        store.advance(o_sl, .Completed, t0)?
+        assert !store.snapshot()?.turns.any { tr => tr.status is .Accepted | .Running | .Stopping }
+
+        // 4. Interrupted/Cancelled Captain turn auto-clears status_text!
+        let u2 = cl_cmd(machine, 5, .Send { thread: cap.thread, prompt: "work" })
+        assert submit_cmd(mut store, u2, t0)?.result is .Accepted(_)
+        let _ = store.attempt(u2.id)?
+        let o2 = Finished { machine, target: cap, id: u2.id }
+        store.advance(o2, .Started, t0)?
+        store.advance(o2, .Interrupted("killed"), t0)?
+        assert store.snapshot()?.catalog.threads[0].status_text.is_none()
+
+        // Set status again, start turn, cancel -> auto-clears status_text too!
+        assert submit_cmd(mut store, cl_cmd(machine, 6, .SetStatusText { thread: cap.thread, status: .Some(st) }), t0)?.result is .Accepted(_)
+        let u3 = cl_cmd(machine, 7, .Send { thread: cap.thread, prompt: "work2" })
+        assert submit_cmd(mut store, u3, t0)?.result is .Accepted(_)
+        let _ = store.attempt(u3.id)?
+        let o3 = Finished { machine, target: cap, id: u3.id }
+        store.advance(o3, .Started, t0)?
+        store.advance(o3, .Cancelled, t0)?
+        assert store.snapshot()?.catalog.threads[0].status_text.is_none()
+
+        // 5. Captain history visibility: include_activity=false hides internal assistant chunks, shows CaptainMessage.
+        let plat = viz.core.PlatformRef.parse("discord:ops")?
+        assert submit_cmd(mut store, cl_cmd(machine, 8, .CaptainMessage { thread: cap.thread, message: "Public reply", platform: .Some(plat.clone()) }), t0)?.result is .Accepted(_)
+        let default_hist = read_history(viz.core.Query {
+            scope: .Thread(cap.thread),
+            kind: .Page { direction: .Before, cursor: viz.core.Cursor { value: 0 } },
+            limit: 50,
+            include_activity: false,
+        })?
+        assert !default_hist.entries.any { e => e.kind == .Assistant }
+        assert default_hist.entries.any { e => e.kind == .CaptainMessage && e.text == "Public reply" && e.platform == .Some(plat.clone()) }
+
+        let full_hist = read_history(viz.core.Query {
+            scope: .Thread(cap.thread),
+            kind: .Page { direction: .Before, cursor: viz.core.Cursor { value: 0 } },
+            limit: 50,
+            include_activity: true,
+        })?
+        assert full_hist.entries.any { e => e.kind == .Assistant && e.text == "internal thinking only" }
+        assert full_hist.entries.any { e => e.kind == .CaptainMessage && e.text == "Public reply" }
+    }
+}
+
+test "Captain ReparentThread (cycle rejection, notices), direct worker chat said notice, 1s settle wake, settled_at auto-unsettle, and subtree_questions" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        let machine = viz.core.Machine { value: 74 }
+        let r = Runtime.open_memory(machine, "/work", "/blobs")?
+        let t0 = viz.core.Timestamp { value: 10_000_000_000u64 }
+
+        // Create Captain A, Captain B, and a worker thread W.
+        let .Some(.Thread(cap_a)) = r.submit_internal(cl_cmd(machine, 1, .CreateCaptain { title: viz.core.Label.parse("CapA")? }), t0)?.allocated else { assert false; return }
+        let .Some(.Thread(cap_b)) = r.submit_internal(cl_cmd(machine, 2, .CreateCaptain { title: viz.core.Label.parse("CapB")? }), t0)?.allocated else { assert false; return }
+        let .Some(.Thread(worker)) = r.submit_internal(cl_cmd(machine, 3, .StartThread { title: "WorkerW" }), t0)?.allocated else { assert false; return }
+
+        // Reject self-parent and non-Captain parent.
+        assert r.submit_internal(cl_cmd(machine, 4, .ReparentThread { thread: cap_a.thread, parent: .Some(cap_a.thread) }), t0)?.result == .Refused(.Invalid)
+        assert r.submit_internal(cl_cmd(machine, 5, .ReparentThread { thread: cap_a.thread, parent: .Some(worker.thread) }), t0)?.result == .Refused(.Invalid)
+
+        // Multi-hop cycle rejection: CapB under CapA succeeds, then CapA under CapB MUST fail!
+        assert r.submit_internal(cl_cmd(machine, 6, .ReparentThread { thread: cap_b.thread, parent: .Some(cap_a.thread), by_captain: true }), t0)?.result is .Accepted(_)
+        assert r.submit_internal(cl_cmd(machine, 7, .ReparentThread { thread: cap_a.thread, parent: .Some(cap_b.thread), by_captain: true }), t0)?.result == .Refused(.Invalid)
+        // Detach CapB (by_captain=true -> no notices recorded).
+        assert r.submit_internal(cl_cmd(machine, 8, .ReparentThread { thread: cap_b.thread, parent: .None, by_captain: true }), t0)?.result is .Accepted(_)
+        assert r.with_store({ mut s => s.take_untold_captain_notices(cap_a.thread)? }).is_empty()
+
+        // User takes over WorkerW under CapA (by_captain=false) -> records 'taken' notice for CapA.
+        assert r.submit_internal(cl_cmd(machine, 9, .ReparentThread { thread: worker.thread, parent: .Some(cap_a.thread), by_captain: false }), t0)?.result is .Accepted(_)
+        // Before 1s settle window, tick_captain_moves does NOT wake CapA.
+        let t_early = viz.core.Timestamp { value: t0.value + 500_000_000u64 }
+        assert r.with_store({ mut s => s.tick_captain_moves(t_early)? }).is_empty()
+        // At >= 1s settle window, tick_captain_moves wakes CapA ONCE with MOVED_PROMPT!
+        let t_settled = viz.core.Timestamp { value: t0.value + CAPTAIN_MOVE_SETTLE_NS }
+        let woken = r.with_store({ mut s => s.tick_captain_moves(t_settled)? })
+        assert woken == [cap_a]
+        let cap_turns = r.snapshot()?.turns.filter { tr => tr.target == cap_a }
+        assert cap_turns.len() == 1u64 && cap_turns[0].origin == .System && cap_turns[0].prompt == MOVED_PROMPT
+        let taken_notices = r.with_store({ mut s => s.take_untold_captain_notices(cap_a.thread)? })
+        assert taken_notices.len() == 1u64 && taken_notices[0].kind == .Taken && taken_notices[0].subject_thread_id == worker.thread
+        // Complete the MOVED_PROMPT turn so CapA is idle again.
+        let _ = r.attempt(cap_turns[0].id)?
+        let mov_job = Finished { machine, target: cap_a, id: cap_turns[0].id }
+        r.progress(mov_job, .Started, t_settled)?
+        r.progress(mov_job, .Completed, t_settled)?
+
+        // Direct-to-worker user chat inserts UTF-8-safe <=500-byte 'said' notice on CapA!
+        let emoji_msg = std.text.repeat("🔥", 200u64) // 800 bytes of 4-byte UTF-8 chars
+        let w_send = cl_cmd(machine, 10, .Send { thread: worker.thread, prompt: emoji_msg })
+        assert r.submit_internal(w_send, t_settled)?.result is .Accepted(_)
+        let said_notices = r.with_store({ mut s => s.take_untold_captain_notices(cap_a.thread)? })
+        assert said_notices.len() == 1u64 && said_notices[0].kind == .Said
+        assert said_notices[0].body.len() <= 500u64 && said_notices[0].body.len() > 0u64
+        assert (try std.bytes.validate_utf8(std.bytes.of_str(said_notices[0].body).view_of())).is_ok()
+
+        // Settle CapA -> needs_attention becomes false.
+        let t_settle = viz.core.Timestamp { value: t_settled.value + 1_000_000_000u64 }
+        assert r.submit_internal(cl_cmd(machine, 11, .SettleThread { thread: cap_a.thread, settled: true }), t_settle)?.result is .Accepted(_)
+        let cap_a_settled = for c in r.snapshot()?.catalog.threads {
+            if c.target == cap_a { break c.clone() }
+        } else { assert false; return }
+        assert cap_a_settled.settled_at == .Some(t_settle)
+        assert !cap_a_settled.needs_attention([])
+
+        // Descendant worker opens a Question -> CapA auto-unsettles (settled_at = None, last_news_at updated),
+        // AND Runtime.subtree_questions(cap_a) returns the descendant worker's question!
+        let t_q = viz.core.Timestamp { value: t_settle.value + 1_000_000_000u64 }
+        let qid = r.ask_question(worker, .Form { message: "Need API key?", schema_summary: "key: str" }, t_q)?
+        let sub_qs = r.subtree_questions(cap_a)?
+        assert sub_qs.len() == 1u64 && sub_qs[0].id == qid && sub_qs[0].target == worker
+        let cap_a_after_q = for c in r.snapshot()?.catalog.threads {
+            if c.target == cap_a { break c.clone() }
+        } else { assert false; return }
+        assert cap_a_after_q.settled_at.is_none() && cap_a_after_q.last_news_at == t_q
+        assert cap_a_after_q.needs_attention(sub_qs.view_of())
+
+        // Moving WorkerW from CapA to CapB records GivenBack on CapA and Taken on CapB!
+        assert r.submit_internal(cl_cmd(machine, 12, .ReparentThread { thread: worker.thread, parent: .Some(cap_b.thread), by_captain: false }), t_q)?.result is .Accepted(_)
+        let a_gb = r.with_store({ mut s => s.take_untold_captain_notices(cap_a.thread)? })
+        let b_tk = r.with_store({ mut s => s.take_untold_captain_notices(cap_b.thread)? })
+        assert a_gb.len() == 1u64 && a_gb[0].kind == .GivenBack && a_gb[0].subject_thread_id == worker.thread
+        assert b_tk.len() == 1u64 && b_tk[0].kind == .Taken && b_tk[0].subject_thread_id == worker.thread
+    }
+}

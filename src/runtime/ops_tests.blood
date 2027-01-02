@@ -399,7 +399,6 @@ sleep 5
             model_name: .None,
             effort_name: .None,
             effective_selection: viz.core.AgentSelection {},
-            instructions: "",
             pinned: .Some(.V2),
         }
         let acp_state = ProcessAcpState.new()

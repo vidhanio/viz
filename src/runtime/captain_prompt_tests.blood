@@ -1,0 +1,222 @@
+namespace viz.runtime
+
+priv fn cp_make_notice(id: u64, kind: viz.core.CaptainNoticeKind, subject_id: u64, title: str, body: str = "") -> CaptainNotice {
+    CaptainNotice {
+        id,
+        captain_thread_id: viz.core.Thread { value: 1 },
+        subject_thread_id: viz.core.Thread { value: subject_id },
+        subject_title: title.clone(),
+        kind,
+        body: body.clone(),
+        created_at: viz.core.Timestamp { value: id * 1000u64 },
+    }
+}
+
+priv fn cp_extract_prompt(frames: [str]) -> Option<(u64, str)> {
+    for f in frames {
+        if f.contains("\"session/prompt\"") {
+            let c = std.json.Cursor.new(f)
+            let .Ok(id_f) = try c.field("id") else { continue }
+            let .Ok(req_id) = try id_f.as_u64() else { continue }
+            let .Ok(p) = try c.field("params") else { continue }
+            let .Ok(arr) = try p.field("prompt") else { continue }
+            let .Ok(.Some(el)) = try arr.next_elem() else { continue }
+            let .Ok(tf) = try el.field("text") else { continue }
+            let .Ok(txt) = try tf.as_str() else { continue }
+            return .Some((req_id, txt.clone()))
+        }
+    }
+    .None
+}
+
+priv fn cp_finish_turn(mut s: AcpSession, session_id: str, req_id: u64) fails { acp.Error } {
+    let chunk = ""
+    let _ = s.receive_line("{\"jsonrpc\":\"2.0\",\"id\":$req_id,\"result\":{\"messageId\":\"u$req_id\"}}", .Some(.Running), mut chunk)?
+    let _ = s.receive_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"$session_id\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"stopReason\":\"end_turn\"}}}", .Some(.Running), mut chunk)?
+    let _ = s.finish_drain_events()
+}
+
+priv fn cp_open_ready_session(mut s: AcpSession, owner: Finished, session_id: str) -> str fails { acp.Error } {
+    s.begin(owner, "bootstrap", 0u64, "", [], Map.new(), .System, [])?
+    let _ = s.take_outbox()
+    let chunk = ""
+    let _ = s.receive_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":2,\"info\":{\"name\":\"a\",\"version\":\"1\"},\"capabilities\":{\"session\":{}}}}", .Some(.Accepted), mut chunk)?
+    let _ = s.take_outbox()
+    let _ = s.receive_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"$session_id\"}}", .Some(.Accepted), mut chunk)?
+    let frames = s.take_outbox()
+    match cp_extract_prompt(frames.view_of()) {
+        .Some((req_id, txt)) => {
+            cp_finish_turn(mut s, session_id, req_id)?
+            txt
+        }
+        .None => ""
+    }
+}
+
+test "Captain prompt Layer 1 & 3: built-in brief, override file + mtime, crew rules, untold notices, and guardrail note" {
+    // 1. Built-in CAPTAIN_BRIEF contains core rules and MCP tool names.
+    assert CAPTAIN_BRIEF.contains("message_user")
+    assert CAPTAIN_BRIEF.contains("set_status")
+    assert CAPTAIN_BRIEF.contains("delegate")
+    assert CAPTAIN_BRIEF.contains("crew_rules")
+    assert CAPTAIN_BRIEF.contains("2-round review fix cap")
+    assert CAPTAIN_BRIEF.contains("No scope creep")
+    assert CAPTAIN_BRIEF.contains("Explicit-yes consent boundaries")
+    assert CAPTAIN_BRIEF.contains("Staleness discipline")
+
+    // 2. compose_captain_brief and compose_crew_rules.
+    assert compose_captain_brief(.None, "") == CAPTAIN_BRIEF
+    let with_extra = compose_captain_brief(.None, "  Focus on perf  ")
+    assert with_extra.starts_with(CAPTAIN_BRIEF) && with_extra.contains("## Captain Instructions\nFocus on perf")
+    let with_ov = compose_captain_brief(.Some("  Custom Org Brief  "), "Extra rule")
+    assert with_ov == "Custom Org Brief\n\n## Captain Instructions\nExtra rule"
+    assert compose_captain_brief(.Some("   "), "") == CAPTAIN_BRIEF
+    assert compose_crew_rules("   ").is_none()
+    assert compose_crew_rules("  Run just gate  ") == .Some("## Crew Rules\nRun just gate")
+
+    // 3. read_captain_instructions_override handles missing, blank, valid, and detects edits via mtime/fingerprint.
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/state")?
+        assert read_captain_instructions_override("").is_none()
+        assert read_captain_instructions_override("/state").is_none()
+        std.sys.write_text("/state/captain-instructions.md", "  \n\t ")?
+        assert read_captain_instructions_override("/state").is_none()
+
+        std.sys.write_text("/state/captain-instructions.md", "  Custom Brief v1\n")?
+        let .Some((ov1, mtime1)) = read_captain_instructions_override("/state") else { assert false; return }
+        assert ov1 == "Custom Brief v1" && mtime1 != 0u64
+
+        std.sys.write_text("/state/captain-instructions.md", "Custom Brief v2")?
+        let .Some((ov2, mtime2)) = read_captain_instructions_override("/state") else { assert false; return }
+        assert ov2 == "Custom Brief v2" && mtime2 != 0u64 && mtime2 != mtime1
+    }
+
+    // 4. with_captain_note: User vs Agent/Timer/System, custom override, and UNANSWERED_PROMPT/MOVED_PROMPT bypass.
+    let user_default = with_captain_note("status?", .User, false)
+    assert user_default.contains("message_user") && !user_default.contains("internal wakeup") && !user_default.contains("custom Captain instructions")
+    let user_custom = with_captain_note("status?", .User, true)
+    assert user_custom.contains("custom Captain instructions") && !user_custom.contains("internal wakeup")
+    let agent_note = with_captain_note("worker done", .Agent, false)
+    assert agent_note.contains("internal wakeup")
+    let timer_note = with_captain_note("cron tick", .Timer, true)
+    assert timer_note.contains("internal wakeup") && timer_note.contains("custom Captain instructions")
+    assert with_captain_note(UNANSWERED_PROMPT, .System, false) == UNANSWERED_PROMPT
+    assert with_captain_note(MOVED_PROMPT, .System, true) == MOVED_PROMPT
+
+    // 5. with_untold_notices: formats Taken, GivenBack, and caps Said to latest 10 notices!
+    let notices: Vec<CaptainNotice> = [
+        cp_make_notice(1, .Taken, 10, "Auth Fix"),
+        cp_make_notice(2, .GivenBack, 11, "Old Task"),
+    ]
+    for i in 1u64..=12u64 {
+        notices.push(cp_make_notice(2 + i, .Said, 10, "Auth Fix", "msg-$i"))
+    }
+    let combined = with_untold_notices("next step", notices.view_of())
+    assert combined.contains("The user handed you these threads to manage:\n- Thread #10 (Auth Fix)")
+    assert combined.contains("The user took these threads back from your management:\n- Thread #11 (Old Task)")
+    assert combined.contains("The user wrote directly to your worker threads:")
+    assert !combined.contains("msg-1\n") && !combined.contains("msg-2\n")
+    assert combined.contains("msg-3") && combined.contains("msg-12")
+    assert combined.ends_with("\n\nnext step")
+}
+
+test "Captain prompt Layer 2 & isolation: AcpSession brief/override/crew re-injection, slash bypass, and is_captain compatibility" {
+    let target = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
+    let owner = Finished {
+        machine: viz.core.Machine { value: 1 },
+        target,
+        id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 },
+    }
+    let cap_sess = AcpSession.new(AcpSessionConfig {
+        target,
+        cwd: "/work",
+        program: "/bin/agent",
+        harness_name: "alpha",
+        dispatched_selection: viz.core.AgentSelection {},
+        is_captain: true,
+        target_brief: compose_captain_brief(.None, "Rule v1"),
+        target_brief_rev: 1,
+        target_brief_file_mtime: 0,
+        session_gen: viz.core.SessionGen { value: 1 },
+        version: .V2,
+    })
+    // 1. Compatibility enforces is_captain isolation so Captain and worker runners are never cross-reused.
+    assert cap_sess.compatibility("alpha", "/bin/agent", "/work", .Some(.V2), true, .None, .None) is .Reuse { .. }
+    assert cap_sess.compatibility("alpha", "/bin/agent", "/work", .Some(.V2), false, .None, .None) is .Evict(_)
+
+    // 2. Literal slash command on brand-new session bypasses brief, notices, and guardrail note, leaving brief_rev == 0!
+    cap_sess.begin(owner, "/review", 1u64, "", [], Map.new(), .User, [cp_make_notice(1, .Taken, 2, "W")])?
+    let _ = cap_sess.take_outbox()
+    let chunk = ""
+    let _ = cap_sess.receive_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":2,\"info\":{\"name\":\"a\",\"version\":\"1\"},\"capabilities\":{\"session\":{}}}}", .Some(.Accepted), mut chunk)?
+    let _ = cap_sess.take_outbox()
+    let _ = cap_sess.receive_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"cap-1\"}}", .Some(.Accepted), mut chunk)?
+    let .Some((id1, slash_wire)) = cp_extract_prompt(cap_sess.take_outbox().view_of()) else { assert false; return }
+    assert slash_wire == "/review" && cap_sess.brief_rev == 0u64
+    cp_finish_turn(mut cap_sess, "cap-1", id1)?
+
+    // 3. First ordinary prompt delivers full brief + instructions + guardrail note + untold notices.
+    cap_sess.begin(owner, "plan sprint", 2u64, "", [], Map.new(), .User, [cp_make_notice(1, .Taken, 2, "W")])?
+    let .Some((id2, turn2_wire)) = cp_extract_prompt(cap_sess.take_outbox().view_of()) else { assert false; return }
+    assert turn2_wire.contains("# Captain Operating Brief")
+    assert turn2_wire.contains("## Captain Instructions\nRule v1")
+    assert turn2_wire.contains("The user handed you these threads to manage:")
+    assert turn2_wire.contains("[Captain note:")
+    assert cap_sess.brief_rev == 1u64
+    cp_finish_turn(mut cap_sess, "cap-1", id2)?
+
+    // 4. Second ordinary prompt without rev/mtime change omits brief but keeps Layer 3 guardrail note.
+    cap_sess.begin(owner, "follow up", 3u64, "", [], Map.new(), .User, [])?
+    let .Some((id3, turn3_wire)) = cp_extract_prompt(cap_sess.take_outbox().view_of()) else { assert false; return }
+    assert !turn3_wire.contains("# Captain Operating Brief")
+    assert turn3_wire.contains("follow up") && turn3_wire.contains("[Captain note:")
+    cp_finish_turn(mut cap_sess, "cap-1", id3)?
+
+    // 5. Editing Captain instructions (rev 1 -> 2) re-injects updated brief immediately!
+    cap_sess.set_prompt_context(compose_captain_brief(.None, "Rule v2"), 2, 0, "", 0)
+    cap_sess.begin(owner, "after edit", 4u64, "", [], Map.new(), .User, [])?
+    let .Some((id4, turn4_wire)) = cp_extract_prompt(cap_sess.take_outbox().view_of()) else { assert false; return }
+    assert turn4_wire.contains("## Captain Instructions\nRule v2") && cap_sess.brief_rev == 2u64
+    cp_finish_turn(mut cap_sess, "cap-1", id4)?
+
+    // 6. Changing override file mtime (0 -> 999) re-injects custom override brief!
+    cap_sess.set_prompt_context(compose_captain_brief(.Some("Org Override"), "Rule v2"), 2, 999, "", 0)
+    cap_sess.begin(owner, "after override", 5u64, "", [], Map.new(), .User, [])?
+    let .Some((id5, turn5_wire)) = cp_extract_prompt(cap_sess.take_outbox().view_of()) else { assert false; return }
+    assert turn5_wire.contains("Org Override") && turn5_wire.contains("custom Captain instructions")
+    assert cap_sess.brief_file_mtime == 999u64
+    cp_finish_turn(mut cap_sess, "cap-1", id5)?
+
+    // 7. MOVED_PROMPT with untold notices skips guardrail note while still prepending untold notices!
+    cap_sess.begin(owner, MOVED_PROMPT.clone(), 6u64, "", [], Map.new(), .System, [cp_make_notice(2, .Taken, 9, "Worker9")])?
+    let .Some((id6, moved_wire)) = cp_extract_prompt(cap_sess.take_outbox().view_of()) else { assert false; return }
+    assert moved_wire.contains("Worker9") && moved_wire.ends_with(MOVED_PROMPT) && !moved_wire.contains("[Captain note:")
+    cp_finish_turn(mut cap_sess, "cap-1", id6)?
+
+    // 8. Worker thread under a Captain inherits ## Crew Rules on fresh session and re-injects on crew_rev bump!
+    let worker_sess = AcpSession.new(AcpSessionConfig {
+        target: viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } },
+        cwd: "/work",
+        program: "/bin/agent",
+        harness_name: "alpha",
+        dispatched_selection: viz.core.AgentSelection {},
+        is_captain: false,
+        target_crew_rules: compose_crew_rules("Use strict types") ?? "",
+        target_crew_rev: 1,
+        session_gen: viz.core.SessionGen { value: 1 },
+        version: .V2,
+    })
+    let w1_wire = cp_open_ready_session(mut worker_sess, owner, "worker-1")?
+    assert w1_wire.contains("## Crew Rules\nUse strict types") && !w1_wire.contains("[Captain note:") && worker_sess.crew_rev == 1u64
+
+    worker_sess.begin(owner, "second task", 2u64, "", [], Map.new(), .User, [])?
+    let .Some((wid2, w2_wire)) = cp_extract_prompt(worker_sess.take_outbox().view_of()) else { assert false; return }
+    assert !w2_wire.contains("## Crew Rules") && w2_wire == "second task"
+    cp_finish_turn(mut worker_sess, "worker-1", wid2)?
+
+    worker_sess.set_prompt_context("", 0, 0, compose_crew_rules("Always run tests") ?? "", 2)
+    worker_sess.begin(owner, "third task", 3u64, "", [], Map.new(), .User, [])?
+    let .Some((wid3, w3_wire)) = cp_extract_prompt(worker_sess.take_outbox().view_of()) else { assert false; return }
+    assert w3_wire.contains("## Crew Rules\nAlways run tests") && worker_sess.crew_rev == 2u64
+    cp_finish_turn(mut worker_sess, "worker-1", wid3)?
+}

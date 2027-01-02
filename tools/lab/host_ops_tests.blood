@@ -182,7 +182,7 @@ test "Phase 2k: offline help and shell completions work with no server and no st
 }
 
 @tag("process")
-test "Phase 2h: CLI bot --discord 1:1 binding, bot set, and live server connectors" {
+test "Phase 2h: CLI captain --platform 1:1 binding, captain set, and live server platforms" {
     provide { ProcHost } {
         let dir = std.r#test.TempDir.with_prefix("vd-")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -200,7 +200,7 @@ efforts = ["low"]
 default_model = "m1"
 default_effort = "low"
 
-[connectors.discord.main]
+[platforms.discord.main]
 token_env = "VIZ_TEST_UNSET_DISCORD_TOKEN"
 owners = ["200"]
 allowed_channels = ["300"]
@@ -211,8 +211,8 @@ allowed_channels = ["300"]
             let server = proc_start_server(cfg)?
             errdefer proc_abort_server(move server)
 
-            // 1. Live `viz server connectors --json` reports configured "discord:main" profile before any thread is bound.
-            let conns_initial = proc_cli(cfg, ["server", "connectors", "--json"])?
+            // 1. Live `viz server platforms --json` reports configured "discord:main" profile before any thread is bound.
+            let conns_initial = proc_cli(cfg, ["server", "platforms", "--json"])?
             let c0 = std.json.Cursor.new(conns_initial)
             let .Some(el0) = c0.next_elem()? else { assert(false); return }
             assert(el0.field("kind")?.as_str()? == "discord")
@@ -222,70 +222,70 @@ allowed_channels = ["300"]
             assert((try el0.field("bound_thread")).is_err())
             assert(c0.next_elem()?.is_none())
 
-            // 2. Create bot bound to "discord:main" -> visible in JSON, `viz list`, `viz thread show`, and `viz server connectors`!
-            let bot1_json = proc_cli(cfg, ["bot", "create", "Ops", "--connector", "discord:main", "--json"])?
+            // 2. Create captain bound to "discord:main" -> visible in JSON, `viz list`, `viz thread show`, and `viz server platforms`!
+            let bot1_json = proc_cli(cfg, ["captain", "create", "Ops", "--platform", "discord:main", "--json"])?
             let bot1_id = std.json.Cursor.new(bot1_json).field("thread")?.as_u64()?
-            let b1_conns = std.json.Cursor.new(bot1_json).field("connectors")?
+            let b1_conns = std.json.Cursor.new(bot1_json).field("platforms")?
             let .Some(b1_c0) = b1_conns.next_elem()? else { assert(false); return }
             assert(b1_c0.field("kind")?.as_str()? == "discord" && b1_c0.field("profile")?.as_str()? == "main")
 
             let list_human = proc_cli(cfg, ["list"])?
-            assert(list_human.contains("[bot]") && list_human.contains("[discord:main]"))
+            assert(list_human.contains("[captain]") && list_human.contains("[discord:main]"))
 
             let show_json = proc_cli(cfg, ["thread", "show", "$bot1_id", "--json"])?
-            let sh_conns = std.json.Cursor.new(show_json).field("connectors")?
+            let sh_conns = std.json.Cursor.new(show_json).field("platforms")?
             let .Some(sh_c0) = sh_conns.next_elem()? else { assert(false); return }
             assert(sh_c0.field("kind")?.as_str()? == "discord" && sh_c0.field("profile")?.as_str()? == "main")
 
-            let conns_bound = proc_cli(cfg, ["server", "connectors", "--json"])?
+            let conns_bound = proc_cli(cfg, ["server", "platforms", "--json"])?
             let cb = std.json.Cursor.new(conns_bound)
             let .Some(elb) = cb.next_elem()? else { assert(false); return }
             assert(elb.field("name")?.as_str()? == "main")
             assert(elb.field("bound_thread")?.field("thread")?.as_u64()? == bot1_id)
 
-            let conns_human = proc_cli(cfg, ["server", "connectors"])?
+            let conns_human = proc_cli(cfg, ["server", "platforms"])?
             assert(conns_human.contains("discord:main") && conns_human.contains("thread:#$bot1_id"))
 
-            // 3. Duplicate `--connector discord:main` on a second bot is refused cleanly (exit 3)!
-            let dup = proc_cli_raw(cfg, ["bot", "create", "OpsTwo", "--connector", "discord:main", "--json"])?
+            // 3. Duplicate `--platform discord:main` on a second captain is refused cleanly (exit 3)!
+            let dup = proc_cli_raw(cfg, ["captain", "create", "OpsTwo", "--platform", "discord:main", "--json"])?
             assert(!dup.timed_out && dup.status == .Code { code: 3 })
             assert(dup.stdout.is_empty() && !dup.stderr.is_empty())
 
-            // 4. Regular thread refused for `viz bot set --connector discord:main` (exit 3)!
+            // 4. Regular thread refused for `viz captain set --platform discord:main` (exit 3)!
             let plain_json = proc_cli(cfg, ["thread", "create", "PlainThread", "--json"])?
             let plain_id = std.json.Cursor.new(plain_json).field("thread")?.as_u64()?
-            let bad_set = proc_cli_raw(cfg, ["bot", "set", "$plain_id", "--connector", "discord:main", "--json"])?
+            let bad_set = proc_cli_raw(cfg, ["captain", "set", "$plain_id", "--platform", "discord:main", "--json"])?
             assert(!bad_set.timed_out && bad_set.status == .Code { code: 3 })
 
-            // 5. `viz bot set <bot1> --no-connector discord` unbinds and frees "discord:main"!
-            let unbound_json = proc_cli(cfg, ["bot", "set", "$bot1_id", "--no-connector", "discord", "--json"])?
-            let u_conns = std.json.Cursor.new(unbound_json).field("connectors")?
+            // 5. `viz captain set <cap1> --no-platform discord` unbinds and frees "discord:main"!
+            let unbound_json = proc_cli(cfg, ["captain", "set", "$bot1_id", "--no-platform", "discord", "--json"])?
+            let u_conns = std.json.Cursor.new(unbound_json).field("platforms")?
             assert(u_conns.next_elem()?.is_none())
 
-            let conns_unbound = proc_cli(cfg, ["server", "connectors", "--json"])?
+            let conns_unbound = proc_cli(cfg, ["server", "platforms", "--json"])?
             let cu = std.json.Cursor.new(conns_unbound)
             let .Some(elu) = cu.next_elem()? else { assert(false); return }
             assert((try elu.field("bound_thread")).is_err())
 
-            // 6. Project lead can use `viz bot set` identically to bind "discord:main" and update instructions!
+            // 6. Project captain can use `viz captain set` identically to bind "discord:main" and update instructions!
             let proj_json = proc_cli(cfg, ["project", "create", "LeadProj", "--dir", dir.path(), "--json"])?
-            let lead_id = std.json.Cursor.new(proj_json).field("lead")?.as_u64()?
-            let lead_bound = proc_cli(cfg, ["bot", "set", "$lead_id", "--instructions", "Lead Discord ops", "--connector", "discord:main", "--json"])?
-            assert(std.json.Cursor.new(lead_bound).field("instructions")?.as_str()? == "Lead Discord ops")
-            let conns_lead = proc_cli(cfg, ["server", "connectors", "--json"])?
+            let lead_id = std.json.Cursor.new(proj_json).field("captain")?.as_u64()?
+            let lead_bound = proc_cli(cfg, ["captain", "set", "$lead_id", "--instructions", "Captain Discord ops", "--platform", "discord:main", "--json"])?
+            assert(std.json.Cursor.new(lead_bound).field("instructions")?.as_str()? == "Captain Discord ops")
+            let conns_lead = proc_cli(cfg, ["server", "platforms", "--json"])?
             let cl = std.json.Cursor.new(conns_lead)
             let .Some(ell) = cl.next_elem()? else { assert(false); return }
             assert(ell.field("bound_thread")?.field("thread")?.as_u64()? == lead_id)
 
-            // 7. Atomic `viz bot set`: rejecting a duplicate `--connector discord:main` on a bot leaves instructions untouched!
-            let bot2_json = proc_cli(cfg, ["bot", "create", "OpsBackup", "--instructions", "Original instructions", "--json"])?
+            // 7. Atomic `viz captain set`: rejecting a duplicate `--platform discord:main` on a captain leaves instructions untouched!
+            let bot2_json = proc_cli(cfg, ["captain", "create", "OpsBackup", "--instructions", "Original instructions", "--json"])?
             let bot2_id = std.json.Cursor.new(bot2_json).field("thread")?.as_u64()?
-            let atomic_fail = proc_cli_raw(cfg, ["bot", "set", "$bot2_id", "--instructions", "SHOULD NOT APPLY", "--connector", "discord:main", "--json"])?
+            let atomic_fail = proc_cli_raw(cfg, ["captain", "set", "$bot2_id", "--instructions", "SHOULD NOT APPLY", "--platform", "discord:main", "--json"])?
             assert(!atomic_fail.timed_out && atomic_fail.status == .Code { code: 3 })
-            assert(atomic_fail.stdout.is_empty() && atomic_fail.stderr.contains("connector binding"))
+            assert(atomic_fail.stdout.is_empty() && atomic_fail.stderr.contains("platform binding"))
             let bot2_after = proc_cli(cfg, ["thread", "show", "$bot2_id", "--json"])?
             assert(std.json.Cursor.new(bot2_after).field("instructions")?.as_str()? == "Original instructions")
-            let b2_conns = std.json.Cursor.new(bot2_after).field("connectors")?
+            let b2_conns = std.json.Cursor.new(bot2_after).field("platforms")?
             assert(b2_conns.next_elem()?.is_none())
 
             server

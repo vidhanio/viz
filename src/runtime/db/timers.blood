@@ -290,7 +290,7 @@ pub fn Store.fire_timer(
         }
         let dispatched = false
         if should_fire {
-            let dispatch_deltas = dispatch_synthetic_tx(mut tx, existing.target, existing.prompt, rev, now)?
+            let dispatch_deltas = dispatch_synthetic_tx(mut tx, existing.target, existing.prompt, rev, now, .Timer)?
             if !dispatch_deltas.is_empty() { dispatched = true }
             for d in move dispatch_deltas { deltas.push(move d) }
         }

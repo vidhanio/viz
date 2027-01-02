@@ -152,6 +152,8 @@ struct HarnessEndpoint {
     priv program: str
     priv args: Vec<str> = []
     priv env: Vec<(str, str)> = []
+    priv captain_args: Option<Vec<str>> = .None
+    priv captain_env: Map<str, str> = Map.new()
     priv version: Option<acp.Version>
 }
 
@@ -299,6 +301,30 @@ fn LoadedConfig.resolve_endpoint(c: LoadedConfig, sel: viz.core.AgentSelection) 
     ep
 }
 
+/// Returns effective `(args, env)` for launching `ep` as a Captain or regular worker.
+/// For Captains, appends `captain_args` and merges `captain_env` (replacing matching base keys).
+fn HarnessEndpoint.effective_args_env(ep: HarnessEndpoint, is_captain: bool) -> (Vec<str>, Vec<(str, str)>) {
+    let launch_args = ep.args.clone()
+    if !is_captain {
+        return (launch_args, ep.env.clone())
+    }
+    if ep.captain_args is .Some(cargs) {
+        for arg in cargs { launch_args.push(arg.clone()) }
+    }
+    let launch_env: Vec<(str, str)> = []
+    for (k, v) in ep.env {
+        if !ep.captain_env.contains(k) {
+            launch_env.push((k.clone(), v.clone()))
+        }
+    }
+    for k in ep.captain_env.keys_view() {
+        if ep.captain_env.get_view(k) is .Some(v) {
+            launch_env.push((k.clone(), v.to_owned()))
+        }
+    }
+    (launch_args, launch_env)
+}
+
 priv fn parse_acp_version(section: str, raw: u64) -> acp.Version fails { ConfigError } {
     match raw {
         1 => .V1
@@ -307,18 +333,26 @@ priv fn parse_acp_version(section: str, raw: u64) -> acp.Version fails { ConfigE
     }
 }
 
-priv fn read_harness_env(table: toml.Value, section: str) -> Vec<(str, str)> fails { ConfigError } {
-    let .Some(val) = table.get("env") else { return [] }
-    let pairs = toml_expect_str_map(val, section, "env")?
+priv fn read_env_field(table: toml.Value, section: str, field: str) -> Vec<(str, str)> fails { ConfigError } {
+    let .Some(val) = table.get(field) else { return [] }
+    let pairs = toml_expect_str_map(val, section, field)?
     for (key, value) in pairs {
         if key.is_empty() || key.contains("=") || key.contains("\0") {
-            fail .InvalidField { section: section.clone(), field: "env", detail: "invalid environment variable key" }
+            fail .InvalidField { section: section.clone(), field: field.clone(), detail: "invalid environment variable key" }
         }
         if value.contains("\0") {
-            fail .InvalidField { section: section.clone(), field: "env", detail: "environment value must not contain NUL byte for '$key'" }
+            fail .InvalidField { section: section.clone(), field: field.clone(), detail: "environment value must not contain NUL byte for '$key'" }
         }
     }
     pairs
+}
+
+priv fn read_captain_env(table: toml.Value, section: str) -> Map<str, str> fails { ConfigError } {
+    let out: Map<str, str> = Map.new()
+    for (k, v) in read_env_field(table, section, "captain_env")? {
+        out.insert(k.clone(), v.clone())
+    }
+    out
 }
 
 priv fn validate_machines(root: toml.Value, machine: viz.core.Machine) -> Vec<RemoteMachineConfig> fails { ConfigError } {
@@ -348,7 +382,7 @@ pub fn LoadedConfig.from_toml(raw_toml: str, source_name: str = "config.toml") -
     let root_entries = toml_expect_table(root, "root", "root")?
     toml_check_allowed_keys(root_entries, "root", [
         "machine_id", "harness", "acp_version", "default_harness",
-        "server", "sessions", "harnesses", "presets", "connectors", "machines",
+        "server", "sessions", "harnesses", "presets", "platforms", "machines",
     ])?
     let machine = parse_local_machine_id(root)?
     let idle_timeout_ns = parse_sessions_idle_timeout(root)?
@@ -414,7 +448,7 @@ pub fn LoadedConfig.from_toml(raw_toml: str, source_name: str = "config.toml") -
         let h_val = entry.value
         let h_entries = toml_expect_table(h_val, section, raw_name)?
         toml_check_allowed_keys(h_entries, section, [
-            "program", "args", "env", "acp_version",
+            "program", "args", "env", "captain_args", "captain_env", "acp_version",
             "models", "efforts", "default_model", "default_effort", "available",
         ])?
         let name = viz.core.HarnessName.parse(raw_name) catch {
@@ -428,7 +462,12 @@ pub fn LoadedConfig.from_toml(raw_toml: str, source_name: str = "config.toml") -
             .Some(v) => toml_expect_str_array(v, section, "args", true)?
             .None => []
         }
-        let env = read_harness_env(h_val, section)?
+        let env = read_env_field(h_val, section, "env")?
+        let captain_args: Option<Vec<str>> = match h_val.get("captain_args") {
+            .Some(v) => .Some(toml_expect_str_array(v, section, "captain_args", true)?)
+            .None => .None
+        }
+        let captain_env = read_captain_env(h_val, section)?
         let ver_opt = toml_opt_u64(h_val, section, "acp_version")?
         let version: Option<acp.Version> = if ver_opt is .Some(v) {
             .Some(parse_acp_version(section, v)?)
@@ -492,7 +531,7 @@ pub fn LoadedConfig.from_toml(raw_toml: str, source_name: str = "config.toml") -
             default_effort
             available
         })
-        endpoints.insert(name, HarnessEndpoint { program, args, env, version })
+        endpoints.insert(name, HarnessEndpoint { program, args, env, captain_args, captain_env, version })
     }
     let default_harness: Option<viz.core.HarnessName> = match toml_opt_non_empty_str(root, "root", "default_harness")? {
         .Some(dh) => {

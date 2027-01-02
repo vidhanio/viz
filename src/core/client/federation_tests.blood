@@ -31,7 +31,7 @@ priv fn fed_snapshot(
         machine
         revision: viz.core.Revision { value: rev }
         catalog: viz.core.Catalog {
-            projects: [viz.core.Workspace { id: viz.core.Project { value: 1 }, name: proj_name.clone(), cwd: "/work" }]
+            projects: [viz.core.Workspace { id: viz.core.Project { value: 1 }, name: proj_name.clone(), cwd: "/work", captain: viz.core.Thread { value: 1 } }]
             threads: [viz.core.Conversation { target, title: thread_title.clone() }]
         }
         turns: turns.clone()

@@ -20,7 +20,7 @@ priv struct ServerValidateJson {
     priv default_harness: Option<str>
     priv harnesses: Vec<str>
     priv presets: Vec<str>
-    priv discord_connectors: Vec<str>
+    priv discord_platforms: Vec<str>
     priv machines: Vec<str>
     priv warm_idle_ttl_ms: u64
 }
@@ -109,7 +109,7 @@ fn run_server_validate(config: Option<PathArg>, json: bool, default_config: str)
             return EXIT_CONFIG
         }
     }
-    let discord_connectors: Vec<str> = [d.name.clone() for d in loaded.discord]
+    let discord_platforms: Vec<str> = [d.name.clone() for d in loaded.discord]
     let machines: Vec<str> = [m.name.clone() for m in loaded.machines]
     let default_harness: Option<str> = loaded.agents.default_harness.clone().map { move h => let s: str = h.value; s }
     let harnesses: Vec<str> = [{ let s: str = h.name.value; s.clone() } for h in loaded.agents.harnesses]
@@ -123,13 +123,13 @@ fn run_server_validate(config: Option<PathArg>, json: bool, default_config: str)
             default_harness,
             harnesses,
             presets,
-            discord_connectors,
+            discord_platforms,
             machines,
             warm_idle_ttl_ms: loaded.idle_timeout_ns / 1_000_000u64,
         })?
         return 0
     }
     let dh_label = default_harness ?? "(none)"
-    std.sys.Stdio.write_out("valid: $config_path (machine_id=$machine_id, default_harness=$dh_label, harnesses=${harnesses.len()}, presets=${presets.len()}, discord=${discord_connectors.len()}, machines=${machines.len()})\n")?
+    std.sys.Stdio.write_out("valid: $config_path (machine_id=$machine_id, default_harness=$dh_label, harnesses=${harnesses.len()}, presets=${presets.len()}, discord=${discord_platforms.len()}, machines=${machines.len()})\n")?
     0
 }

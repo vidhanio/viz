@@ -204,6 +204,7 @@ pub fn Client.receive(mut c: Client, move reply: viz.core.Reply) {
             id: reply.id,
             command_hash: reply.command_hash,
             sync_seq: reply.sync_seq,
+            unread_user: reply.unread_user,
             result: .Refused(reason),
         })
     }

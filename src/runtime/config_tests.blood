@@ -251,7 +251,7 @@ model = "m1"
 [sessions]
 idle_timeout = "2m"
 
-[connectors.discord.main]
+[platforms.discord.main]
 enabled = true
 token_env = "VIZ_DISCORD_BOT_TOKEN"
 owners = ["100000000000000001"]
@@ -277,7 +277,7 @@ remote_sock = "/run/viz/viz.sock"
     assert s.machines[0].id == viz.core.Machine { value: 2 }
 }
 
-test "unified single-parse config rejects bad [connectors.discord.*], bad [machines.*], and unknown top-level keys without leaking secrets" {
+test "unified single-parse config rejects bad [platforms.discord.*], legacy [connectors.*], bad [machines.*], and unknown top-level keys without leaking secrets" {
     // 1. Unknown top-level key rejected without echoing secret value.
     let secret = "sk-top-level-secret-value-998877"
     let assert .Err(unknown_err) = try LoadedConfig.from_toml("harness = \"/bin/agent\"\napi_key = \"$secret\"\n")
@@ -292,31 +292,32 @@ test "unified single-parse config rejects bad [connectors.discord.*], bad [machi
     assert (try LoadedConfig.from_toml("harness = \"/bin/agent\"\n[usage]\nenabled = true\n")) is .Err(.UnknownKey { section: "root", field: "usage" })
     assert (try LoadedConfig.from_toml("harness = \"/bin/agent\"\n[theme]\nname = \"dark\"\n")) is .Err(.UnknownKey { section: "root", field: "theme" })
 
-    // 2. Bad [connectors.discord.*]: raw token forbidden without echoing token, missing token_env, bad snowflake.
+    // 2. Bad [platforms.discord.*] and legacy [connectors.*]: raw token forbidden without echoing token, missing token_env, bad snowflake.
+    assert (try LoadedConfig.from_toml("harness = \"/bin/agent\"\n[connectors.discord.main]\ntoken_env = \"VIZ_DISCORD_TOKEN\"\n")) is .Err(.UnknownKey { section: "root", field: "connectors" })
     let raw_tok = "MTIzNDU2Nzg5.secret-bot-token-value"
     let assert .Err(raw_tok_err) = try LoadedConfig.from_toml("""
 harness = "/bin/agent"
-[connectors.discord.main]
+[platforms.discord.main]
 token = "$raw_tok"
 token_env = "VIZ_DISCORD_TOKEN"
 """)
-    assert raw_tok_err == .RawTokenForbidden { section: "connectors.discord.main", field: "token" }
+    assert raw_tok_err == .RawTokenForbidden { section: "platforms.discord.main", field: "token" }
     assert !std.text.show(raw_tok_err).contains(raw_tok)
 
     let assert .Err(missing_env_err) = try LoadedConfig.from_toml("""
 harness = "/bin/agent"
-[connectors.discord.main]
+[platforms.discord.main]
 owners = ["100000000000000001"]
 """)
-    assert missing_env_err == .MissingField { section: "connectors.discord.main", field: "token_env" }
+    assert missing_env_err == .MissingField { section: "platforms.discord.main", field: "token_env" }
 
     let assert .Err(bad_sf_err) = try LoadedConfig.from_toml("""
 harness = "/bin/agent"
-[connectors.discord.main]
+[platforms.discord.main]
 token_env = "VIZ_DISCORD_TOKEN"
 owners = ["not-a-snowflake"]
 """)
-    assert bad_sf_err is .InvalidField { section: "connectors.discord.main", field: "owners", .. }
+    assert bad_sf_err is .InvalidField { section: "platforms.discord.main", field: "owners", .. }
 
     // 3. Bad [machines.*]: missing url/host, duplicate ID, SSH option injection.
     let assert .Err(missing_host_err) = try LoadedConfig.from_toml("""
@@ -408,7 +409,7 @@ host = "box.example.com"
 remote_sock = "/run/viz/viz.sock"
 """)) is .Err(.InvalidField { section: "machines.Local", field: "name", .. })
 
-    // Ignored / conflicting top-level settings and misspelled connectors fail fast.
+    // Ignored / conflicting top-level settings and misspelled platforms fail fast.
     assert (try LoadedConfig.from_toml("""
 harness = "/bin/agent"
 default_harness = "missing"
@@ -420,9 +421,9 @@ program = "/bin/alpha"
 """)) is .Err(.InvalidField { section: "root", field: "acp_version", .. })
     assert (try LoadedConfig.from_toml("""
 harness = "/bin/agent"
-[connectors.disocrd.ops]
+[platforms.disocrd.ops]
 token_env = "VIZ_TOKEN"
-""")) is .Err(.UnknownKey { section: "connectors", field: "disocrd" })
+""")) is .Err(.UnknownKey { section: "platforms", field: "disocrd" })
 
     // load_configured_machines returns (Machine 1, []) when config file is missing, and parses when present.
     provide { std.sys.MemFs } {
@@ -602,4 +603,54 @@ IdentitiesOnly = "yes"
     assert batch_yes < user_batch && exit_yes < user_exit && timeout_5 < user_timeout && user_id_only < 9999u64
     // Local sock must also be absolute.
     assert((try target.build_forward_command("relative.sock")) is .Err(std.Malformed { .. }))
+}
+
+test "harnesses parse optional captain_args and captain_env and isolate Captain vs worker endpoints" {
+    let toml = """
+[harnesses.claude]
+program = "claude"
+args = ["--acp"]
+captain_args = ["--disallowedTools", "Edit,Write"]
+[harnesses.claude.env]
+SHARED = "base"
+ONLY_BASE = "1"
+[harnesses.claude.captain_env]
+SHARED = "captain-override"
+VIZ_CAPTAIN_MODE = "1"
+"""
+    let cfg = LoadedConfig.from_toml(toml)?
+    let sel = viz.core.AgentSelection { harness: .Some(viz.core.HarnessName.parse("claude")?) }
+
+    let ep = cfg.resolve_endpoint(sel)?
+    assert ep.args == ["--acp"]
+    assert ep.env == [("SHARED", "base"), ("ONLY_BASE", "1")]
+    assert ep.captain_args == .Some(["--disallowedTools", "Edit,Write"])
+    assert ep.captain_env.lookup("SHARED") == .Some("captain-override")
+    assert ep.captain_env.lookup("VIZ_CAPTAIN_MODE") == .Some("1")
+
+    // Verify effective_args_env merges captain_args and captain_env ONLY for Captain endpoints.
+    let (w_args, w_env) = ep.effective_args_env(false)
+    assert w_args == ["--acp"]
+    assert w_env == [("SHARED", "base"), ("ONLY_BASE", "1")]
+    let (c_args, c_env) = ep.effective_args_env(true)
+    assert c_args == ["--acp", "--disallowedTools", "Edit,Write"]
+    assert c_env.len() == 3u64
+    let cap_env_map = Map.new<str, str>()
+    for (k, v) in c_env { cap_env_map.insert(k.clone(), v.clone()) }
+    assert cap_env_map.lookup("SHARED") == .Some("captain-override")
+    assert cap_env_map.lookup("ONLY_BASE") == .Some("1")
+    assert cap_env_map.lookup("VIZ_CAPTAIN_MODE") == .Some("1")
+
+    // Invalid captain_args / captain_env entries are rejected with the same validation rules.
+    for bad in [
+        "[harnesses.a]\nprogram = \"x\"\ncaptain_args = \"--flag\"\n",
+        "[harnesses.a]\nprogram = \"x\"\ncaptain_args = [123]\n",
+        "[harnesses.a]\nprogram = \"x\"\ncaptain_args = [\"a\\u0000b\"]\n",
+        "[harnesses.a]\nprogram = \"x\"\n[harnesses.a.captain_env]\n\"\" = \"v\"\n",
+        "[harnesses.a]\nprogram = \"x\"\n[harnesses.a.captain_env]\n\"A=B\" = \"v\"\n",
+        "[harnesses.a]\nprogram = \"x\"\n[harnesses.a.captain_env]\nFOO = 42\n",
+        "[harnesses.a]\nprogram = \"x\"\n[harnesses.a.captain_env]\nFOO = \"a\\u0000b\"\n",
+    ] {
+        assert (try LoadedConfig.from_toml(bad)).is_err()
+    }
 }

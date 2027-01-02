@@ -12,7 +12,7 @@ test "P1-6: Snapshot.replace_catalog filters all per-thread collections and sett
         machine: Machine { value: 1 }
         revision: rev
         catalog: Catalog {
-            projects: [Workspace { id: p1, name: "local", cwd: "/work" }]
+            projects: [Workspace { id: p1, name: "local", cwd: "/work", captain: Thread { value: 1 } }]
             threads: [
                 Conversation { target: t_keep, title: "Keep" }
                 Conversation { target: t_drop, title: "Drop" }
@@ -47,7 +47,7 @@ test "P1-6: Snapshot.replace_catalog filters all per-thread collections and sett
     }
 
     snap.replace_catalog(Catalog {
-        projects: [Workspace { id: p1, name: "local", cwd: "/work" }]
+        projects: [Workspace { id: p1, name: "local", cwd: "/work", captain: Thread { value: 1 } }]
         threads: [
             Conversation { target: t_keep, title: "Keep" }
             Conversation { target: t_sub, title: "Sub" }
@@ -79,8 +79,8 @@ test "Catalog.subtree traverses project, nested subtree, and cyclic parents safe
 
     let catalog = Catalog {
         projects: [
-            Workspace { id: p1, name: "p1", cwd: "/p1" }
-            Workspace { id: p2, name: "p2", cwd: "/p2" }
+            Workspace { id: p1, name: "p1", cwd: "/p1", captain: Thread { value: 1 } }
+            Workspace { id: p2, name: "p2", cwd: "/p2", captain: Thread { value: 5 } }
         ]
         threads: [
             Conversation { target: t1, title: "root", parent: .Some(t3.thread) }
@@ -133,4 +133,29 @@ test "sealed label newtypes reject empty, untrimmed, and control bytes across pa
     let tid_json = std.json.encode(tid.clone())
     assert(std.json.decode<TaskId>(tid_json)? == tid)
     assert((try std.json.decode<TaskId>("\"  \"")).is_err())
+
+    // StatusText enforces single-line, trimmed, non-empty, <= 80 bytes, no control chars.
+    assert(StatusText.parse("  Reviewing PR #42  ")?.value == "Reviewing PR #42")
+    assert((try StatusText.parse("")).is_err())
+    assert((try StatusText.parse("   ")).is_err())
+    assert((try StatusText.parse("line1\nline2")).is_err())
+    assert((try StatusText.parse("tab\there")).is_err())
+    assert((try StatusText.parse(std.text.repeat("a", 80u64))).is_ok())
+    assert((try StatusText.parse(std.text.repeat("a", 81u64))).is_err())
+
+    // Conversation.needs_attention respects settled_at vs last_news_at and subtree_questions.
+    let cap_target = Target { project: .None, thread: Thread { value: 10 } }
+    let child_target = Target { project: .None, thread: Thread { value: 11 } }
+    let cap = Conversation { target: cap_target, title: "Cap", kind: .Captain }
+    assert(!cap.needs_attention([]))
+    cap.last_news_at = Timestamp { value: 100 }
+    assert(cap.needs_attention([]))
+    cap.settled_at = .Some(Timestamp { value: 200 })
+    assert(!cap.needs_attention([]))
+    let old_q = PendingQuestion { id: QuestionId { value: 1 }, target: child_target, kind: .CaptainAsk { text: "old?", choices: [] }, blocking: false, created_at: Timestamp { value: 150 } }
+    assert(!cap.needs_attention([old_q]))
+    let new_q = PendingQuestion { id: QuestionId { value: 2 }, target: child_target, kind: .CaptainAsk { text: "new?", choices: ["yes"] }, blocking: false, created_at: Timestamp { value: 200 } }
+    assert(cap.needs_attention([new_q]))
+    cap.last_news_at = Timestamp { value: 200 }
+    assert(cap.needs_attention([]))
 }

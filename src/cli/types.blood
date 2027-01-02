@@ -307,21 +307,21 @@ impl cli.Value for TzArg {
     fn choices() -> Vec<str> { [] }
 }
 
-/// Target for `--no-connector`: either a specific connector kind or `"all"`.
+/// Target for `--no-platform`: either a specific platform kind or `"all"`.
 @derive(Copy, Eq)
-pub enum UnbindTarget { Kind(viz.core.ConnectorKind), All }
+pub enum UnbindTarget { Kind(viz.core.PlatformKind), All }
 
 pub fn UnbindTarget.parse(text: str) -> UnbindTarget fails { cli.ValueError } {
     let trimmed = text.trim()
     if trimmed == "all" { return .All }
-    let kind = viz.core.ConnectorKind.parse(trimmed) catch {
-        _ => fail val_err(text, "a connector kind (e.g. discord) or 'all'")
+    let kind = viz.core.PlatformKind.parse(trimmed) catch {
+        _ => fail val_err(text, "a platform kind (e.g. discord) or 'all'")
     }
     .Kind(kind)
 }
 
 impl cli.Value for UnbindTarget {
     fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { UnbindTarget.parse(last_text(move texts, "a connector kind or 'all'")?)? }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { UnbindTarget.parse(last_text(move texts, "a platform kind or 'all'")?)? }
     fn choices() -> Vec<str> { [] }
 }

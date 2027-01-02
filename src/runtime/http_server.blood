@@ -14,7 +14,7 @@ priv const ROUTE_USAGE: u32 = 6u32
 priv const ROUTE_BLOBS_PUT: u32 = 7u32
 priv const ROUTE_BLOBS_GET: u32 = 8u32
 priv const ROUTE_BLOBS_GC: u32 = 9u32
-priv const ROUTE_CONNECTORS: u32 = 10u32
+priv const ROUTE_PLATFORMS: u32 = 10u32
 priv const ROUTE_DISCORD_SEND: u32 = 11u32
 priv const ROUTE_DISCORD_READ: u32 = 12u32
 priv const ROUTE_DISCORD_REACT: u32 = 13u32
@@ -49,12 +49,12 @@ pub struct BlobGcReply {
 
 @derive(Eq, std.Json)
 pub struct DiscordSendRequest {
-    pub profile: Option<viz.core.ConnectorProfile> = .None
+    pub profile: Option<viz.core.PlatformProfile> = .None
     pub caller: Option<viz.core.Thread> = .None
     pub channel: viz.core.DiscordChannelId
     pub reply_to: Option<viz.core.DiscordMessageId> = .None
     pub content: str = ""
-    pub attachments: Vec<ConnectorUpload> = []
+    pub attachments: Vec<PlatformUpload> = []
 }
 
 @derive(Eq, std.Json)
@@ -64,7 +64,7 @@ pub struct DiscordSentReply {
 
 @derive(Eq, std.Json)
 pub struct DiscordReadRequest {
-    pub profile: Option<viz.core.ConnectorProfile> = .None
+    pub profile: Option<viz.core.PlatformProfile> = .None
     pub caller: Option<viz.core.Thread> = .None
     pub channel: viz.core.DiscordChannelId
     pub limit: viz.core.DiscordReadLimit = viz.core.DiscordReadLimit.default_page()
@@ -73,7 +73,7 @@ pub struct DiscordReadRequest {
 
 @derive(Eq, std.Json)
 pub struct DiscordReactRequest {
-    pub profile: Option<viz.core.ConnectorProfile> = .None
+    pub profile: Option<viz.core.PlatformProfile> = .None
     pub caller: Option<viz.core.Thread> = .None
     pub channel: viz.core.DiscordChannelId
     pub message: viz.core.DiscordMessageId
@@ -90,7 +90,7 @@ pub struct ApiErrorBody {
     pub code: str
     pub message: str
     @std.Json(omit_empty) pub blob_error: Option<viz.core.BlobError> = .None
-    @std.Json(omit_empty) pub connector_kind: Option<ConnectorErrorKind> = .None
+    @std.Json(omit_empty) pub platform_kind: Option<PlatformErrorKind> = .None
 }
 
 // --- Reusable Exchange + Reactor Core State (works on both BoundServer and http.TestServer) ---
@@ -105,7 +105,7 @@ priv linear struct VizServerInner {
     priv rt: Runtime
     priv published_seq: viz.core.SyncSeq
     priv pending_sse_req: Map<u64, PendingSseReq>
-    priv connectors: Vec<ConnectorHub>
+    priv platforms: Vec<PlatformHub>
     priv fatal_error: Option<Error> = .None
 }
 
@@ -115,10 +115,10 @@ pub struct VizServerState {
     priv inner: std.sync.Shared<std.sync.Mutex<VizServerInner>>
 }
 
-pub fn VizServerState.new(move rt: Runtime, move connectors: Option<ConnectorHub> = .None) -> VizServerState {
+pub fn VizServerState.new(move rt: Runtime, move platforms: Option<PlatformHub> = .None) -> VizServerState {
     let published_seq = rt.sync_seq()
-    let hubs = Vec.new_linear<ConnectorHub>()
-    if move connectors is .Some(hub) {
+    let hubs = Vec.new_linear<PlatformHub>()
+    if move platforms is .Some(hub) {
         hubs.push_linear(move hub)
     }
     VizServerState {
@@ -126,7 +126,7 @@ pub fn VizServerState.new(move rt: Runtime, move connectors: Option<ConnectorHub
             rt,
             published_seq,
             pending_sse_req: Map.new(),
-            connectors: hubs,
+            platforms: hubs,
         }),
     }
 }
@@ -168,8 +168,8 @@ pub fn VizServerState.complete_turn(
 pub fn VizServerState.release(move s: VizServerState) needs { DiscordTransport } {
     let VizServerState { inner } = move s
     std.sync.Shared.release_mutex_with(move inner) { move st =>
-        let VizServerInner { connectors, .. } = move st
-        std.Vec.drain_with(move connectors) { move hub => ConnectorHub.close(move hub) }
+        let VizServerInner { platforms, .. } = move st
+        std.Vec.drain_with(move platforms) { move hub => PlatformHub.close(move hub) }
     }
 }
 
@@ -237,13 +237,13 @@ priv fn api_err_response(
     code: str,
     message: str,
     blob_error: Option<viz.core.BlobError> = .None,
-    connector_kind: Option<ConnectorErrorKind> = .None,
+    platform_kind: Option<PlatformErrorKind> = .None,
 ) -> http.Response {
     http.Response.json(status, ApiErrorBody {
         code: code.clone(),
         message: message.clone(),
         blob_error,
-        connector_kind,
+        platform_kind,
     })
 }
 
@@ -318,17 +318,17 @@ pub fn register_viz_routes(mut b: http.RouterBuilder) fails { http.RouteConflict
     b.add_with_plan(.Post, "/v1/blobs", ROUTE_BLOBS_PUT, .Buffer {})?
     b.add_with_plan(.Get, "/v1/blobs/{digest}", ROUTE_BLOBS_GET, .Discard)?
     b.add_with_plan(.Post, "/v1/blobs/gc", ROUTE_BLOBS_GC, .Buffer {})?
-    b.add_with_plan(.Get, "/v1/connectors", ROUTE_CONNECTORS, .Discard)?
-    b.add_with_plan(.Post, "/v1/connectors/discord/send", ROUTE_DISCORD_SEND, .Worker {})?
-    b.add_with_plan(.Post, "/v1/connectors/discord/read", ROUTE_DISCORD_READ, .Worker {})?
-    b.add_with_plan(.Post, "/v1/connectors/discord/react", ROUTE_DISCORD_REACT, .Worker {})?
+    b.add_with_plan(.Get, "/v1/platforms", ROUTE_PLATFORMS, .Discard)?
+    b.add_with_plan(.Post, "/v1/platforms/discord/send", ROUTE_DISCORD_SEND, .Worker {})?
+    b.add_with_plan(.Post, "/v1/platforms/discord/read", ROUTE_DISCORD_READ, .Worker {})?
+    b.add_with_plan(.Post, "/v1/platforms/discord/react", ROUTE_DISCORD_REACT, .Worker {})?
 }
 
-/// Handles offloaded `/v1/connectors/discord/{send,read,react}` requests on `http.WorkerLane.FromPool`.
+/// Handles offloaded `/v1/platforms/discord/{send,read,react}` requests on `http.WorkerLane.FromPool`.
 pub fn handle_discord_worker_route(
     route_id: u32,
     req: http.Request,
-    hub: ConnectorWorkerHub,
+    hub: PlatformWorkerHub,
 ) -> http.Outcome needs { DiscordTransport, std.sys.Clock, std.sys.Fs } {
     match route_id {
         ROUTE_DISCORD_SEND => {
@@ -344,7 +344,7 @@ pub fn handle_discord_worker_route(
                 .Ok(ids) => .Reply(http.Response.json(200u16, DiscordSentReply { message_ids: ids }))
                 .Err(err) => {
                     let status: u16 = if err.kind == .Usage { 400u16 } else { 422u16 }
-                    .Reply(api_err_response(status, "connector_error", err.message, .None, .Some(err.kind)))
+                    .Reply(api_err_response(status, "platform_error", err.message, .None, .Some(err.kind)))
                 }
             }
         }
@@ -361,7 +361,7 @@ pub fn handle_discord_worker_route(
                 .Ok(msgs) => .Reply(http.Response.json(200u16, msgs))
                 .Err(err) => {
                     let status: u16 = if err.kind == .Usage { 400u16 } else { 422u16 }
-                    .Reply(api_err_response(status, "connector_error", err.message, .None, .Some(err.kind)))
+                    .Reply(api_err_response(status, "platform_error", err.message, .None, .Some(err.kind)))
                 }
             }
         }
@@ -378,16 +378,16 @@ pub fn handle_discord_worker_route(
                 .Ok(_) => .Reply(http.Response.json(200u16, DiscordReactReply { reacted: true }))
                 .Err(err) => {
                     let status: u16 = if err.kind == .Usage { 400u16 } else { 422u16 }
-                    .Reply(api_err_response(status, "connector_error", err.message, .None, .Some(err.kind)))
+                    .Reply(api_err_response(status, "platform_error", err.message, .None, .Some(err.kind)))
                 }
             }
         }
-        _ => .Reply(api_err_response(404u16, "not_found", "unknown connector route"))
+        _ => .Reply(api_err_response(404u16, "not_found", "unknown platform route"))
     }
 }
 
-/// Shareable `http.WorkerHandler` executing offloaded connector REST endpoints concurrently.
-pub layer VizWorkerHandler(hub: ConnectorWorkerHub): http.WorkerHandler needs { DiscordTransport, std.sys.Clock, std.sys.Fs } {
+/// Shareable `http.WorkerHandler` executing offloaded platform REST endpoints concurrently.
+pub layer VizWorkerHandler(hub: PlatformWorkerHub): http.WorkerHandler needs { DiscordTransport, std.sys.Clock, std.sys.Fs } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         handle_discord_worker_route(meta.route_id, req, hub)
     }
@@ -457,9 +457,9 @@ pub layer VizExchange(state: VizServerState): http.Exchange needs { http.SseHub,
                 let submit_res = state.inner.with_mutex { mut st =>
                     let res = try st.rt.submit_internal(cmd, now)
                     if res is .Ok(rep) && rep.result is .Accepted(_) {
-                        if !st.connectors.is_empty_linear() {
+                        if !st.platforms.is_empty_linear() {
                             if (try st.rt.catalog()) is .Ok(cat) {
-                                st.connectors[0].sync_bindings(cat)
+                                st.platforms[0].sync_bindings(cat)
                             }
                         }
                     }
@@ -560,13 +560,13 @@ pub layer VizExchange(state: VizServerState): http.Exchange needs { http.SseHub,
                     .Err(_) => .Reply(api_err_response(500u16, "storage_error", "failed to garbage collect blobs"))
                 }
             }
-            ROUTE_CONNECTORS => {
-                let info_res: Result<Vec<viz.core.ConnectorInfo>, Error> = state.inner.with_mutex { st =>
+            ROUTE_PLATFORMS => {
+                let info_res: Result<Vec<viz.core.PlatformInfo>, Error> = state.inner.with_mutex { st =>
                     let cat = try st.rt.catalog()
                     match cat {
                         .Ok(c) => {
-                            if !st.connectors.is_empty_linear() {
-                                Result.Ok(st.connectors[0].connector_infos(c))
+                            if !st.platforms.is_empty_linear() {
+                                Result.Ok(st.platforms[0].platform_infos(c))
                             } else {
                                 Result.Ok([])
                             }
@@ -576,11 +576,11 @@ pub layer VizExchange(state: VizServerState): http.Exchange needs { http.SseHub,
                 }
                 match move info_res {
                     .Ok(items) => .Reply(http.Response.json(200u16, items))
-                    .Err(_) => .Reply(api_err_response(500u16, "storage_error", "failed to list connectors"))
+                    .Err(_) => .Reply(api_err_response(500u16, "storage_error", "failed to list platforms"))
                 }
             }
             ROUTE_DISCORD_SEND | ROUTE_DISCORD_READ | ROUTE_DISCORD_REACT => {
-                .Reply(api_err_response(503u16, "connector_error", "external connectors unavailable on this server", .None, .Some(.Refused)))
+                .Reply(api_err_response(503u16, "platform_error", "external platforms unavailable on this server", .None, .Some(.Refused)))
             }
             _ => .Reply(api_err_response(404u16, "not_found", "route not found"))
         }
@@ -1058,10 +1058,10 @@ priv layer TcpProxyExchange(state: TcpProxyState, token: Option<std.Redacted<str
         b.add_with_plan(.Post, "/v1/blobs", ROUTE_BLOBS_PUT, .Worker { max_bytes: .None })?
         b.add_with_plan(.Get, "/v1/blobs/{digest}", ROUTE_BLOBS_GET, .Worker { max_bytes: .None })?
         b.add_with_plan(.Post, "/v1/blobs/gc", ROUTE_BLOBS_GC, .Worker { max_bytes: .None })?
-        b.add_with_plan(.Get, "/v1/connectors", ROUTE_CONNECTORS, .Worker { max_bytes: .None })?
-        b.add_with_plan(.Post, "/v1/connectors/discord/send", ROUTE_DISCORD_SEND, .Worker { max_bytes: .None })?
-        b.add_with_plan(.Post, "/v1/connectors/discord/read", ROUTE_DISCORD_READ, .Worker { max_bytes: .None })?
-        b.add_with_plan(.Post, "/v1/connectors/discord/react", ROUTE_DISCORD_REACT, .Worker { max_bytes: .None })?
+        b.add_with_plan(.Get, "/v1/platforms", ROUTE_PLATFORMS, .Worker { max_bytes: .None })?
+        b.add_with_plan(.Post, "/v1/platforms/discord/send", ROUTE_DISCORD_SEND, .Worker { max_bytes: .None })?
+        b.add_with_plan(.Post, "/v1/platforms/discord/read", ROUTE_DISCORD_READ, .Worker { max_bytes: .None })?
+        b.add_with_plan(.Post, "/v1/platforms/discord/react", ROUTE_DISCORD_REACT, .Worker { max_bytes: .None })?
     }
 
     fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {

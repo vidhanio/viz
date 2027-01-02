@@ -58,7 +58,12 @@ pub struct AcpSessionConfig {
     pub model_name: Option<str> = .None
     pub effort_name: Option<str> = .None
     pub dispatched_selection: viz.core.AgentSelection
-    pub instructions: str = ""
+    pub is_captain: bool = false
+    pub target_brief: str = ""
+    pub target_brief_rev: u64 = 0
+    pub target_brief_file_mtime: u64 = 0
+    pub target_crew_rules: str = ""
+    pub target_crew_rev: u64 = 0
     pub session_gen: viz.core.SessionGen
     pub version: acp.Version
     pub binding: Option<Binding> = .None
@@ -78,8 +83,17 @@ pub struct AcpSession {
     pub config_sync: ConfigSyncState = ConfigSyncState {}
     pub pending_rpcs: Map<acp.RequestId, PendingRpc> = Map.new()
     priv in_flight_steer: Option<viz.core.QueueId> = .None
-    pub instructions: str = ""
-    pub instructions_delivered: bool = false
+    pub is_captain: bool = false
+    pub target_brief: str = ""
+    pub target_brief_rev: u64 = 0
+    pub target_brief_file_mtime: u64 = 0
+    pub target_crew_rules: str = ""
+    pub target_crew_rev: u64 = 0
+    pub brief_rev: u64 = 0
+    pub brief_file_mtime: u64 = 0
+    pub crew_rev: u64 = 0
+    pub current_turn_origin: viz.core.TurnOrigin = .User
+    pub pending_notices: Vec<CaptainNotice> = []
     pub pending_handoff: Option<HandoffSummary> = .None
     pub pending_warm_output: str = ""
     pub session_last_turn: u64 = 0
@@ -113,9 +127,9 @@ pub struct AcpSession {
 priv const SIDE_OP_TIMEOUT_NS: u64 = 5_000_000_000u64
 
 pub fn AcpSession.new(config: AcpSessionConfig) -> AcpSession {
-    let (session_last_turn, instructions_delivered) = match config.binding {
-        .Some(b) => (b.last_turn, b.instructions_delivered)
-        .None => (0u64, false)
+    let (session_last_turn, brief_rev, brief_file_mtime, crew_rev) = match config.binding {
+        .Some(b) => (b.last_turn, b.brief_rev, b.brief_file_mtime, b.crew_rev)
+        .None => (0u64, 0u64, 0u64, 0u64)
     }
     AcpSession {
         target: config.target,
@@ -125,8 +139,15 @@ pub fn AcpSession.new(config: AcpSessionConfig) -> AcpSession {
         model_name: config.model_name.clone(),
         effort_name: config.effort_name.clone(),
         dispatched_selection: config.dispatched_selection.clone(),
-        instructions: config.instructions.clone(),
-        instructions_delivered,
+        is_captain: config.is_captain,
+        target_brief: config.target_brief.clone(),
+        target_brief_rev: config.target_brief_rev,
+        target_brief_file_mtime: config.target_brief_file_mtime,
+        target_crew_rules: config.target_crew_rules.clone(),
+        target_crew_rev: config.target_crew_rev,
+        brief_rev,
+        brief_file_mtime,
+        crew_rev,
         pending_handoff: config.pending_handoff.clone(),
         session_last_turn,
         session_gen: config.session_gen,
@@ -134,6 +155,21 @@ pub fn AcpSession.new(config: AcpSessionConfig) -> AcpSession {
         binding: config.binding.clone(),
         protocol: acp.Client.new(),
     }
+}
+
+pub fn AcpSession.set_prompt_context(
+    mut s: AcpSession,
+    target_brief: str,
+    target_brief_rev: u64,
+    target_brief_file_mtime: u64,
+    target_crew_rules: str,
+    target_crew_rev: u64,
+) {
+    s.target_brief = target_brief.clone()
+    s.target_brief_rev = target_brief_rev
+    s.target_brief_file_mtime = target_brief_file_mtime
+    s.target_crew_rules = target_crew_rules.clone()
+    s.target_crew_rev = target_crew_rev
 }
 
 priv fn AcpSession.queue(mut s: AcpSession, frame: str) {
@@ -174,7 +210,9 @@ pub fn AcpSession.current_binding(s: AcpSession) -> Option<Binding> {
         session: binding.session.clone(),
         harness: binding.harness.clone(),
         last_turn: s.session_last_turn,
-        instructions_delivered: s.instructions_delivered,
+        brief_rev: s.brief_rev,
+        brief_file_mtime: s.brief_file_mtime,
+        crew_rev: s.crew_rev,
     })
 }
 
@@ -184,25 +222,26 @@ pub fn AcpSession.compatibility(
     program: str,
     cwd: str,
     pinned: Option<acp.Version>,
-    instructions: str,
+    is_captain: bool,
     model_name: Option<str>,
     effort_name: Option<str>,
 ) -> AcpCompat {
     if s.cwd != cwd {
         return .Evict("moved")
     }
+    if s.is_captain != is_captain {
+        return .Evict("role_changed")
+    }
     let version_mismatch = if pinned is .Some(pv) { s.version != pv } else { false }
-    let instructions_changed = s.instructions != instructions
     let model_cleared = s.model_name.is_some() && model_name.is_none()
     let effort_cleared = s.effort_name.is_some() && effort_name.is_none()
     if s.harness_name != harness_name
         || s.program != program
         || version_mismatch
-        || instructions_changed
         || model_cleared
         || effort_cleared
     {
-        return .Evict(if instructions_changed { "instructions_changed" } else { "switched" })
+        return .Evict("switched")
     }
     .Reuse {
         model_changed: s.model_name != model_name,
@@ -218,10 +257,10 @@ pub fn AcpSession.can_evict_idle(s: AcpSession) -> bool {
         && !s.protocol.has_in_flight()
 }
 
-pub fn AcpSession.post_turn_evict_reason(s: AcpSession, current_instr: str, current_cwd: str) -> Option<str> {
+pub fn AcpSession.post_turn_evict_reason(s: AcpSession, current_is_captain: bool, current_cwd: str) -> Option<str> {
     if !s.ready { return .Some("cancelled_unready") }
     if current_cwd != s.cwd { return .Some("moved") }
-    if current_instr != s.instructions { return .Some("instructions_changed") }
+    if current_is_captain != s.is_captain { return .Some("role_changed") }
     if !s.pending_rpcs.is_empty()
         || s.in_flight_steer.is_some()
         || s.protocol.has_in_flight()
@@ -281,6 +320,13 @@ priv fn AcpSession.send_wire_prompt(mut s: AcpSession) fails { acp.Error } {
             s.session_last_turn = std.num.max(s.session_last_turn, s.current_turn_rev)
         }
     } else {
+        if s.is_captain {
+            outgoing = with_captain_note(outgoing, s.current_turn_origin, s.target_brief_file_mtime != 0u64)
+            if !s.pending_notices.is_empty() {
+                let notices = std.mem.replace(mut s.pending_notices, [])
+                outgoing = with_untold_notices(outgoing, notices.view_of())
+            }
+        }
         if !s.pending_warm_output.is_empty() {
             outgoing = "## Unsolicited Output\n${s.pending_warm_output}\n\n$outgoing"
             s.pending_warm_output = ""
@@ -288,9 +334,20 @@ priv fn AcpSession.send_wire_prompt(mut s: AcpSession) fails { acp.Error } {
         if std.mem.replace(mut s.pending_handoff, .None) is .Some(summary) {
             outgoing = compose_prompt(.Some(summary), outgoing)
         }
-        if !s.instructions_delivered && !s.instructions.is_empty() {
-            outgoing = compose_instructions(s.instructions, outgoing)
-            s.instructions_delivered = true
+        if s.is_captain {
+            let need_brief = s.brief_rev == 0u64
+                || s.brief_rev != s.target_brief_rev
+                || s.brief_file_mtime != s.target_brief_file_mtime
+            if need_brief {
+                if !s.target_brief.is_empty() {
+                    outgoing = compose_instructions(s.target_brief, outgoing)
+                }
+                s.brief_rev = s.target_brief_rev
+                s.brief_file_mtime = s.target_brief_file_mtime
+            }
+        } else if !s.target_crew_rules.is_empty() && (s.crew_rev == 0u64 || s.crew_rev != s.target_crew_rev) {
+            outgoing = compose_instructions(s.target_crew_rules, outgoing)
+            s.crew_rev = s.target_crew_rev
         }
         s.session_last_turn = std.num.max(s.session_last_turn, s.current_turn_rev)
     }
@@ -533,12 +590,16 @@ pub fn AcpSession.begin(
     warm_output: str = "",
     move attachments: Vec<viz.core.AttachmentSlot> = [],
     move blob_bytes: Map<viz.core.BlobDigest, Vec<u8>> = Map.new(),
+    origin: viz.core.TurnOrigin = .User,
+    move notices: Vec<CaptainNotice> = [],
 ) fails { acp.Error } {
     s.active = .Some(owner)
     s.request = .None
     s.config_sync.begin_turn(s.model_name.clone(), s.effort_name.clone())
     s.wire_prompt = move prompt
     s.current_turn_rev = rev
+    s.current_turn_origin = origin
+    s.pending_notices = move notices
     if !warm_output.is_empty() {
         if s.pending_warm_output.is_empty() {
             s.pending_warm_output = warm_output.clone()
@@ -572,7 +633,9 @@ pub fn AcpSession.reopen_fresh(
 ) fails { acp.Error } {
     s.wire_prompt = move prompt
     s.current_turn_rev = rev
-    s.instructions_delivered = false
+    s.brief_rev = 0u64
+    s.brief_file_mtime = 0u64
+    s.crew_rev = 0u64
     s.session_last_turn = 0u64
     s.pending_handoff = move pending_handoff
     s.pending_warm_output = ""
@@ -728,7 +791,9 @@ pub fn AcpSession.receive_line(
                 version: protocol_number(s.version),
                 session: session.clone(),
                 last_turn: s.session_last_turn,
-                instructions_delivered: s.instructions_delivered,
+                brief_rev: s.brief_rev,
+                brief_file_mtime: s.brief_file_mtime,
+                crew_rev: s.crew_rev,
             })
             if turn_status.is_none() { fail acp.Error.Mismatch }
             s.ready = true

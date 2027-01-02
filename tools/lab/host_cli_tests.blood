@@ -18,7 +18,7 @@ test "CLI help, completions, unavailable commands, and no state side effects" {
         for sub in [
             "server", "run", "send", "stop", "show", "search", "list", "models", "usage",
             "project", "thread", "queue", "questions", "answer", "tasks",
-            "bot", "watch", "wait", "message", "completions",
+            "captain", "watch", "wait", "message", "completions",
         ] {
             assert(help.contains(sub))
         }
@@ -59,7 +59,7 @@ test "CLI help, completions, unavailable commands, and no state side effects" {
         cli_proc_assert_unavailable(cfg, ["project", "create", "   ", "--dir", "/tmp"])?
         cli_proc_assert_unavailable(cfg, ["project", "create", "demo", "--dir", "relative/dir"])?
         cli_proc_assert_unavailable(cfg, ["thread", "move", "1", "--dir", "relative/dir"])?
-        cli_proc_assert_unavailable(cfg, ["bot", "create", "Ops", "--dir", "relative/dir"])?
+        cli_proc_assert_unavailable(cfg, ["captain", "create", "Ops", "--dir", "relative/dir"])?
         cli_proc_assert_unavailable(cfg, ["server", "logs", "0"])?
         cli_proc_assert_unavailable(cfg, ["server", "logs", "--limit", "0"])?
         cli_proc_assert_unavailable(cfg, ["server", "validate", "--config", ""])?

@@ -39,7 +39,7 @@ pub enum ClientFailure {
     Transport(HttpClientError)
     Denied(viz.core.Refusal)
     Blob(viz.core.BlobError)
-    Connector { kind: ConnectorErrorKind, message: str }
+    Platform { kind: PlatformErrorKind, message: str }
 }
 
 /// Downloaded blob metadata paired with raw binary bytes.
@@ -323,8 +323,8 @@ priv fn parse_api_error_failure(status: u16, body: [u8]) -> ClientFailure {
             if parsed.blob_error is .Some(be) {
                 return .Blob(be)
             }
-            if parsed.connector_kind is .Some(ck) {
-                return .Connector { kind: ck, message: parsed.message }
+            if parsed.platform_kind is .Some(pk) {
+                return .Platform { kind: pk, message: parsed.message }
             }
             return .Transport(.Protocol("HTTP $status (${parsed.code}): ${parsed.message}"))
         }
@@ -524,24 +524,24 @@ pub fn HttpClient.gc_blobs(
     BlobCleanup { removed: reply.deleted, retained: reply.retained }
 }
 
-/// Calls `GET /v1/connectors`.
-pub fn HttpClient.connectors(
+/// Calls `GET /v1/platforms`.
+pub fn HttpClient.platforms(
     mut c: HttpClient,
     timeout_ns: u64 = HTTP_COMMAND_TIMEOUT_NS,
-) -> Vec<viz.core.ConnectorInfo> needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
-    let (status, _, bytes) = c.request_bytes(.Get, "/v1/connectors", [], .None, timeout_ns)?
-    decode_json_response<Vec<viz.core.ConnectorInfo>>(status, bytes)?
+) -> Vec<viz.core.PlatformInfo> needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
+    let (status, _, bytes) = c.request_bytes(.Get, "/v1/platforms", [], .None, timeout_ns)?
+    decode_json_response<Vec<viz.core.PlatformInfo>>(status, bytes)?
 }
 
-/// Calls `POST /v1/connectors/discord/send`.
+/// Calls `POST /v1/platforms/discord/send`.
 pub fn HttpClient.discord_send(
     mut c: HttpClient,
     channel: viz.core.DiscordChannelId,
-    profile: Option<viz.core.ConnectorProfile>,
+    profile: Option<viz.core.PlatformProfile>,
     caller: Option<viz.core.Thread>,
     reply_to: Option<viz.core.DiscordMessageId>,
     content: str,
-    attachments: Vec<ConnectorUpload>,
+    attachments: Vec<PlatformUpload>,
     timeout_ns: u64 = HTTP_COMMAND_TIMEOUT_NS,
 ) -> Vec<viz.core.DiscordMessageId> needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
     let body = std.json.encode(DiscordSendRequest {
@@ -552,36 +552,36 @@ pub fn HttpClient.discord_send(
         content: content.clone(),
         attachments: attachments.clone(),
     })
-    let reply = c.request_json<DiscordSentReply>(.Post, "/v1/connectors/discord/send", .Some(body), timeout_ns)?
+    let reply = c.request_json<DiscordSentReply>(.Post, "/v1/platforms/discord/send", .Some(body), timeout_ns)?
     reply.message_ids
 }
 
-/// Calls `POST /v1/connectors/discord/read`.
+/// Calls `POST /v1/platforms/discord/read`.
 pub fn HttpClient.discord_read(
     mut c: HttpClient,
     channel: viz.core.DiscordChannelId,
-    profile: Option<viz.core.ConnectorProfile>,
+    profile: Option<viz.core.PlatformProfile>,
     caller: Option<viz.core.Thread>,
     limit: viz.core.DiscordReadLimit,
     before: Option<viz.core.DiscordMessageId>,
     timeout_ns: u64 = HTTP_COMMAND_TIMEOUT_NS,
 ) -> Vec<viz.core.DiscordMessage> needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
     let body = std.json.encode(DiscordReadRequest { profile: profile.clone(), caller, channel, limit, before })
-    c.request_json<Vec<viz.core.DiscordMessage>>(.Post, "/v1/connectors/discord/read", .Some(body), timeout_ns)?
+    c.request_json<Vec<viz.core.DiscordMessage>>(.Post, "/v1/platforms/discord/read", .Some(body), timeout_ns)?
 }
 
-/// Calls `POST /v1/connectors/discord/react`.
+/// Calls `POST /v1/platforms/discord/react`.
 pub fn HttpClient.discord_react(
     mut c: HttpClient,
     channel: viz.core.DiscordChannelId,
-    profile: Option<viz.core.ConnectorProfile>,
+    profile: Option<viz.core.PlatformProfile>,
     caller: Option<viz.core.Thread>,
     message: viz.core.DiscordMessageId,
     emoji: viz.core.ReactionEmoji,
     timeout_ns: u64 = HTTP_COMMAND_TIMEOUT_NS,
 ) needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
     let body = std.json.encode(DiscordReactRequest { profile: profile.clone(), caller, channel, message, emoji: emoji.clone() })
-    let _ = c.request_json<DiscordReactReply>(.Post, "/v1/connectors/discord/react", .Some(body), timeout_ns)?
+    let _ = c.request_json<DiscordReactReply>(.Post, "/v1/platforms/discord/react", .Some(body), timeout_ns)?
 }
 
 // --- Live SSE EventStream (`GET /v1/events?since=<seq>&incarnation=<inc>`) ---

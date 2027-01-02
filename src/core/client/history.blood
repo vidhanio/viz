@@ -1,18 +1,32 @@
 namespace viz.core.client
 
-pub fn page(thread: viz.core.Thread, direction: viz.core.Direction, cursor: u64, limit: u64) -> viz.core.Query {
+pub fn page(
+    thread: viz.core.Thread,
+    direction: viz.core.Direction,
+    cursor: u64,
+    limit: u64,
+    include_activity: bool = false,
+) -> viz.core.Query {
     viz.core.Query {
         scope: .Thread(thread),
         kind: .Page { direction, cursor: viz.core.Cursor { value: cursor } },
         limit,
+        include_activity,
     }
 }
 
-pub fn search(scope: viz.core.Scope, term: str, before: u64 = 0, limit: u64 = 24) -> viz.core.Query fails { NotFound } {
+pub fn search(
+    scope: viz.core.Scope,
+    term: str,
+    before: u64 = 0,
+    limit: u64 = 24,
+    include_activity: bool = false,
+) -> viz.core.Query fails { NotFound } {
     if term.is_empty() { fail NotFound {} }
     viz.core.Query {
         scope,
         kind: .Search { term: term.clone(), before: viz.core.Cursor { value: before } },
         limit,
+        include_activity,
     }
 }

@@ -113,20 +113,20 @@ test "open_store enables PRAGMA foreign_keys = ON and enforces schema constraint
     }
 }
 
-test "hydration rejects corrupted connector_bindings on plain threads and cross-project parent_id" {
+test "hydration rejects corrupted platform_bindings on plain threads and cross-project non-captain parent_id" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.core.Machine { value: 43 }
         let store = Store.open(false, machine, "/work")?
         assert(send_test_cmd(mut store, machine, 1, .NewProject { name: "One", cwd: "/one" })?.result is .Accepted(_))
         assert(send_test_cmd(mut store, machine, 2, .StartThread { title: "Plain" })?.result is .Accepted(_))
 
-        // Corrupting connector_bindings to reference plain thread 2 fails snapshot decode with Decode.
-        let _ = sql"INSERT INTO connector_bindings(thread_id, kind, profile) VALUES(2, 'discord', 'bad-plain')".exec()?
+        // Corrupting platform_bindings to reference plain thread 2 fails snapshot decode with Decode.
+        let _ = sql"INSERT INTO platform_bindings(thread_id, platform, profile) VALUES(2, 'discord', 'bad-plain')".exec()?
         let corrupt1 = Store.open(true, machine, "")?
         assert((try corrupt1.snapshot()) is .Err(.Decode))
-        let _ = sql"DELETE FROM connector_bindings WHERE profile='bad-plain'".exec()?
+        let _ = sql"DELETE FROM platform_bindings WHERE profile='bad-plain'".exec()?
 
-        // Corrupting threads.parent_id to point across project boundary fails snapshot decode with Decode.
+        // Corrupting threads.parent_id to point across project boundary to a non-captain fails snapshot decode with Decode.
         sql.exec_script("UPDATE threads SET parent_id = 2 WHERE id = 1;")?
         let corrupt2 = Store.open(true, machine, "")?
         assert((try corrupt2.snapshot()) is .Err(.Decode))
@@ -142,11 +142,11 @@ test "sessions key by harness_name so harnesses sharing npx never hijack each ot
 
         let b_claude = Binding {
             harness: "claude", program: "npx", cwd: "/work", version: 2,
-            session: acp.SessionId { value: "sid-claude" }, last_turn: 7, instructions_delivered: true,
+            session: acp.SessionId { value: "sid-claude" }, last_turn: 7, brief_rev: 3, brief_file_mtime: 100, crew_rev: 2,
         }
         let b_codex = Binding {
             harness: "codex", program: "npx", cwd: "/work", version: 2,
-            session: acp.SessionId { value: "sid-codex" }, last_turn: 12, instructions_delivered: false,
+            session: acp.SessionId { value: "sid-codex" }, last_turn: 12, brief_rev: 0, brief_file_mtime: 0, crew_rev: 0,
         }
         sql.tx_write(|mut tx: sql.Tx| {
             save_session(mut tx, t1, b_claude, 10)?
@@ -155,8 +155,8 @@ test "sessions key by harness_name so harnesses sharing npx never hijack each ot
 
         let .Some(got_claude) = previous(t1, "claude", "/work")? else { assert(false); return }
         let .Some(got_codex) = previous(t1, "codex", "/work")? else { assert(false); return }
-        assert(got_claude.session.value == "sid-claude" && got_claude.program == "npx" && got_claude.last_turn == 7 && got_claude.instructions_delivered)
-        assert(got_codex.session.value == "sid-codex" && got_codex.program == "npx" && got_codex.last_turn == 12 && !got_codex.instructions_delivered)
+        assert(got_claude.session.value == "sid-claude" && got_claude.program == "npx" && got_claude.last_turn == 7 && got_claude.brief_rev == 3 && got_claude.brief_file_mtime == 100 && got_claude.crew_rev == 2)
+        assert(got_codex.session.value == "sid-codex" && got_codex.program == "npx" && got_codex.last_turn == 12 && got_codex.brief_rev == 0 && got_codex.crew_rev == 0)
         assert(latest_session_harness(t1, "claude")? == .Some("codex"))
         assert(latest_session_harness(t1, "codex")? == .Some("claude"))
         delete_session(t1, "claude")?
@@ -226,8 +226,8 @@ test "batch_load_entry_attachments loads exact sparse search hit cursors without
 
         // Direct exact-cursor assertion: would FAIL under a BETWEEN min..max query!
         let sparse_hits: Vec<Hit> = [
-            Hit { project_id: .None, project_name: "", thread_id: t1.thread.value, title: "Atts", turn: hits[1].turn.value, entry: hits[1].entry.value, cursor: hits[1].cursor.value, kind: "prompt", body: hits[1].text.clone() },
-            Hit { project_id: .None, project_name: "", thread_id: t1.thread.value, title: "Atts", turn: hits[0].turn.value, entry: hits[0].entry.value, cursor: hits[0].cursor.value, kind: "prompt", body: hits[0].text.clone() },
+            Hit { project_id: .None, project_name: "", thread_id: t1.thread.value, title: "Atts", turn: hits[1].turn.value, entry: hits[1].entry.value, cursor: hits[1].cursor.value, kind: "prompt", body: hits[1].text.clone(), platform: "" },
+            Hit { project_id: .None, project_name: "", thread_id: t1.thread.value, title: "Atts", turn: hits[0].turn.value, entry: hits[0].entry.value, cursor: hits[0].cursor.value, kind: "prompt", body: hits[0].text.clone(), platform: "" },
         ]
         let loaded = sql.tx(|mut tx: sql.Tx| -> Map<u64, Vec<viz.core.AttachmentSlot>> {
             batch_load_entry_attachments_tx(mut tx, sparse_hits.view_of())?

@@ -115,13 +115,13 @@ pub fn is_literal_slash_command(prompt: str, advertised: [str] = []) -> bool {
     !cmd.contains("/") && !cmd.contains(".")
 }
 
-// Prepends bot/lead instructions ahead of the initial prompt on a fresh session.
+// Prepends optional instructions ahead of a prompt when non-empty.
 pub fn compose_instructions(instructions: str, prompt: str) -> str {
     let trimmed = instructions.trim()
     if trimmed.is_empty() {
         return prompt.clone()
     }
-    "## Instructions\n$trimmed\n\n$prompt"
+    "$trimmed\n\n$prompt"
 }
 
 @derive(sql.Row)
@@ -182,7 +182,8 @@ pub fn load_turn_digests(
                     cur_prompt.push(row.body)
                 }
             }
-            .Assistant => cur_reply = row.body.clone()
+            .Assistant => if cur_reply.is_empty() { cur_reply = row.body.clone() }
+            .CaptainMessage => cur_reply = row.body.clone()
             kind => if EntryKind.to_contract(kind) is .State(st) { cur_status = st }
         }
     }
