@@ -1,17 +1,10 @@
 namespace viz.runtime
 
-/// Single in-flight ACP side RPC slot. Enforces mutual exclusion across config sync,
-/// steering, and task cancellation by construction.
-@derive(Eq)
-pub enum SideOp {
-    Idle
-    Config { req_id: acp.RequestId }
-    Steer { queue_id: viz.core.QueueId, req_id: acp.RequestId, deadline: u64 }
-    CancelTask { task_id: viz.core.TaskId, kind: viz.core.TaskKind, req_id: acp.RequestId, deadline: u64 }
-}
-
-pub fn SideOp.is_active(op: SideOp) -> bool {
-    !(op is .Idle)
+/// Metadata for each concurrent in-flight ACP side RPC, keyed by `acp.RequestId`.
+pub enum PendingRpc {
+    Config
+    Steer { queue_id: viz.core.QueueId, deadline: u64 }
+    CancelTask { task_id: viz.core.TaskId, kind: viz.core.TaskKind, deadline: u64 }
 }
 
 pub struct PendingUsage {
@@ -83,7 +76,7 @@ pub struct WorkerSession {
     pub effort_name: Option<str>
     pub dispatched_selection: viz.core.AgentSelection
     pub config_sync: ConfigSyncState = ConfigSyncState {}
-    pub side: SideOp = .Idle
+    pub pending_rpcs: Map<acp.RequestId, PendingRpc> = Map.new()
     pub instructions: str = ""
     pub instructions_delivered: bool = false
     pub pending_handoff: Option<HandoffSummary> = .None
@@ -101,7 +94,6 @@ pub struct WorkerSession {
     pub wire_attachments: Vec<viz.core.AttachmentSlot> = []
     pub wire_blob_bytes: Map<viz.core.BlobDigest, Vec<u8>> = Map.new()
     pub active_tickets: Vec<(viz.core.QuestionId, acp.Ticket)> = []
-    pub evict_after_turn: bool = false
     pub needs_binding_save: bool = false
     pub caps_steering: bool = false
     pub caps_image: bool = false
@@ -221,35 +213,26 @@ pub fn WorkerSession.compatibility(
     }
 }
 
-pub fn WorkerSession.can_send_side_control(s: WorkerSession) -> bool {
-    s.ready && !s.side.is_active() && !s.protocol.has_side_pending()
-}
-
-pub fn WorkerSession.should_defer_dispatch(s: WorkerSession) -> bool {
-    s.side.is_active() || s.protocol.has_side_pending()
-}
-
 pub fn WorkerSession.can_evict_idle(s: WorkerSession) -> bool {
     s.active.is_none()
         && s.active_tickets.is_empty()
-        && !s.side.is_active()
-        && !s.protocol.has_side_pending()
+        && s.pending_rpcs.is_empty()
+        && !s.protocol.has_in_flight()
 }
 
 pub fn WorkerSession.is_busy(s: WorkerSession) -> bool {
     s.active.is_some()
         || !s.ready
-        || s.side.is_active()
-        || s.protocol.has_side_pending()
+        || !s.pending_rpcs.is_empty()
+        || s.protocol.has_in_flight()
 }
 
 pub fn WorkerSession.post_turn_evict_reason(s: WorkerSession, current_instr: str, current_cwd: str) -> Option<str> {
     if !s.ready { return .Some("cancelled_unready") }
     if current_cwd != s.cwd { return .Some("moved") }
     if current_instr != s.instructions { return .Some("instructions_changed") }
-    if s.evict_after_turn
-        || s.side.is_active()
-        || s.protocol.has_side_pending()
+    if !s.pending_rpcs.is_empty()
+        || s.protocol.has_in_flight()
         || s.config_sync.is_waiting()
     {
         return .Some("unresolved_side_rpc")
@@ -267,24 +250,21 @@ fn WorkerSession.execute_config_action(mut s: WorkerSession, move action: Config
     match move action {
         .SetModel { config_id, value } => {
             let call = s.protocol.control(.Set(acp.ConfigId { value: move config_id }, .Id(move value)))?
-            s.side = .Config { req_id: call.id }
+            s.pending_rpcs.insert(call.id, .Config)
             s.queue(call.frame)
         }
         .SetEffort { config_id, value } => {
             let call = s.protocol.control(.Set(acp.ConfigId { value: move config_id }, .Id(move value)))?
-            s.side = .Config { req_id: call.id }
+            s.pending_rpcs.insert(call.id, .Config)
             s.queue(call.frame)
         }
         .SendPrompt => {
-            s.side = .Idle
             s.send_wire_prompt()?
         }
         .RejectUnsupported => {
-            s.side = .Idle
             fail acp.Error.Unsupported
         }
         .RejectRefused => {
-            s.side = .Idle
             fail acp.Error.Refused
         }
     }
@@ -346,25 +326,22 @@ priv fn WorkerSession.send_wire_prompt(mut s: WorkerSession) fails { acp.Error }
 }
 
 pub fn WorkerSession.steer(mut s: WorkerSession, queue_id: viz.core.QueueId, text: str, now: u64) fails { acp.Error } {
-    if s.side.is_active() || s.protocol.has_side_pending() { fail .Busy }
     let call = s.protocol.steer(text)?
-    s.side = .Steer { queue_id, req_id: call.id, deadline: now + SIDE_OP_TIMEOUT_NS }
+    s.pending_rpcs.insert(call.id, .Steer { queue_id, deadline: now + SIDE_OP_TIMEOUT_NS })
     s.queue(call.frame)
 }
 
 pub fn WorkerSession.cancel_task(mut s: WorkerSession, task_id: viz.core.TaskId, kind: viz.core.TaskKind, now: u64) fails { acp.Error } {
-    if s.side.is_active() || s.protocol.has_side_pending() { fail .Busy }
     let ctrl: acp.Control = match kind {
         .Tool => .CancelTool(acp.ToolId { value: task_id.value.clone() })
         .Terminal => .CancelTerminal(acp.TerminalId { value: task_id.value.clone() })
     }
     let call = s.protocol.control(ctrl)?
-    s.side = .CancelTask {
+    s.pending_rpcs.insert(call.id, .CancelTask {
         task_id: task_id.clone(),
         kind,
-        req_id: call.id,
         deadline: now + SIDE_OP_TIMEOUT_NS,
-    }
+    })
     s.queue(call.frame)
 }
 
@@ -527,7 +504,6 @@ pub fn WorkerSession.begin(
 ) fails { acp.Error } {
     s.active = .Some(owner)
     s.request = .None
-    if s.side is .Config { .. } { s.side = .Idle }
     s.config_sync.begin_turn(s.model_name.clone(), s.effort_name.clone())
     s.wire_prompt = move prompt
     s.current_turn_rev = rev
@@ -573,8 +549,7 @@ pub fn WorkerSession.reopen_fresh(
     s.opened_fresh = true
     s.request = .None
     s.active_tickets.clear()
-    s.side = .Idle
-    s.evict_after_turn = false
+    s.pending_rpcs.clear()
     s.ready = false
     s.stopping = false
     s.cancel_sent = false
@@ -595,27 +570,33 @@ pub fn WorkerSession.step_timers_and_turn(
     has_pending_write: bool,
     now: u64,
 ) -> bool fails { acp.Error } {
-    match s.side {
-        .Steer { queue_id, deadline, .. } if now > deadline => {
-            s.side = .Idle
-            s.events.push(.SteerResult { id: queue_id, outcome: .Halted, note: "steering timed out; outcome unknown" })
-            if s.protocol.has_side_pending() {
-                s.evict_after_turn = true
-                if turn_status.is_none() {
-                    fail acp.Error.Transport
+    let expired: Vec<acp.RequestId> = []
+    for req_id in s.pending_rpcs.keys_view() {
+        if s.pending_rpcs.get_view(req_id) is .Some(rpc) {
+            let is_expired = match rpc {
+                .Steer { deadline, .. } => now > deadline
+                .CancelTask { deadline, .. } => now > deadline
+                .Config => false
+            }
+            if is_expired { expired.push(req_id) }
+        }
+    }
+    let any_expired = !expired.is_empty()
+    for req_id in expired {
+        if s.pending_rpcs.remove(req_id) is .Some(rpc) {
+            match rpc {
+                .Steer { queue_id, .. } => {
+                    s.events.push(.SteerResult { id: queue_id, outcome: .Halted, note: "steering timed out; outcome unknown" })
                 }
+                .CancelTask { task_id, kind, .. } => {
+                    s.events.push(.TaskCancelResult { kind, id: task_id.clone(), succeeded: false })
+                }
+                .Config => {}
             }
         }
-        .CancelTask { task_id, kind, deadline, .. } if now > deadline => {
-            let id_copy = task_id.clone()
-            s.side = .Idle
-            s.events.push(.TaskCancelResult { kind, id: id_copy, succeeded: false })
-            s.evict_after_turn = true
-            if turn_status.is_none() {
-                fail acp.Error.Transport
-            }
-        }
-        _ => {}
+    }
+    if any_expired && turn_status.is_none() && s.protocol.has_in_flight() {
+        fail acp.Error.Transport
     }
     if turn_status is .Some(status) {
         if status == .Stopping && s.begin_stopping(now) {
@@ -754,8 +735,8 @@ pub fn WorkerSession.receive_line(
         .Controlled(req_id, .Configured(opts)) => {
             let snap = extract_config_snapshot(opts.view_of())
             s.events.push(.ConfigOptions(opts.clone()))
-            if s.side is .Config { req_id: expected } && expected == req_id {
-                s.side = .Idle
+            if s.pending_rpcs.get_view(req_id) is .Some(.Config) {
+                let _ = s.pending_rpcs.remove(req_id)
                 let action = s.config_sync.on_configured(snap.model_id, snap.effort_id, snap.current_model, snap.current_effort)
                 s.execute_config_action(move action)?
             } else {
@@ -763,8 +744,7 @@ pub fn WorkerSession.receive_line(
             }
         }
         .Controlled(req_id, .Steered(res)) => {
-            if s.side is .Steer { queue_id: qid, req_id: expected_id, .. } && req_id == expected_id {
-                s.side = .Idle
+            if s.pending_rpcs.remove(req_id) is .Some(.Steer { queue_id: qid, .. }) {
                 match res {
                     .Injected | .Started => {
                         s.events.push(.SteerResult { id: qid, outcome: .Confirmed, note: "" })
@@ -780,36 +760,29 @@ pub fn WorkerSession.receive_line(
             }
         }
         .Controlled(req_id, .ToolCancelled) | .Controlled(req_id, .TerminalCancelled) => {
-            if s.side is .CancelTask { task_id, kind, req_id: expected_id, .. } && req_id == expected_id {
-                let id_copy = task_id.clone()
-                s.side = .Idle
-                s.events.push(.TaskCancelResult { kind, id: id_copy, succeeded: true })
+            if s.pending_rpcs.remove(req_id) is .Some(.CancelTask { task_id, kind, .. }) {
+                s.events.push(.TaskCancelResult { kind, id: task_id.clone(), succeeded: true })
             }
         }
         .Controlled(_, _) | .AuthChanged(_) | .ElicitationComplete(_) => {}
         .ControlFailed(req_id, err) => {
-            match s.side {
-                .Config { req_id: expected } if expected == req_id => {
-                    s.side = .Idle
-                    fail err
-                }
-                .Steer { queue_id: qid, req_id: steer_id, .. } if steer_id == req_id => {
-                    s.side = .Idle
-                    let note = if err == .Cancelled {
-                        "steering call cancelled; outcome unknown"
-                    } else {
-                        "steering call refused; outcome unknown"
+            if s.pending_rpcs.remove(req_id) is .Some(rpc) {
+                match rpc {
+                    .Config => fail err
+                    .Steer { queue_id: qid, .. } => {
+                        let note = if err == .Cancelled {
+                            "steering call cancelled; outcome unknown"
+                        } else {
+                            "steering call refused; outcome unknown"
+                        }
+                        s.events.push(.SteerResult { id: qid, outcome: .Halted, note })
+                        return false
                     }
-                    s.events.push(.SteerResult { id: qid, outcome: .Halted, note })
-                    return false
+                    .CancelTask { task_id, kind, .. } => {
+                        s.events.push(.TaskCancelResult { kind, id: task_id.clone(), succeeded: false })
+                        return false
+                    }
                 }
-                .CancelTask { task_id, kind, req_id: cancel_id, .. } if cancel_id == req_id => {
-                    let id_copy = task_id.clone()
-                    s.side = .Idle
-                    s.events.push(.TaskCancelResult { kind, id: id_copy, succeeded: false })
-                    return false
-                }
-                _ => {}
             }
         }
         .Listed(_) | .Closed | .Deleted | .Replay(_) | .Inserted(_) | .Unknown(_, _) => {}

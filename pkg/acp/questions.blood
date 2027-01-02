@@ -86,7 +86,7 @@ fn Client.ask(mut c: Client, request: jsonrpc.Request) -> Event fails { Error, s
             scope = .Some(.Session(SessionId { value: id.clone() }))
         } else {
             let id = p.field("requestId")?.as_i64()?
-            let side = c.side is .Some(other) && other.id.value == id
+            let side = c.in_flight.contains(RequestId { value: id })
             if request.method != "elicitation/create" || (!side && c.outstanding() != .Some(RequestId { value: id })) || opt_non_null(p, "toolCallId")?.is_some() { fail .Mismatch }
             scope = .Some(.Request(RequestId { value: id }))
         }

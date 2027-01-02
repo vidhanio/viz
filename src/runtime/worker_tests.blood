@@ -335,7 +335,7 @@ test "ControlFailed keeps ACP v2 Inserted/Idle task cancels and v1 steering aliv
         w2.frames.feed("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"m1\",\"content\":{\"type\":\"text\",\"text\":\"part1 \"}}}}\n")?
         let (evs_c, chunk_c, fail_c) = Worker.drain_events(mut w2, .Some(.Running), 0u64)
         assert fail_c.is_empty()
-        assert !w2.core.side.is_active() && w2.core.request.is_some()
+        assert w2.core.pending_rpcs.is_empty() && w2.core.request.is_some()
         assert chunk_c == "part1 "
         assert evs_c.len() == 1
         let .TaskCancelResult { kind: k_c, id: id_c, succeeded: ok_c } = evs_c[0] else { assert false; return }
@@ -347,7 +347,7 @@ test "ControlFailed keeps ACP v2 Inserted/Idle task cancels and v1 steering aliv
         w2.frames.feed("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"stopReason\":\"end_turn\"}}}\n")?
         let (evs_r, chunk_r, fail_r) = Worker.drain_events(mut w2, .Some(.Running), 0u64)
         assert fail_r.is_empty()
-        assert !w2.core.side.is_active() && w2.core.request.is_none()
+        assert w2.core.pending_rpcs.is_empty() && w2.core.request.is_none()
         assert chunk_r == "part2"
         assert evs_r.len() == 2
         let .TaskCancelResult { kind: k_r, id: id_r, succeeded: ok_r } = evs_r[0] else { assert false; return }
@@ -359,7 +359,7 @@ test "ControlFailed keeps ACP v2 Inserted/Idle task cancels and v1 steering aliv
         w2.cancel_task(viz.core.TaskId.parse("bg-tc")?, .Tool, 0u64)?
         w2.frames.feed("{\"jsonrpc\":\"2.0\",\"id\":6,\"error\":{\"code\":-32000,\"message\":\"refused\"}}\n")?
         let (evs_idle, _, fail_idle) = Worker.drain_events(mut w2, .None, 0u64)
-        assert fail_idle.is_empty() && w2.core.protocol.is_idle() && !w2.core.side.is_active()
+        assert fail_idle.is_empty() && w2.core.protocol.is_idle() && w2.core.pending_rpcs.is_empty()
         assert evs_idle.len() == 1
         let .TaskCancelResult { kind: k_bg, id: id_bg, succeeded: ok_bg } = evs_idle[0] else { assert false; return }
         assert id_bg.value == "bg-tc" && k_bg == .Tool && !ok_bg
@@ -369,7 +369,7 @@ test "ControlFailed keeps ACP v2 Inserted/Idle task cancels and v1 steering aliv
         w2.flush_outbox()
         w2.frames.feed("{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32000,\"message\":\"bad model\"}}\n")?
         let (_, _, fail_cfg) = Worker.drain_events(mut w2, .Some(.Accepted), 0u64)
-        assert fail_cfg == "ACP Error.Refused" && !w2.core.side.is_active()
+        assert fail_cfg == "ACP Error.Refused" && w2.core.pending_rpcs.is_empty()
 
         // 4. ACP v1 active .Working turn: steering -32800 and -32000 resolve to .Halted and turn finishes .Completed.
         let w1 = launch_dummy_usage_worker(dir.path())?
@@ -380,7 +380,7 @@ test "ControlFailed keeps ACP v2 Inserted/Idle task cancels and v1 steering aliv
         w1.steer(viz.core.QueueId { value: 10 }, "nudge-1", 0u64)?
         w1.frames.feed("{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-32800,\"message\":\"cancelled\"}}\n")?
         let (evs_s1, _, fail_s1) = Worker.drain_events(mut w1, .Some(.Running), 0u64)
-        assert fail_s1.is_empty() && !w1.core.side.is_active() && w1.core.request.is_some()
+        assert fail_s1.is_empty() && w1.core.pending_rpcs.is_empty() && w1.core.request.is_some()
         assert evs_s1.len() == 1
         let .SteerResult { id: sid1, outcome: out1, note: note1 } = evs_s1[0] else { assert false; return }
         assert sid1.value == 10 && out1 == .Halted && note1 == "steering call cancelled; outcome unknown"
@@ -390,7 +390,7 @@ test "ControlFailed keeps ACP v2 Inserted/Idle task cancels and v1 steering aliv
         w1.frames.feed("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"m1\",\"content\":{\"type\":\"text\",\"text\":\"done\"}}}}\n")?
         w1.frames.feed("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}\n")?
         let (evs_s2, chunk_s2, fail_s2) = Worker.drain_events(mut w1, .Some(.Running), 0u64)
-        assert fail_s2.is_empty() && !w1.core.side.is_active() && w1.core.request.is_none()
+        assert fail_s2.is_empty() && w1.core.pending_rpcs.is_empty() && w1.core.request.is_none()
         assert chunk_s2 == "done"
         assert evs_s2.len() == 2
         let .SteerResult { id: sid2, outcome: out2, note: note2 } = evs_s2[0] else { assert false; return }
@@ -434,4 +434,77 @@ test "ConfigSyncState.observe_offers preserves untouched option on partial updat
     assert s.current_model == .Some("m2")
     assert s.effort_opt_id == .Some("thought_level")
     assert s.current_effort == .Some("high")
+}
+
+@tag("host")
+test "WorkerSession executes concurrent steer and cancel_task RPCs out of order and evicts after turn on unacknowledged timeout" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("viz-conc-rpc-")?
+        defer std.r#test.TempDir.close(move dir)?
+
+        // 1. Concurrent steer + multiple cancel_task RPCs resolve out of order on a single worker.
+        let w = launch_dummy_usage_worker(dir.path())?
+        defer Worker.close(move w)
+        let _ = w.core.protocol.initialize(.V1)?
+        let _ = w.core.protocol.receive("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"_meta\":{\"steering\":{\"supported\":true}},\"agentCapabilities\":{\"sessionCapabilities\":{}}}}")?
+        let _ = w.core.protocol.open("/work", .None)?
+        let _ = w.core.protocol.receive("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\"}}")?
+        w.core.ready = true
+        w.core.caps_steering = true
+        w.core.prompt("run")?
+        w.flush_outbox()
+
+        let t0: u64 = 1_000_000_000u64
+        w.steer(viz.core.QueueId { value: 21 }, "nudge-a", t0)?
+        w.steer(viz.core.QueueId { value: 22 }, "nudge-b", t0 + 1_000u64)?
+        assert w.core.pending_rpcs.len() == 2 && w.core.protocol.has_in_flight()
+        // ids: prompt=3, steer21=4, steer22=5
+        w.frames.feed("{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"outcome\":\"injected\"}}\n")?
+        w.frames.feed("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"outcome\":\"missed\"}}\n")?
+        let (evs, _, fail_s) = Worker.drain_events(mut w, .Some(.Running), t0 + 2_000u64)
+        assert fail_s.is_empty() && w.core.pending_rpcs.is_empty() && !w.core.protocol.has_in_flight()
+        assert evs.len() == 2
+        let .SteerResult { id: id1, outcome: o1, .. } = evs[0] else { assert false; return }
+        let .SteerResult { id: id2, outcome: o2, .. } = evs[1] else { assert false; return }
+        assert id1.value == 22 && o1 == .Confirmed
+        assert id2.value == 21 && o2 == .Missed
+
+        // 2. Concurrent ACP v2 cancel_task calls: one times out unacknowledged, the other succeeds;
+        //    post_turn_evict_reason detects the unacknowledged RPC via protocol.has_in_flight().
+        let w2 = launch_dummy_usage_worker(dir.path())?
+        defer Worker.close(move w2)
+        feed_v2_ready_worker(mut w2)?
+        w2.core.prompt("build")?
+        w2.flush_outbox()
+        w2.frames.feed("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"messageId\":\"u1\"}}\n")?
+        let (_, _, f_ins) = Worker.drain_events(mut w2, .Some(.Running), t0)
+        assert f_ins.is_empty()
+
+        w2.cancel_task(viz.core.TaskId.parse("tc-hang")?, .Tool, t0)?
+        w2.cancel_task(viz.core.TaskId.parse("term-ok")?, .Terminal, t0 + 1_000_000_000u64)?
+        assert w2.core.pending_rpcs.len() == 2
+        assert w2.core.post_turn_evict_reason("", dir.path()) is .Some("unresolved_side_rpc")
+
+        // term-ok (id=5) responds before timeout; tc-hang (id=4) expires at t0 + 5s + 1.
+        w2.frames.feed("{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{}}\n")?
+        let (evs_ok, _, fail_ok) = Worker.drain_events(mut w2, .Some(.Running), t0 + 2_000_000_000u64)
+        assert fail_ok.is_empty() && evs_ok.len() == 1
+        let .TaskCancelResult { kind: k1, id: tid1, succeeded: s1 } = evs_ok[0] else { assert false; return }
+        assert k1 == .Terminal && tid1.value == "term-ok" && s1
+        assert w2.core.pending_rpcs.len() == 1
+
+        // Advance past tc-hang deadline during active turn: emits failed cancel, clears pending_rpcs,
+        // keeps protocol.has_in_flight() true so post_turn_evict_reason evicts the wedged session.
+        let (evs_to, _, fail_to) = Worker.drain_events(mut w2, .Some(.Running), t0 + 5_000_000_001u64)
+        assert fail_to.is_empty() && evs_to.len() == 1
+        let .TaskCancelResult { kind: k2, id: tid2, succeeded: s2 } = evs_to[0] else { assert false; return }
+        assert k2 == .Tool && tid2.value == "tc-hang" && !s2
+        assert w2.core.pending_rpcs.is_empty() && w2.core.protocol.has_in_flight()
+        assert w2.core.post_turn_evict_reason("", dir.path()) is .Some("unresolved_side_rpc")
+
+        // Idle timeout with unacknowledged RPC fails with Transport immediately.
+        w2.cancel_task(viz.core.TaskId.parse("bg-hang")?, .Tool, t0)?
+        let (_, _, fail_idle) = Worker.drain_events(mut w2, .None, t0 + 5_000_000_001u64)
+        assert fail_idle == "ACP Error.Transport"
+    }
 }

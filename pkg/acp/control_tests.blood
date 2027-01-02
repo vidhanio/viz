@@ -68,7 +68,7 @@ priv enum AcpAct {
 priv struct AcpObs {
     priv ver: AcpVer = .V1
     priv phase: AcpPhase = .Fresh
-    priv side: bool = false
+    priv in_flight: u64 = 0
     priv pending_q: bool = false
     priv cancelling: bool = false
     priv session_open: bool = false
@@ -114,21 +114,19 @@ impl verify.Model<AcpObs, AcpAct> for AcpModel {
                 out.push(.InitV2)
             }
             .Ready => {
-                if !s.side {
-                    out.push(.OpenNew)
-                    out.push(.ResumeLost)
-                    out.push(.DeleteSession)
-                }
+                out.push(.OpenNew)
+                out.push(.ResumeLost)
+                out.push(.DeleteSession)
             }
             .Idle => {
-                if !s.side {
-                    out.push(.Prompt)
+                out.push(.Prompt)
+                if s.in_flight < 2 {
                     out.push(.Configure)
-                    out.push(.CloseSession)
                 }
+                out.push(.CloseSession)
             }
             .Working | .Inserted => {
-                if !s.side {
+                if s.in_flight < 2 {
                     out.push(.Configure)
                     if s.ver == .V1 && s.phase == .Working && !s.cancelling {
                         out.push(.SteerV1)
@@ -146,7 +144,7 @@ impl verify.Model<AcpObs, AcpAct> for AcpModel {
             }
             .Closed => {}
         }
-        if s.side {
+        if s.in_flight > 0 {
             out.push(.SideOk)
             out.push(.SideCancelErr)
         }
@@ -162,9 +160,9 @@ impl verify.Model<AcpObs, AcpAct> for AcpModel {
             .Prompt => { next.phase = if s.ver == .V1 { .Working } else { .Inserted } }
             .EndTurn => { next.phase = .Idle; next.pending_q = false; next.cancelling = false }
             .CancelTurn => { next.cancelling = true; next.pending_q = false }
-            .SteerV1 => { next.side = true }
-            .Configure => { next.side = true }
-            .SideOk | .SideCancelErr => { next.side = false }
+            .SteerV1 => { next.in_flight = s.in_flight + 1 }
+            .Configure => { next.in_flight = s.in_flight + 1 }
+            .SideOk | .SideCancelErr => { next.in_flight = s.in_flight - 1 }
             .AskQuestion => { next.pending_q = true }
             .RespondQuestion | .WithdrawQuestion => { next.pending_q = false }
             .CloseSession => { next.phase = .Ready; next.session_open = false; next.pending_q = false; next.cancelling = false; next.ever_closed = true }
@@ -190,8 +188,7 @@ priv struct AcpSut {
     priv client: Client = Client.new()
     priv ver: AcpVer = .V1
     priv turn_id: Option<RequestId> = .None
-    priv side_id: Option<RequestId> = .None
-    priv side_is_steer: bool = false
+    priv side_calls: Vec<(RequestId, bool)> = []
     priv ticket: Option<Ticket> = .None
     priv active_inquiry: Option<Inquiry> = .None
     priv ever_closed: bool = false
@@ -264,7 +261,7 @@ priv fn acp_sut_step(mut sut: AcpSut, a: AcpAct) fails { Error } {
             sut.ticket = .None
             sut.active_inquiry = .None
             // Steering while cancelling MUST be refused with .Busy by production `steer` on v1!
-            if sut.ver == .V1 && !sut.client.has_side_pending() {
+            if sut.ver == .V1 {
                 if !((try sut.client.steer("late")) is .Err(.Busy)) {
                     sut.inv_ok = false
                 }
@@ -272,29 +269,25 @@ priv fn acp_sut_step(mut sut: AcpSut, a: AcpAct) fails { Error } {
         }
         .SteerV1 => {
             let call = sut.client.steer("nudge")?
-            sut.side_id = .Some(call.id)
-            sut.side_is_steer = true
+            sut.side_calls.push((call.id, true))
         }
         .Configure => {
             let call = sut.client.control(.Set(ConfigId { value: "model" }, .Id("m2")))?
-            sut.side_id = .Some(call.id)
-            sut.side_is_steer = false
+            sut.side_calls.push((call.id, false))
         }
         .SideOk => {
-            let .Some(sid) = sut.side_id else { fail .Mismatch }
-            let payload = if sut.side_is_steer { "{\"outcome\":\"injected\"}" } else { "{\"configOptions\":[]}" }
+            let .Ok((sid, is_steer)) = try sut.side_calls.swap_remove(0u64) else { fail .Mismatch }
+            let payload = if is_steer { "{\"outcome\":\"injected\"}" } else { "{\"configOptions\":[]}" }
             let .Controlled(got, _) = sut.client.receive(ok_resp(sid, payload)?)? else { fail .Mismatch }
             if got != sid { sut.inv_ok = false }
-            sut.side_id = .None
         }
         .SideCancelErr => {
-            let .Some(sid) = sut.side_id else { fail .Mismatch }
+            let .Ok((sid, _)) = try sut.side_calls.pop() else { fail .Mismatch }
             let phase_before = acp_obs_phase(sut.client.phase)
             let res = sut.client.receive(err_resp(sid, -32800, "cancelled")?)?
             if res != .ControlFailed(sid, .Cancelled) || acp_obs_phase(sut.client.phase) != phase_before {
                 sut.inv_ok = false
             }
-            sut.side_id = .None
         }
         .AskQuestion => {
             sut.q_seq += 1
@@ -346,8 +339,7 @@ impl verify.Sut<AcpObs, AcpAct> for AcpSut {
         sut.client = Client.new()
         sut.ver = .V1
         sut.turn_id = .None
-        sut.side_id = .None
-        sut.side_is_steer = false
+        sut.side_calls.clear()
         sut.ticket = .None
         sut.active_inquiry = .None
         sut.ever_closed = false
@@ -363,12 +355,12 @@ impl verify.Sut<AcpObs, AcpAct> for AcpSut {
         AcpObs {
             ver: sut.ver,
             phase: acp_obs_phase(sut.client.phase),
-            side: sut.client.has_side_pending(),
+            in_flight: sut.client.in_flight.len(),
             pending_q: !sut.client.pending.is_empty(),
             cancelling: sut.client.cancelling,
             session_open: sut.client.session.is_some(),
             ever_closed: sut.ever_closed,
-            inv_ok: sut.inv_ok,
+            inv_ok: sut.inv_ok && (sut.client.has_in_flight() == !sut.side_calls.is_empty()),
         }
     }
 }
@@ -388,6 +380,8 @@ test "acp.Client v1/v2 state machine conforms to formal model with ReachTracker"
     rt.expect(.Sometimes, "v1_working")
     rt.expect(.Sometimes, "v2_inserted")
     rt.expect(.Sometimes, "side_during_turn")
+    rt.expect(.Sometimes, "concurrent_side_rpcs")
+    rt.expect(.Sometimes, "side_during_ready_after_close")
     rt.expect(.Sometimes, "question_pending")
     rt.expect(.Sometimes, "cancelling_turn")
     rt.expect(.Sometimes, "v1_ready_after_close")
@@ -399,7 +393,9 @@ test "acp.Client v1/v2 state machine conforms to formal model with ReachTracker"
         let _ = rt.always("invariants_hold", st.inv_ok)
         let _ = rt.sometimes("v1_working", st.ver == .V1 && st.phase == .Working)
         let _ = rt.sometimes("v2_inserted", st.ver == .V2 && st.phase == .Inserted)
-        let _ = rt.sometimes("side_during_turn", st.side && (st.phase is .Working | .Inserted))
+        let _ = rt.sometimes("side_during_turn", st.in_flight > 0 && (st.phase is .Working | .Inserted))
+        let _ = rt.sometimes("concurrent_side_rpcs", st.in_flight == 2)
+        let _ = rt.sometimes("side_during_ready_after_close", st.in_flight > 0 && st.ever_closed && st.phase == .Ready)
         let _ = rt.sometimes("question_pending", st.pending_q)
         let _ = rt.sometimes("cancelling_turn", st.cancelling)
         let _ = rt.sometimes("v1_ready_after_close", st.ver == .V1 && st.ever_closed && st.phase == .Ready && !st.session_open)
@@ -445,9 +441,9 @@ test "v1 vs v2 wire differences, version guards, error recovery, and control ID 
 
     let set_v2 = v2.control(.Set(ConfigId { value: "model" }, .Id("m2")))?
     assert std.json.Cursor.new(req_params_json(set_v2.frame)?).field("type")?.as_str()? == "id"
-    // Malformed side response clears side slot without wedging!
+    // Malformed side response removes that entry from in_flight without wedging!
     assert (try v2.receive(ok_resp(set_v2.id, "[]")?)) is .Err(.Malformed)
-    assert !v2.has_side_pending()
+    assert !v2.has_in_flight()
 
     // v2 state_update: idle with error transitions cleanly back to .Idle (no wedge).
     let p1 = v2.prompt("run")?
@@ -484,10 +480,10 @@ test "v1 vs v2 wire differences, version guards, error recovery, and control ID 
     let cfg5 = c5.control(.Set(ConfigId { value: "model" }, .Id("m2")))?
     let cancel_note = c5.cancel_request(cfg5.id)?
     assert cancel_note.contains("cancel_request")
-    // Side slot remains active until the eventual response arrives.
-    assert c5.has_side_pending()
+    // In-flight map retains entry until the eventual response arrives.
+    assert c5.has_in_flight()
     assert c5.receive(ok_resp(cfg5.id, "{\"configOptions\":[{\"id\":\"model\",\"type\":\"select\",\"currentValue\":\"m2\",\"options\":[]}]}")?)? is .Controlled(_, .Configured(_))
-    assert !c5.has_side_pending()
+    assert !c5.has_in_flight()
     let chunk_note = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s5\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"msg5\",\"content\":{\"type\":\"text\",\"text\":\"hi\"}}}}"
     assert c5.receive(chunk_note)? == .Text("hi")
     assert c5.receive(ok_resp(p5.id, "{\"stopReason\":\"end_turn\",\"usage\":{\"totalTokens\":15,\"inputTokens\":10,\"outputTokens\":5}}")?)? == .Ended(.Complete)
@@ -508,11 +504,11 @@ test "side-RPC errors return ControlFailed and preserve active phase in Working,
     let p1 = v1.prompt("run")?
     let st_cancel = v1.steer("nudge-cancel")?
     assert v1.receive(err_resp(st_cancel.id, -32800, "cancelled")?)? == .ControlFailed(st_cancel.id, .Cancelled)
-    assert !v1.has_side_pending()
+    assert !v1.has_in_flight()
     assert v1.phase is .Working
     let st_refuse = v1.steer("nudge-refuse")?
     assert v1.receive(err_resp(st_refuse.id, -32000, "refused")?)? == .ControlFailed(st_refuse.id, .Refused)
-    assert !v1.has_side_pending()
+    assert !v1.has_in_flight()
     assert v1.phase is .Working
     let chunk1 = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"m1\",\"content\":{\"type\":\"text\",\"text\":\"still alive\"}}}}"
     assert v1.receive(chunk1)? == .Text("still alive")
@@ -531,12 +527,12 @@ test "side-RPC errors return ControlFailed and preserve active phase in Working,
 
     let ct1 = v2.control(.CancelTool(ToolId { value: "tc-1" }))?
     assert v2.receive(err_resp(ct1.id, -32800, "cancelled")?)? == .ControlFailed(ct1.id, .Cancelled)
-    assert !v2.has_side_pending()
+    assert !v2.has_in_flight()
     assert v2.phase is .Inserted
 
     let cterm = v2.control(.CancelTerminal(TerminalId { value: "term-1" }))?
     assert v2.receive(err_resp(cterm.id, -32000, "refused")?)? == .ControlFailed(cterm.id, .Refused)
-    assert !v2.has_side_pending()
+    assert !v2.has_in_flight()
     assert v2.phase is .Inserted
 
     let chunk2 = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s2\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"m2\",\"content\":{\"type\":\"text\",\"text\":\"kept streaming\"}}}}"
@@ -548,12 +544,12 @@ test "side-RPC errors return ControlFailed and preserve active phase in Working,
     // ACP v2 .Idle: background tool_call/cancel errors keep client alive and idle.
     let bg_cancel = v2.control(.CancelTool(ToolId { value: "bg-tc" }))?
     assert v2.receive(err_resp(bg_cancel.id, -32800, "cancelled")?)? == .ControlFailed(bg_cancel.id, .Cancelled)
-    assert !v2.has_side_pending()
+    assert !v2.has_in_flight()
     assert v2.is_idle()
 
     let bg_refuse = v2.control(.CancelTerminal(TerminalId { value: "bg-term" }))?
     assert v2.receive(err_resp(bg_refuse.id, -32000, "refused")?)? == .ControlFailed(bg_refuse.id, .Refused)
-    assert !v2.has_side_pending()
+    assert !v2.has_in_flight()
     assert v2.is_idle()
 
     // Session remains healthy for the next turn.
@@ -563,7 +559,7 @@ test "side-RPC errors return ControlFailed and preserve active phase in Working,
 }
 
 test "primary -32800 preserves live side RPC, v2 token_usage populates tokens, early idle avoids wedge, recoverable errors stay open, and cancel preserves side inquiries" {
-    // 1. Primary -32800 must NOT wipe live c.side; side RPC response still matches cleanly.
+    // 1. Primary -32800 must NOT wipe live in_flight RPCs; side RPC response still matches cleanly.
     let v1 = Client.new()
     let _ = init_with_caps(mut v1, .V1, V1_CAPS_JSON)?
     let _ = v1.open("/work")?
@@ -574,9 +570,9 @@ test "primary -32800 preserves live side RPC, v2 token_usage populates tokens, e
     // Primary turn gets cancelled (-32800) while side RPC is still in-flight.
     assert (try v1.receive(err_resp(p1.id, -32800, "cancelled")?)) is .Err(.Cancelled)
     assert v1.is_idle()
-    assert v1.has_side_pending()
+    assert v1.has_in_flight()
     assert v1.receive(ok_resp(side_login.id, "{}")?)? == .Controlled(side_login.id, .LoggedIn)
-    assert !v1.has_side_pending()
+    assert !v1.has_in_flight()
 
     // 2. Client.cancel keeps unrelated side-RPC inquiries alive while clearing session-scoped inquiries.
     let p1b = v1.prompt("run2")?
@@ -649,4 +645,116 @@ test "primary -32800 preserves live side RPC, v2 token_usage populates tokens, e
     assert v2.is_idle()
     let p5 = v2.prompt("recovered")?
     assert v2.receive(ok_resp(p5.id, "{\"messageId\":\"u4\"}")?)? is .Inserted(_)
+}
+
+test "concurrent out-of-order control, steer, cancel_tool, cancel_terminal, inquiry scoping, and partial cancellation" {
+    // 1. ACP v1: primary prompt + control + steer + multiple request-scoped inquiries concurrently.
+    let v1 = Client.new()
+    let _ = init_with_caps(mut v1, .V1, V1_CAPS_JSON)?
+    let _ = v1.open("/work")?
+    let .Some(open1) = v1.outstanding() else { assert false; return }
+    let _ = v1.receive(ok_resp(open1, "{\"sessionId\":\"s1\"}")?)?
+
+    let p1 = v1.prompt("main")?
+    let steer1 = v1.steer("nudge-1")?
+    let cfg1 = v1.control(.Set(ConfigId { value: "model" }, .Id("m2")))?
+    let login1 = v1.control(.Login(MethodId { value: "oauth" }))?
+    let opts1 = v1.control(.Options("/work"))?
+    assert v1.in_flight.len() == 4
+    assert v1.has_in_flight()
+
+    // Request-scoped inquiries attach to their respective concurrent in-flight requests.
+    let elicit_login = "{\"jsonrpc\":\"2.0\",\"id\":201,\"method\":\"elicitation/create\",\"params\":{\"requestId\":${login1.id.value},\"mode\":\"url\",\"message\":\"Login\",\"elicitationId\":\"el1\",\"url\":\"https://example.invalid/login\"}}"
+    let .Asked(inq_login) = v1.receive(elicit_login)? else { assert false; return }
+    let elicit_opts = "{\"jsonrpc\":\"2.0\",\"id\":202,\"method\":\"elicitation/create\",\"params\":{\"requestId\":${opts1.id.value},\"mode\":\"form\",\"message\":\"Scope\",\"requestedSchema\":{\"type\":\"object\"}}}"
+    let .Asked(inq_opts) = v1.receive(elicit_opts)? else { assert false; return }
+    let perm_sess = "{\"jsonrpc\":\"2.0\",\"id\":203,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s1\",\"toolCall\":{\"toolCallId\":\"tc1\",\"title\":\"Allow?\"},\"options\":[{\"optionId\":\"yes\",\"name\":\"Yes\",\"kind\":\"allow_once\"}]}}"
+    let .Asked(inq_sess) = v1.receive(perm_sess)? else { assert false; return }
+
+    // Primary cancel drops ONLY the session-scoped inquiry while keeping ALL request-scoped ones live.
+    let _ = v1.cancel(p1.id)?
+    assert (try v1.respond(inq_sess.ticket, .AllowOnce)) is .Err(.Mismatch)
+
+    // Advisory cancel_request targets one specific concurrent RPC without affecting others.
+    assert v1.cancel_request(steer1.id)?.contains("\"requestId\":${steer1.id.value}")
+    assert (try v1.cancel_request(RequestId { value: 9999 })) is .Err(.Mismatch)
+
+    // Recoverable primary -32800 preserves all 4 concurrent in-flight RPCs.
+    assert (try v1.receive(err_resp(p1.id, -32800, "cancelled")?)) is .Err(.Cancelled)
+    assert v1.is_idle()
+    assert v1.in_flight.len() == 4
+
+    // Resolve inquiries and deliver responses completely out of order with partial cancellation.
+    let _ = v1.respond(inq_opts.ticket, .Submit("{}"))?
+    let _ = v1.respond(inq_login.ticket, .AcceptUrl)?
+    assert v1.receive(err_resp(steer1.id, -32800, "cancelled")?)? == .ControlFailed(steer1.id, .Cancelled)
+    assert v1.in_flight.len() == 3
+    assert v1.receive(ok_resp(opts1.id, "{\"modes\":null}")?)? is .Controlled(_, .Options(_))
+    assert v1.in_flight.len() == 2
+    assert v1.receive(ok_resp(cfg1.id, "{\"configOptions\":[{\"id\":\"model\",\"type\":\"select\",\"currentValue\":\"m2\",\"options\":[]}]}")?)? is .Controlled(_, .Configured(_))
+    assert v1.offers.config_options.len() == 1
+    assert v1.in_flight.len() == 1
+    assert v1.receive(ok_resp(login1.id, "{}")?)? == .Controlled(login1.id, .LoggedIn)
+    assert !v1.has_in_flight()
+
+    // 2. Recoverable v1 .Working refusal preserves concurrent in-flight RPCs.
+    let p1b = v1.prompt("fail-working")?
+    let steer_keep = v1.steer("keep-me")?
+    let title_keep = v1.control(.Title("My Title"))?
+    assert (try v1.receive(err_resp(p1b.id, -32000, "boom")?)) is .Err(.Refused)
+    assert v1.is_idle() && v1.in_flight.len() == 2
+    assert v1.receive(ok_resp(title_keep.id, "{\"title\":\"My Title\"}")?)? == .Controlled(title_keep.id, .TitleSet("My Title"))
+    assert v1.receive(ok_resp(steer_keep.id, "{\"outcome\":\"injected\"}")?)? == .Controlled(steer_keep.id, .Steered(.Injected))
+    assert !v1.has_in_flight()
+
+    // 3. ACP v2: concurrent cancel_tool + cancel_terminal + set_config_option + primary prompt.
+    let v2 = Client.new()
+    let _ = init_with_caps(mut v2, .V2, V2_CAPS_JSON)?
+    let _ = v2.open("/work")?
+    let .Some(open2) = v2.outstanding() else { assert false; return }
+    let _ = v2.receive(ok_resp(open2, "{\"sessionId\":\"s2\"}")?)?
+
+    let p2 = v2.prompt("build")?
+    let ct1 = v2.control(.CancelTool(ToolId { value: "t-1" }))?
+    let ct2 = v2.control(.CancelTool(ToolId { value: "t-2" }))?
+    let cterm = v2.control(.CancelTerminal(TerminalId { value: "term-1" }))?
+    let cfg2 = v2.control(.Set(ConfigId { value: "model" }, .Id("m3")))?
+    assert v2.in_flight.len() == 4
+
+    // Responses arrive out of order while primary prompt is still awaiting messageId, then completes.
+    assert v2.receive(ok_resp(cterm.id, "{}")?)? == .Controlled(cterm.id, .TerminalCancelled)
+    assert v2.receive(ok_resp(p2.id, "{\"messageId\":\"u1\"}")?)? is .Inserted(_)
+    assert v2.receive(err_resp(ct1.id, -32000, "already done")?)? == .ControlFailed(ct1.id, .Refused)
+    // Primary turn ends while ct2 and cfg2 are still in flight; request-scoped inquiry on cfg2 survives turn end!
+    let elicit_cfg = "{\"jsonrpc\":\"2.0\",\"id\":301,\"method\":\"elicitation/create\",\"params\":{\"requestId\":${cfg2.id.value},\"mode\":\"form\",\"message\":\"Confirm\",\"requestedSchema\":{\"type\":\"object\"}}}"
+    let .Asked(inq_cfg) = v2.receive(elicit_cfg)? else { assert false; return }
+    let done2 = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s2\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"stopReason\":\"end_turn\"}}}"
+    assert v2.receive(done2)? == .Ended(.Complete)
+    assert v2.is_idle() && v2.in_flight.len() == 2
+    let _ = v2.respond(inq_cfg.ticket, .Submit("{}"))?
+    assert v2.receive(ok_resp(cfg2.id, "{\"configOptions\":[{\"id\":\"model\",\"type\":\"select\",\"currentValue\":\"m3\",\"options\":[]}]}")?)? is .Controlled(_, .Configured(_))
+    assert v2.receive(ok_resp(ct2.id, "{}")?)? == .Controlled(ct2.id, .ToolCancelled)
+    assert !v2.has_in_flight()
+
+    // 4. Fatal primary failure and disconnect() both clear in_flight.
+    let v2_fatal = Client.new()
+    let _ = init_with_caps(mut v2_fatal, .V2, V2_CAPS_JSON)?
+    let _ = v2_fatal.open("/work")?
+    let .Some(of) = v2_fatal.outstanding() else { assert false; return }
+    let _ = v2_fatal.receive(ok_resp(of, "{\"sessionId\":\"sf\"}")?)?
+    let pf = v2_fatal.prompt("die")?
+    let _ = v2_fatal.control(.CancelTool(ToolId { value: "t-die" }))?
+    assert v2_fatal.in_flight.len() == 1
+    assert (try v2_fatal.receive(err_resp(pf.id, -32000, "fatal")?)) is .Err(.Refused)
+    assert v2_fatal.phase is .Closed && !v2_fatal.has_in_flight()
+
+    let v2_disc = Client.new()
+    let _ = init_with_caps(mut v2_disc, .V2, V2_CAPS_JSON)?
+    let _ = v2_disc.open("/work")?
+    let .Some(od) = v2_disc.outstanding() else { assert false; return }
+    let _ = v2_disc.receive(ok_resp(od, "{\"sessionId\":\"sd\"}")?)?
+    let _ = v2_disc.control(.CancelTool(ToolId { value: "t-disc" }))?
+    assert v2_disc.has_in_flight()
+    assert v2_disc.disconnect() == .Transport
+    assert !v2_disc.has_in_flight()
 }

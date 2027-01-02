@@ -548,16 +548,6 @@ fn Runtime.dispatch(
         for i in 0..workers.len_linear() {
             if workers[i].core.target == item.target { index = i }
         }
-        if index < workers.len_linear() {
-            if workers[index].core.compatibility(
-                item.harness_name, item.program, item.cwd, item.pinned,
-                item.instructions, item.model_name, item.effort_name,
-            ) is .Reuse { .. } {
-                if workers[index].core.should_defer_dispatch() {
-                    continue
-                }
-            }
-        }
         progressed = true
         let work = r.attempt(item.id)?
         let job = viz.core.server.Finished { machine: work.machine, target: item.target, id: item.id }
@@ -585,8 +575,10 @@ fn Runtime.dispatch(
                     if model_changed {
                         let old_gen = workers[index].core.session_gen
                         r.store.state.retire_session_tasks(item.target, old_gen, wall_now)
+                        r.store.state.clear_commands(item.target)
                         workers[index].core.session_gen = viz.core.SessionGen { value: next_session_gen }
                         next_session_gen += 1
+                        session_switched = true
                     }
                     if model_changed || effort_changed {
                         workers[index].core.model_name = item.model_name.clone()
@@ -769,7 +761,7 @@ priv fn Runtime.drive_worker_controls(
             }
         }
     }
-    if !worker.has_pending_write() && worker.core.can_send_side_control() {
+    if !worker.has_pending_write() && worker.core.ready {
         if r.take_pending_cancel_for(dest) is .Some((task_id, kind, cancel_gen)) {
             did_work = true
             if worker.core.session_gen == cancel_gen {
@@ -801,7 +793,7 @@ priv fn Runtime.drive_worker_controls(
             }
         }
     }
-    if active.is_some() && !worker.core.stopping && !worker.has_pending_write() && worker.core.can_send_side_control() {
+    if active.is_some() && !worker.core.stopping && !worker.has_pending_write() && worker.core.ready {
         if r.store.state.next_steering_work(dest) is .Some(item) {
             did_work = true
             if worker.core.caps_steering {

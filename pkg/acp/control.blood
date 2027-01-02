@@ -51,9 +51,6 @@ pub enum Outcome {
 @derive(Copy)
 priv enum Action { Options, Config, Mode, Title, Tool, Terminal, Login, Logout, Status, Steering }
 
-@derive(Copy)
-priv struct Pending { priv id: RequestId, priv action: Action }
-
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 priv struct LoginParams {
@@ -120,10 +117,9 @@ priv struct CancelRequestParams {
 }
 
 fn Client.side_call<P: std.Json>(mut c: Client, method: str, params: P, action: Action) -> Call fails { Error } {
-    if c.side.is_some() { fail .Busy }
     let frame = c.encode<P>(method, params)?
     let id = RequestId { value: c.serial }
-    c.side = .Some(Pending { id, action })
+    c.in_flight.insert(id, action)
     Call { id, frame }
 }
 
@@ -218,15 +214,14 @@ pub fn Client.outstanding(c: Client) -> Option<RequestId> {
     .None
 }
 
-pub fn Client.has_side_pending(c: Client) -> bool {
-    c.side.is_some()
+pub fn Client.has_in_flight(c: Client) -> bool {
+    !c.in_flight.is_empty()
 }
 
 /// RPC cancellation is advisory. Continue matching the eventual response.
 pub fn Client.cancel_request(c: Client, id: RequestId) -> str fails { Error } {
     if c.phase is .Closed { fail .Transport }
-    let side = c.side is .Some(p) && p.id == id
-    if !side && c.outstanding() != .Some(id) { fail .Mismatch }
+    if !c.in_flight.contains(id) && c.outstanding() != .Some(id) { fail .Mismatch }
     let .Ok(note) = try jsonrpc.Notification.with_params("$$/cancel_request", CancelRequestParams { request_id: id.value }) else { fail .Malformed }
     let .Ok(frame) = try jsonrpc.encode_notification(note) else { fail .Malformed }
     frame

@@ -635,7 +635,7 @@ test "Runtime.drive isolates worker usage persistence failures without aborting 
 }
 
 @tag("host")
-test "Runtime.dispatch defers new prompt during idle task cancel until side RPC finishes and completes cleanly" {
+test "Runtime.dispatch sends new prompt concurrently during idle task cancel and completes cleanly" {
     provide { std.Log.Null, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemProcess } {
         let dir = std.r#test.TempDir.with_prefix("vo-p12-")?
         defer std.r#test.TempDir.close(move dir)?
@@ -697,7 +697,7 @@ test "Runtime.dispatch defers new prompt during idle task cancel until side RPC 
             })
             // Start an idle background task cancellation side RPC (delayed response).
             workers[0].cancel_task(viz.core.TaskId.parse("bg-1")?, .Tool, 0u64)?
-            assert(workers[0].core.side is .CancelTask { .. } && workers[0].core.protocol.has_side_pending())
+            assert(workers[0].core.pending_rpcs.len() == 1 && workers[0].core.protocol.has_in_flight())
             let pool = WarmPool.new(60_000_000_000u64)
 
             // Submit a new prompt while the idle task cancel RPC is still in flight.
@@ -709,22 +709,21 @@ test "Runtime.dispatch defers new prompt during idle task cancel until side RPC 
             }, viz.core.Timestamp { value: 2 })?.result is .Accepted(_))
 
             let next_gen: u64 = 2u64
-            // MUST defer without attempting, evicting, or interrupting!
-            assert(!(r.dispatch(mut workers, mut pool, viz.core.Timestamp { value: 3 }, mut next_gen, mut ops)?))
-            assert(!(r.attempted(send_op)))
-            assert(workers.len_linear() == 1u64)
-            assert(r.snapshot_view().turns[0].status == .Accepted)
-
-            // Delayed cancel response arrives -> side RPC clears cleanly.
-            workers[0].frames.feed("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}\n")?
-            let _ = r.drive(mut workers, mut pool, 4_000u64, viz.core.Timestamp { value: 4 }, mut ops)?
-            assert(!workers[0].core.side.is_active() && !(workers[0].core.protocol.has_side_pending()))
-
-            // Now dispatch proceeds on the same warm worker and completes cleanly!
-            assert(r.dispatch(mut workers, mut pool, viz.core.Timestamp { value: 5 }, mut next_gen, mut ops)?)
+            // With concurrent request map, dispatch proceeds immediately on the same warm worker!
+            assert(r.dispatch(mut workers, mut pool, viz.core.Timestamp { value: 3 }, mut next_gen, mut ops)?)
             assert(r.attempted(send_op))
             assert(workers.len_linear() == 1u64 && workers[0].core.active.is_some())
+            assert(workers[0].core.pending_rpcs.len() == 1 && workers[0].core.protocol.has_in_flight())
 
+            // Delayed cancel response (id=3) resolves cleanly alongside the in-flight prompt (id=4).
+            // First drive transitions the turn from Accepted -> Running; second drains id=3.
+            workers[0].frames.feed("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}\n")?
+            let _ = r.drive(mut workers, mut pool, 4_000u64, viz.core.Timestamp { value: 4 }, mut ops)?
+            let _ = r.drive(mut workers, mut pool, 4_500u64, viz.core.Timestamp { value: 4 }, mut ops)?
+            assert(workers[0].core.pending_rpcs.is_empty() && !(workers[0].core.protocol.has_in_flight()))
+            assert(workers[0].core.active.is_some())
+
+            // Now the prompt completes cleanly on the same warm worker!
             workers[0].frames.feed("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"messageId\":\"u1\"}}\n")?
             workers[0].frames.feed("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"running\"}}}\n")?
             let _ = r.drive(mut workers, mut pool, 5_500u64, viz.core.Timestamp { value: 5 }, mut ops)?
@@ -905,11 +904,9 @@ test "unanswered idle tool_call/cancel times out, retires wedged worker and task
             }, viz.core.Timestamp { value: 3 })?.result is .Accepted(_))
 
             let next_gen: u64 = 2u64
-            // Before cancel timeout expires: worker stays alive and dispatch defers.
+            // Before cancel timeout expires: idle worker stays alive awaiting the cancel response.
             let _ = r.drive(mut workers, mut pool, t0 + 1_000_000_000u64, viz.core.Timestamp { value: 4 }, mut ops)?
             assert(workers.len_linear() == 1u64)
-            assert(!(r.dispatch(mut workers, mut pool, viz.core.Timestamp { value: 5 }, mut next_gen, mut ops)?))
-            assert(!(r.attempted(send_op)))
 
             // After 5s cancel timeout expires with NO response: worker is evicted and task is retired!
             let _ = r.drive(mut workers, mut pool, t0 + 6_000_000_000u64, viz.core.Timestamp { value: 6 }, mut ops)?
