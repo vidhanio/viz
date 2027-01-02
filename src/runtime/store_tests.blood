@@ -871,7 +871,7 @@ test "STRICT thread_usage persists CostLedger across restart and cascades on thr
         assert(send_test_cmd(mut store, machine, 1, .StartThread { title: "One" })?.result is .Accepted(_))
         assert(send_test_cmd(mut store, machine, 2, .StartThread { title: "Two" })?.result is .Accepted(_))
 
-        let usd = viz.core.server.cost_parse_str("USD", "0.42")?
+        let usd = viz.core.CostView.parse_str("USD", "0.42")?
         let rep1 = viz.core.server.UsageReport {
             revision: viz.core.Revision { value: 2 },
             input_tokens: 1200,
@@ -1081,7 +1081,7 @@ test "Store.record_usage keeps memory behind disk on SQLite failure" {
             revision: store.state.snapshot_view().revision,
             input_tokens: 50,
             output_tokens: 25,
-            cost: .Some(viz.core.server.cost_parse_str("USD", "0.10")?),
+            cost: .Some(viz.core.CostView.parse_str("USD", "0.10")?),
         }
         // Simulate SQLite persistence failure inside the real Store.record_usage entrypoint:
         // must fail with Error.Storage and leave in-memory State untouched!

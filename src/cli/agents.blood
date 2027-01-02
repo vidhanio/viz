@@ -27,10 +27,10 @@ priv fn format_named_list(items: Vec<str>, default_item: Option<str>) -> str {
     std.text.join(parts, ", ")
 }
 
-fn resolve_validated_selection(
+fn resolve_selection_arg(
     c: viz.core.client.Client,
     args: SelectionArgs,
-    current_harness: Option<str> = .None,
+    current_selection: viz.core.AgentSelection = viz.core.AgentSelection {},
 ) -> Option<viz.core.AgentSelection> fails { NotFound, viz.runtime.wire.Failure } {
     if args.is_empty() { return .None }
     let sel = c.resolve_selection(
@@ -39,46 +39,10 @@ fn resolve_validated_selection(
         opt_arg_val(args.model),
         opt_arg_val(args.effort),
     )?
-    let agents = c.snapshot().agents
-    let sel_harness: Option<str> = if sel.harness is .Some(h) { .Some(h.value.clone()) } else { .None }
-    let default_harness: Option<str> = if agents.default_harness is .Some(h) { .Some(h.value.clone()) } else { .None }
-    let first_harness: Option<str> = if !agents.harnesses.is_empty() {
-        .Some(agents.harnesses[0].name.value.clone())
-    } else {
-        .None
+    let validated = c.snapshot().agents.validate_selection(current_selection, sel) catch {
+        r => fail .Denied(r)
     }
-    let lookup_harness: Option<str> = if sel_harness.is_some() {
-        sel_harness.clone()
-    } else if current_harness.is_some() {
-        current_harness.clone()
-    } else if default_harness.is_some() {
-        default_harness
-    } else {
-        first_harness
-    }
-    let found_harness = false
-    let matched_models: Vec<str> = []
-    let matched_efforts: Vec<str> = []
-    if lookup_harness is .Some(name) {
-        for h in agents.harnesses {
-            if h.name.value == name {
-                found_harness = true
-                for m in h.models { let s: str = m.value; matched_models.push(s.clone()) }
-                for e in h.efforts { let s: str = e.value; matched_efforts.push(s.clone()) }
-                break
-            }
-        }
-    }
-    if sel_harness.is_some() && !found_harness {
-        fail .Denied(.Invalid)
-    }
-    if sel.model is .Some(m) && found_harness && !matched_models.is_empty() && !matched_models.contains(m.value) {
-        fail .Denied(.Invalid)
-    }
-    if sel.effort is .Some(e) && found_harness && !matched_efforts.is_empty() && !matched_efforts.contains(e.value) {
-        fail .Denied(.Invalid)
-    }
-    .Some(sel)
+    .Some(validated)
 }
 
 fn apply_selection(
@@ -87,19 +51,14 @@ fn apply_selection(
     mut link: viz.runtime.wire.PeerLink,
     mut c: viz.core.client.Client,
 ) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure } {
-    let current_harness: Option<str> = {
-        let found: Option<str> = .None
-        for conv in c.snapshot().catalog.threads {
-            if conv.target.thread.value == thread_id {
-                if conv.next_selection.harness is .Some(h) {
-                    found = .Some(h.value.clone())
-                }
-                break
-            }
+    let current_selection: viz.core.AgentSelection = for conv in c.snapshot().catalog.threads {
+        if conv.target.thread.value == thread_id {
+            break conv.next_selection.clone()
         }
-        found
+    } else {
+        viz.core.AgentSelection {}
     }
-    let .Some(sel) = resolve_validated_selection(c, args, current_harness)? else { return }
+    let .Some(sel) = resolve_selection_arg(c, args, current_selection)? else { return }
     let cmd = c.issue(.Select { thread: viz.core.Thread { value: thread_id }, selection: sel })
     link.perform(mut c, cmd)?
     refresh_after_perform(mut link, mut c, cmd.id)?

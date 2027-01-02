@@ -66,20 +66,7 @@ pub fn Client.pending_questions(c: Client, target: Option<viz.core.Target> = .No
 
 /// Finds the next thread with a pending question, cycling deterministically after `after`.
 pub fn Client.next_blocked_thread(c: Client, after: Option<viz.core.Target> = .None) -> Option<viz.core.Target> {
-    let blocked: Vec<viz.core.Target> = []
-    for q in c.view.questions {
-        if !blocked.contains(q.target) {
-            blocked.push(q.target)
-        }
-    }
-    if blocked.is_empty() { return .None }
-    blocked.sort()
-    if after is .Some(cur) {
-        for t in blocked {
-            if t > cur { return .Some(t) }
-        }
-    }
-    .Some(blocked[0])
+    c.view.next_blocked_thread(after)
 }
 
 /// Returns live advertised agent commands (optionally filtered to one thread).

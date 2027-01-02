@@ -541,7 +541,7 @@ priv fn State.validate(
             } else {
                 fail .UnknownThread
             }
-            let resolved = state.resolve_selection(existing, selection)?
+            let resolved = s.agents.validate_selection(existing, selection)?
             if resolved == existing {
                 return ValidatedEffect { effect: .None }
             }

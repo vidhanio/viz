@@ -84,7 +84,7 @@ fn State.decide_start_thread(
         .None => .None
     }
     let resolved_selection = match selection {
-        .Some(sel) => s.resolve_selection(viz.core.AgentSelection {}, sel)?
+        .Some(sel) => s.snapshot.agents.validate_selection(viz.core.AgentSelection {}, sel)?
         .None => viz.core.AgentSelection {}
     }
     let thread = viz.core.Conversation {

@@ -56,59 +56,6 @@ test "ignore-late-confirmations" {
     assert(c.answer(target, qc, .Decline).is_some())
 }
 
-test "Client exposes pending_questions, next_blocked_thread, tasks, notices, commands, and cancel_task" {
-    let c = Client.new(viz.core.SessionId { value: 2 }, viz.core.Machine { value: 1 })
-    let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
-    let t2 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
-    let t3 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 3 } }
-    let q1 = viz.core.PendingQuestion {
-        id: viz.core.QuestionId { value: 1 }, target: t2,
-        kind: .Permission { title: "Run?", options: [viz.core.PermissionChoice { id: "yes", label: "Allow" }] },
-        created_at: viz.core.Timestamp { value: 1 },
-    }
-    let q2 = viz.core.PendingQuestion {
-        id: viz.core.QuestionId { value: 2 }, target: t3,
-        kind: .Url { message: "Auth", url: "https://example.com/" },
-        created_at: viz.core.Timestamp { value: 2 },
-    }
-    let alpha = viz.core.HarnessName.parse("alpha")?
-    let m1 = viz.core.ModelName.parse("m1")?
-    let tool7 = viz.core.TaskId.parse("tool-7")?
-    let task = viz.core.BackgroundTask {
-        id: tool7.clone(), target: t2, kind: .Tool, title: "Build", status: .Running,
-        harness: .Some(alpha.clone()), model: .Some(m1.clone()), session_gen: viz.core.SessionGen { value: 1 }, cancellable: true,
-        updated_at: viz.core.Timestamp { value: 3 },
-    }
-    let notice = viz.core.NoticeEntry {
-        target: t2, severity: .Warning, title: "slow", harness: .Some(alpha.clone()), model: .Some(m1),
-        session_gen: viz.core.SessionGen { value: 1 }, background: true, created_at: viz.core.Timestamp { value: 4 },
-    }
-    let cmd_info = viz.core.AgentCommandInfo {
-        target: t2, name: "review", description: "Review diff", harness: .Some(alpha), session_gen: viz.core.SessionGen { value: 1 },
-    }
-    c.observe(viz.core.Snapshot {
-        machine: viz.core.Machine { value: 1 },
-        revision: viz.core.Revision { value: 1 },
-        questions: [q1, q2],
-        tasks: [task],
-        notices: [notice],
-        commands: [cmd_info],
-    })
-
-    assert(c.pending_questions().len() == 2)
-    assert(c.pending_questions(.Some(t2)).len() == 1)
-    assert(c.pending_questions(.Some(t1)).is_empty())
-    assert(c.next_blocked_thread() == .Some(t2))
-    assert(c.next_blocked_thread(.Some(t2)) == .Some(t3))
-    assert(c.next_blocked_thread(.Some(t3)) == .Some(t2))
-    assert(c.background_tasks(.Some(t2)).len() == 1)
-    assert(c.notices(.Some(t2)).len() == 1)
-    assert(c.available_commands(.Some(t2)).len() == 1)
-
-    let cancel_cmd = c.issue(.CancelTask { thread: t2.thread, task: .ById(tool7.clone()) })
-    assert(cancel_cmd.intent == .CancelTask { thread: t2.thread, task: .ById(tool7) })
-}
-
 test "pending_answers preserves unrelated questions and newer attempts under random interleavings" {
     let rt = verify.ReachTracker.new()
     rt.expect(.Sometimes, "duplicate_suppressed")

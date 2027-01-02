@@ -1083,7 +1083,7 @@ fn Runtime.drive(
                 .Usage(u) => {
                     let rev = r.snapshot_view().revision
                     let cost: Option<viz.core.CostView> = match u.cost {
-                        .Some(c) => (try viz.core.server.cost_from_f64(c.currency, c.amount)).ok()
+                        .Some(c) => (try viz.core.CostView.from_f64(c.currency, c.amount)).ok()
                         .None => .None
                     }
                     try {

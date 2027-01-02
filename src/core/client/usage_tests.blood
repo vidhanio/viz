@@ -97,8 +97,11 @@ test "sealed CostView rejects malformed or negative amounts at parse and JSON de
     assert((try std.json.decode<viz.core.CostView>("{\"currency\":\"USD\",\"amount\":\"-1.00\"}")).is_err())
     assert((try std.json.decode<viz.core.CostView>("{\"currency\":\"12A\",\"amount\":\"1.00\"}")).is_err())
     assert((try std.json.decode<viz.core.CostView>("{\"currency\":\"US\",\"amount\":\"1.00\"}")).is_err())
+    assert((try std.json.decode<viz.core.CostView>("{\"currency\":\"usd\",\"amount\":\"0.25\"}")).is_err())
 
-    let decoded = std.json.decode<viz.core.CostView>("{\"currency\":\"usd\",\"amount\":\"0.25\"}")?
+    let normalized = viz.core.CurrencyCode.parse("usd")?
+    assert(normalized.value == "USD")
+    let decoded = std.json.decode<viz.core.CostView>("{\"currency\":\"USD\",\"amount\":\"0.25\"}")?
     assert(decoded.currency.value == "USD")
     assert(decoded.amount.to_str() == "0.25")
 

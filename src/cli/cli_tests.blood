@@ -149,7 +149,7 @@ test "Connector terminal-safe rendering, stdin decoding, literal slash prompts, 
     let client = viz.core.client.Client.new(viz.core.SessionId { value: 9 }, viz.core.Machine { value: 1 })
     assert(plan_thread_target(client, .None, .None, .None)? == PlannedThread { project_id: .None, parent_thread: .None, parent_cwd: .None, title: "" })
     let bad_proj: Option<PlannedThread> = try plan_thread_target(client, .Some(.Name("missing")), .None, .None)
-    let bad_preset: Option<Option<viz.core.AgentSelection>> = try resolve_validated_selection(client, SelectionArgs { preset: .Some(NonBlankArg { value: "missing" }) })
+    let bad_preset: Option<Option<viz.core.AgentSelection>> = try resolve_selection_arg(client, SelectionArgs { preset: .Some(NonBlankArg { value: "missing" }) })
     assert(bad_proj.is_none() && bad_preset.is_none())
 
     let deleted = wait_state_row(client, viz.core.client.destination(.None, 42))

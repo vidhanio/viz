@@ -1,50 +1,5 @@
 namespace viz.core.server
 
-/// Errors produced when parsing currencies, constructing cost amounts, or aggregating totals.
-@derive(Copy, Eq, Show)
-pub enum CostError {
-    InvalidCurrency
-    NegativeAmount
-    Overflow
-}
-
-/// Parses and validates an uppercase 3-letter ASCII ISO-4217 currency code.
-pub fn parse_currency(raw: str) -> viz.core.CurrencyCode fails { CostError } {
-    viz.core.CurrencyCode.parse(raw) catch {
-        std.Malformed { .. } => fail .InvalidCurrency
-    }
-}
-
-/// Constructs a validated non-negative monetary cost using `viz.core.CostView`.
-pub fn cost_new(currency: viz.core.CurrencyCode, amount: decimal.Decimal) -> viz.core.CostView fails { CostError } {
-    let wrapped = viz.core.DecimalAmount.new(amount) catch {
-        std.Malformed { .. } => fail .NegativeAmount
-    }
-    viz.core.CostView { currency: currency.clone(), amount: wrapped }
-}
-
-/// Parses a monetary cost from a raw currency string and floating-point amount.
-pub fn cost_from_f64(currency_raw: str, amount: f64) -> viz.core.CostView fails { CostError } {
-    let currency = parse_currency(currency_raw)?
-    let parsed = try {
-        decimal.Decimal.from_f64(amount)?
-    } catch {
-        _ => fail .Overflow
-    }
-    cost_new(currency, parsed.normalize())?
-}
-
-/// Parses a monetary cost from raw currency and exact decimal amount strings.
-pub fn cost_parse_str(currency_raw: str, amount_raw: str) -> viz.core.CostView fails { CostError } {
-    let currency = parse_currency(currency_raw)?
-    let parsed = try {
-        decimal.Decimal.parse_exact(amount_raw)?
-    } catch {
-        _ => fail .Overflow
-    }
-    cost_new(currency, parsed.normalize())?
-}
-
 /// A thread's usage report at a specific server revision.
 /// Missing cost is represented strictly as `.None`, never as `0.00`.
 @derive(Eq)

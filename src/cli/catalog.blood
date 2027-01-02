@@ -121,11 +121,11 @@ priv fn write_projects(c: viz.core.client.Client, project: Option<viz.core.Proje
 /// Shared human-readable thread row representation used by both local `viz list`
 /// and federated `viz list --all-machines`.
 priv struct ThreadRowView {
-    machine_prefix: str
-    machine_id: u64
+    machine_prefix: Option<str>
+    machine_id: Option<u64>
     project_name: str
     thread: u64
-    parent: u64
+    parent: Option<u64>
     title: str
     kind: viz.core.ThreadKind
     connectors: Vec<viz.core.ConnectorRef>
@@ -160,19 +160,22 @@ priv fn write_thread_row_view(mut out: std.io.StdoutWriter, row: ThreadRowView, 
     } else {
         " [next: ${format_selection(row.next)}]"
     }
-    let prefix = if row.machine_prefix.is_empty() { "" } else { "[${row.machine_prefix}]  " }
+    let prefix = match row.machine_prefix {
+        .Some(p) if !p.is_empty() => "[$p]  "
+        _ => ""
+    }
     out.write_str("$prefix${row.thread}  ${row.title}  (${row.project_name})  ${row.cwd}$kind_tag$conn_tag$paused_tag$active_tag$next_tag$state\n")?
 }
 
 priv fn write_tree_branch_views(
     mut out: std.io.StdoutWriter,
     rows: [ThreadRowView],
-    machine_id: u64,
+    machine_id: Option<u64>,
     parent_id: u64,
     depth: u64,
 ) needs { std.sys.Stdio } fails { std.sys.IoError } {
     for row in rows {
-        if row.machine_id != machine_id || row.parent != parent_id { continue }
+        if row.machine_id != machine_id || row.parent != .Some(parent_id) { continue }
         write_thread_row_view(mut out, row, depth)?
         write_tree_branch_views(mut out, rows, machine_id, row.thread, depth + 1)?
     }
@@ -188,14 +191,9 @@ priv fn write_thread_rows(rows: Vec<ThreadRowView>, opts: ThreadListViewOptions)
     let out = std.io.StdoutWriter.new()
     if opts.tree {
         for row in visible {
-            let has_parent = false
-            if row.parent != 0 {
-                for other in visible {
-                    if other.machine_id == row.machine_id && other.thread == row.parent {
-                        has_parent = true
-                        break
-                    }
-                }
+            let has_parent = match row.parent {
+                .Some(pid) => visible.any({ other => other.machine_id == row.machine_id && other.thread == pid })
+                .None => false
             }
             if !has_parent {
                 write_thread_row_view(mut out, row, 0)?
@@ -220,11 +218,11 @@ priv fn write_threads(c: viz.core.client.Client, scope: viz.core.Scope, opts: Th
     for t in threads {
         let conv = t.conversation
         rows.push(ThreadRowView {
-            machine_prefix: "",
-            machine_id: 0u64,
+            machine_prefix: .None,
+            machine_id: .None,
             project_name: project_name_of(c, conv.target.project),
             thread: conv.target.thread.value,
-            parent: if conv.parent is .Some(p) { p.value } else { 0u64 },
+            parent: if conv.parent is .Some(p) { .Some(p.value) } else { .None },
             title: conv.title.clone(),
             kind: conv.kind,
             connectors: conv.connectors.clone(),
@@ -403,7 +401,7 @@ fn run_command(args: RunArgs, json: bool, mut link: viz.runtime.wire.PeerLink, m
         .Stdin => read_prompt(.Stdin)?
     }
     let planned = plan_thread_target(c, args.project, args.title, args.parent)?
-    let selection = resolve_validated_selection(c, args.selection)?
+    let selection = resolve_selection_arg(c, args.selection)?
     let attachments = ingest_attachments(args.attachments.view_of(), mut link)?
     let effective_cwd: Option<str> = if args.cwd is .Some(dir) {
         .Some(dir.value.clone())
@@ -491,7 +489,7 @@ fn thread_command(action: ThreadAction, json: bool, mut link: viz.runtime.wire.P
         .Create { project, dir, parent, harness, model, effort, preset, title, .. } => {
             let planned = plan_thread_target(c, project, opt_arg_val(title), parent)?
             let sel_args = SelectionArgs { harness: harness.clone(), model: model.clone(), effort: effort.clone(), preset: preset.clone() }
-            let selection = resolve_validated_selection(c, sel_args)?
+            let selection = resolve_selection_arg(c, sel_args)?
             let effective_cwd: Option<str> = if dir is .Some(d) {
                 .Some(d.value.clone())
             } else if planned.project_id.is_none() {

@@ -1,9 +1,26 @@
 namespace viz.core
 
+/// Validates a canonical uppercase 3-letter ASCII ISO-4217 currency code.
+pub fn is_valid_currency_code(raw: str) -> bool {
+    if raw.len() != 3u64 { return false }
+    for i: u64 in 0..3 {
+        if !std.text.is_ascii_upper(raw.byte(i)) { return false }
+    }
+    true
+}
+
+/// Refined uppercase 3-letter ASCII ISO-4217 currency code string.
+pub type CurrencyCodeStr = str where is_valid_currency_code(self)
+
+impl std.Show for CurrencyCodeStr {
+    fn show(x: CurrencyCodeStr, mut s: str) { s.push(x) }
+}
+
 /// Validated uppercase 3-letter ASCII ISO-4217 currency code (e.g. "USD", "EUR").
 @sealed
-@derive(Eq, Ord, Hash, Show)
-pub struct CurrencyCode { pub value: str }
+@derive(Eq, Ord, Hash, Show, bind.Pack, std.Json)
+@std.Json(transparent)
+pub struct CurrencyCode { pub value: CurrencyCodeStr }
 
 pub fn CurrencyCode.parse(raw: str) -> CurrencyCode fails { std.Malformed } {
     let trimmed = raw.trim()
@@ -11,40 +28,7 @@ pub fn CurrencyCode.parse(raw: str) -> CurrencyCode fails { std.Malformed } {
     for i: u64 in 0..3 {
         if !std.text.is_ascii_alpha(trimmed.byte(i)) { fail std.Malformed { at: i } }
     }
-    CurrencyCode { value: std.text.ascii_upper_str(trimmed) }
-}
-
-impl bind.Pack for CurrencyCode {
-    fn pack(c: CurrencyCode, mut out: buf<u8>) {
-        bind.Pack.pack(c.value, mut out)
-    }
-
-    fn unpack(bytes: [u8], mut r: bind.Reader) -> CurrencyCode fails { std.Malformed } {
-        let raw: str = bind.Pack.unpack(bytes, mut r)?
-        CurrencyCode.parse(raw)?
-    }
-}
-
-impl std.Json for CurrencyCode {
-    fn to_json(x: CurrencyCode, mut out: [u8], mut at: u64) {
-        std.Json.to_json(x.value, mut out, mut at)
-    }
-
-    fn from_json(bytes: [u8], mut at: u64) -> CurrencyCode fails { std.json.Bad } {
-        std.Json.from_json_at(bytes, mut at, 0)?
-    }
-
-    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> CurrencyCode fails { std.json.Bad } {
-        let start = at
-        let raw: str = std.Json.from_json_at(bytes, mut at, depth)?
-        CurrencyCode.parse(raw) catch {
-            _ => fail std.json.Bad { at: start, expected: "3-letter ASCII ISO-4217 currency code", found: .Str }
-        }
-    }
-
-    fn absent() -> CurrencyCode fails { std.json.Bad } {
-        fail std.json.Bad { at: 0, expected: "3-letter ASCII ISO-4217 currency code", found: .Missing }
-    }
+    CurrencyCode { value: CurrencyCodeStr(std.text.ascii_upper_str(trimmed)) }
 }
 
 /// Guaranteed non-negative exact decimal monetary amount.
@@ -128,6 +112,13 @@ impl std.Json for DecimalAmount {
 pub struct CostView {
     pub currency: CurrencyCode
     pub amount: DecimalAmount
+}
+
+pub fn CostView.new(currency: CurrencyCode, amount: decimal.Decimal) -> CostView fails { std.Malformed } {
+    CostView {
+        currency: currency.clone()
+        amount: DecimalAmount.new(amount)?
+    }
 }
 
 pub fn CostView.from_f64(currency_raw: str, amount: f64) -> CostView fails { std.Malformed } {

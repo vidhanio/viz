@@ -458,11 +458,11 @@ priv fn write_federated_list(
         let mid = t.machine_id ?? 0u64
         let conv = t.conversation
         rows.push(ThreadRowView {
-            machine_prefix: t.machine.clone() ?? "",
-            machine_id: mid,
+            machine_prefix: t.machine.clone(),
+            machine_id: t.machine_id,
             project_name: fed.peer_project_name(viz.core.Machine { value: mid }, conv.target.project),
             thread: conv.target.thread.value,
-            parent: if conv.parent is .Some(p) { p.value } else { 0u64 },
+            parent: if conv.parent is .Some(p) { .Some(p.value) } else { .None },
             title: conv.title.clone(),
             kind: conv.kind,
             connectors: conv.connectors.clone(),

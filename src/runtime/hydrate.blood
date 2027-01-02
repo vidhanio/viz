@@ -695,7 +695,7 @@ priv fn hydrate_store(head: Head, machine: viz.core.Machine, agents: viz.core.Ag
     for row in (sql"SELECT t.project_id, u.thread_id, u.revision, u.input_tokens, u.output_tokens, u.currency, u.amount FROM thread_usage u JOIN threads t ON t.id = u.thread_id".query_as<ThreadUsageRow>()?) {
         let cost: Option<viz.core.CostView> = match (row.currency, row.amount) {
             (.Some(cur), .Some(amt)) => {
-                let .Ok(parsed) = try viz.core.server.cost_parse_str(cur, amt) else { fail .Decode }
+                let .Ok(parsed) = try viz.core.CostView.parse_str(cur, amt) else { fail .Decode }
                 .Some(move parsed)
             }
             (.None, .None) => .None

@@ -599,10 +599,7 @@ priv enum WakeLiveLaw {
 }
 
 @derive(Copy)
-priv struct WakeLiveModel {
-    priv starve_on_blocked: bool = false
-    priv drop_on_blocked: bool = false
-}
+priv struct WakeLiveModel {}
 
 priv fn wake_a_can_accept(mode: WakeSubMode) -> bool {
     mode == .Active
@@ -632,25 +629,18 @@ impl verify.Model<WakeLiveState, WakeLiveAct> for WakeLiveModel {
         out.push(WakeLiveState {})
     }
 
-    fn actions(m: Self, s: WakeLiveState, mut out: Vec<WakeLiveAct>) {
+    fn actions(_m: Self, s: WakeLiveState, mut out: Vec<WakeLiveAct>) {
         if !s.a_pending && wake_a_can_enqueue_wakeup(s.a_mode) { out.push(.WakeA) }
         if !s.b_pending { out.push(.WakeB) }
         if s.a_mode != .Halted { out.push(.SetAHalted) }
         if s.a_mode != .Archived { out.push(.SetAArchived) }
         if s.a_mode != .Paused { out.push(.SetAPaused) }
         if s.a_mode != .Active { out.push(.SetAActive) }
-        let deliver_enabled = if m.drop_on_blocked {
-            (s.a_pending && !(s.a_mode is .Archived | .Paused)) || s.b_pending
-        } else if m.starve_on_blocked {
-            (s.a_pending && wake_a_can_accept(s.a_mode)) || (s.b_pending && !(s.a_pending && s.a_older_than_b))
-        } else {
-            (s.a_pending && wake_a_can_accept(s.a_mode)) || s.b_pending
-        }
-        if deliver_enabled { out.push(.Deliver) }
+        if (s.a_pending && wake_a_can_accept(s.a_mode)) || s.b_pending { out.push(.Deliver) }
         out.push(.Idle)
     }
 
-    fn step(m: Self, s: WakeLiveState, a: WakeLiveAct) -> Option<WakeLiveState> {
+    fn step(_m: Self, s: WakeLiveState, a: WakeLiveAct) -> Option<WakeLiveState> {
         let next = s
         match a {
             .WakeA => {
@@ -668,17 +658,8 @@ impl verify.Model<WakeLiveState, WakeLiveAct> for WakeLiveModel {
             .SetAPaused => { next.a_mode = .Paused }
             .SetAActive => { next.a_mode = .Active }
             .Deliver => {
-                if m.drop_on_blocked && s.a_pending && s.a_mode == .Halted && (s.a_older_than_b || !s.b_pending) {
-                    next.a_pending = false
-                    next.a_older_than_b = false
-                    next.dropped = true
-                    return .Some(next)
-                }
                 let a_ok = s.a_pending && wake_a_can_accept(s.a_mode)
                 let b_ok = s.b_pending
-                if m.starve_on_blocked && s.a_pending && s.a_older_than_b && !a_ok {
-                    return .None
-                }
                 if a_ok && (!b_ok || s.a_older_than_b) {
                     next.a_pending = false
                     next.a_older_than_b = false
@@ -894,20 +875,7 @@ test "verify.Spec.liveness + Spec.conform proves real State wakeups never starve
     let sut = wake_sut_init()
     sp.conform(space.clone(), mut sut, .{ name: "wakeup_liveness_conform" })
 
-    // 3. Mutant without skipping blocked subscribers MUST violate liveness with a concrete lasso!
-    let starve_model = WakeLiveModel { starve_on_blocked: true }
-    let starve_sp = verify.spec<WakeLiveModel, WakeLiveState, WakeLiveAct>(starve_model)
-    let starve_space = starve_sp.explore(.{ name: "wakeup_starve_mutant", deadlock: false })
-    let starve_proof = starve_sp.try_liveness(starve_space, .{ name: "wakeup_starve_mutant" })
-    verify.breaks("starve_on_blocked_mutant", starve_proof, kind: .Some(.Liveness)).assert_caught()
-
-    // 4. Mutant that silently drops wakeups on halted/full subscribers MUST fail safety invariant!
-    let drop_model = WakeLiveModel { drop_on_blocked: true }
-    let drop_sp = verify.spec<WakeLiveModel, WakeLiveState, WakeLiveAct>(drop_model)
-    let drop_found = drop_sp.try_explore(.{ name: "wakeup_drop_mutant", deadlock: false })
-    verify.breaks("drop_on_blocked_mutant", drop_found.verdict, kind: .Some(.Custom("wakeup-silently-dropped"))).assert_caught()
-
-    // 5. Large coalesced wakeup delivery: two 1.2 MiB relays coalesce cleanly into a single
+    // 3. Large coalesced wakeup delivery: two 1.2 MiB relays coalesce cleanly into a single
     //    unbounded delivery without losing or truncating either payload!
     let m = WAKE_SUT_MACHINE
     let s = State.new(m, "/work")

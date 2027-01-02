@@ -156,3 +156,64 @@ pub fn AgentCatalog.effective_selection(c: AgentCatalog, sel: AgentSelection) ->
     }
     AgentSelection { harness, model, effort }
 }
+
+/// Validates `requested` against `c` overlaid on `current`, enforcing known harness
+/// and compatible model/effort rules while clearing incompatible inherited fields on
+/// harness switches.
+pub fn AgentCatalog.validate_selection(
+    agents: AgentCatalog,
+    current: AgentSelection,
+    requested: AgentSelection,
+) -> AgentSelection fails { Refusal } {
+    let harness_changed = requested.harness.is_some() && requested.harness != current.harness
+    if requested.harness is .Some(h) {
+        if agents.find_harness(h).is_none() { fail .Invalid }
+    }
+    let target_harness: Option<HarnessName> = if requested.harness.is_some() {
+        requested.harness.clone()
+    } else {
+        current.harness.clone()
+    }
+    let lookup_harness: Option<HarnessName> = agents.effective_harness(AgentSelection { harness: target_harness.clone() })
+    let spec: Option<HarnessSpec> = if lookup_harness is .Some(h) {
+        agents.find_harness(h)
+    } else {
+        .None
+    }
+
+    let model: Option<ModelName> = if requested.model is .Some(m) {
+        if spec is .Some(h) && !h.models.is_empty() && !h.models.contains(m) { fail .Invalid }
+        .Some(m.clone())
+    } else if harness_changed {
+        if current.model is .Some(cm) {
+            if spec is .Some(h) && (h.models.is_empty() || h.models.contains(cm)) {
+                .Some(cm.clone())
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+    } else {
+        current.model.clone()
+    }
+
+    let effort: Option<EffortLevel> = if requested.effort is .Some(e) {
+        if spec is .Some(h) && !h.efforts.is_empty() && !h.efforts.contains(e) { fail .Invalid }
+        .Some(e.clone())
+    } else if harness_changed {
+        if current.effort is .Some(ce) {
+            if spec is .Some(h) && (h.efforts.is_empty() || h.efforts.contains(ce)) {
+                .Some(ce.clone())
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+    } else {
+        current.effort.clone()
+    }
+
+    AgentSelection { harness: target_harness, model, effort }
+}

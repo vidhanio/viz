@@ -291,15 +291,5 @@ pub fn State.has_pending_question(s: State, target: viz.core.Target) -> bool {
 
 /// Returns the next thread with a pending question, cycling after `after`.
 pub fn State.next_blocked_thread(s: State, after: Option<viz.core.Target> = .None) -> Option<viz.core.Target> {
-    let threads: Vec<viz.core.Target> = []
-    for q in s.snapshot.questions {
-        if !threads.contains(q.target) { threads.push(q.target) }
-    }
-    if threads.is_empty() { return .None }
-    threads.sort()
-    let .Some(cur) = after else { return .Some(threads[0]) }
-    for t in threads {
-        if t > cur { return .Some(t) }
-    }
-    .Some(threads[0])
+    s.snapshot.next_blocked_thread(after)
 }

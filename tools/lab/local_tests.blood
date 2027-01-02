@@ -859,7 +859,7 @@ test "Wave 2B-2: socket ring overflow falls back to Snapshot and Usage RPC retur
                     revision: server.snapshot_view().revision,
                     input_tokens: i * 10,
                     output_tokens: i * 5,
-                    cost: .Some(viz.core.server.cost_parse_str("USD", "0.01")?),
+                    cost: .Some(viz.core.CostView.parse_str("USD", "0.01")?),
                 })?)
             }
 

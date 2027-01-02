@@ -373,7 +373,7 @@ fn prepare_worktree_run(
         let _ = link.exchange(mut client)?
         let _ = link.refresh(mut client)?
         let planned = plan_thread_target(client, ready_args.project, ready_args.title, ready_args.parent)?
-        let selection = resolve_validated_selection(client, ready_args.selection)?
+        let selection = resolve_selection_arg(client, ready_args.selection)?
         let project_cwd: Option<str> = match planned.project_id {
             .Some(pid) => project_cwd_of(client, viz.core.Project { value: pid })
             .None => .None
