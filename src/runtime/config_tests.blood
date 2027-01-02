@@ -262,6 +262,7 @@ id = 2
 host = "devbox.internal"
 user = "alice"
 port = 2222
+remote_sock = "/run/viz/viz.sock"
 """
     let s = LoadedConfig.from_toml(full_toml)?
     assert s.resolve_endpoint(viz.core.AgentSelection {})?.program == "/bin/alpha"
@@ -330,9 +331,11 @@ harness = "/bin/agent"
 [machines.box1]
 id = 2
 host = "box1.example.com"
+remote_sock = "/run/viz/viz.sock"
 [machines.box2]
 id = 2
 host = "box2.example.com"
+remote_sock = "/run/viz/viz.sock"
 """)
     assert dup_id_err is .InvalidField { section: "machines.box2", field: "id", .. }
 
@@ -341,6 +344,7 @@ harness = "/bin/agent"
 [machines.badhost]
 id = 3
 host = "-oProxyCommand=evil"
+remote_sock = "/run/viz/viz.sock"
 """)
     assert bad_ssh_err is .InvalidSsh { section: "machines.badhost", .. }
 }
@@ -358,6 +362,7 @@ harness = "/bin/agent"
 [machines.primary]
 id = 1
 host = "primary.example.com"
+remote_sock = "/run/viz/viz.sock"
 """)?
     assert s_custom.machine == viz.core.Machine { value: 2u64 }
     assert s_custom.machines.len() == 1
@@ -375,6 +380,7 @@ harness = "/bin/agent"
 [machines.dup_default]
 id = 1
 host = "box.example.com"
+remote_sock = "/run/viz/viz.sock"
 """)) is .Err(.InvalidField { section: "machines.dup_default", field: "id", .. })
 
     assert (try LoadedConfig.from_toml("""
@@ -383,6 +389,7 @@ harness = "/bin/agent"
 [machines.dup_custom]
 id = 7
 host = "box.example.com"
+remote_sock = "/run/viz/viz.sock"
 """)) is .Err(.InvalidField { section: "machines.dup_custom", field: "id", .. })
 
     // Reserved machine name "local" is rejected cleanly (case-insensitive).
@@ -391,12 +398,14 @@ harness = "/bin/agent"
 [machines.local]
 id = 2
 host = "box.example.com"
+remote_sock = "/run/viz/viz.sock"
 """)) is .Err(.InvalidField { section: "machines.local", field: "name", .. })
     assert (try LoadedConfig.from_toml("""
 harness = "/bin/agent"
 [machines.Local]
 id = 2
 host = "box.example.com"
+remote_sock = "/run/viz/viz.sock"
 """)) is .Err(.InvalidField { section: "machines.Local", field: "name", .. })
 
     // Ignored / conflicting top-level settings and misspelled connectors fail fast.
@@ -434,6 +443,7 @@ harness = "/bin/agent"
 id = 4
 host = "remote.test"
 user = "ops"
+remote_sock = "/run/viz/viz.sock"
 """)?
         let (loaded_m, loaded_remotes) = load_configured_machines("/etc/viz/config.toml")?
         assert loaded_m == viz.core.Machine { value: 3u64 }
@@ -449,6 +459,7 @@ machine_id = 5
 [machines.builder]
 id = 6
 host = "builder.test"
+remote_sock = "/run/viz/viz.sock"
 """)?
         let (co_m, co_remotes) = load_configured_machines("/etc/viz/client-only.toml")?
         assert co_m == viz.core.Machine { value: 5u64 }
@@ -530,4 +541,65 @@ token = "$secret"
     assert((try LoadedConfig.from_toml("harness = \"/bin/agent\"\n[server]\ntoken_env = \"VIZ_API_TOKEN\"\n")) is .Err(.MissingField { section: "server", field: "listen" }))
     assert((try LoadedConfig.from_toml("harness = \"/bin/agent\"\n[server]\nlisten = \"not-a-host-port\"\n")) is .Err(.InvalidField { section: "server", field: "listen", .. }))
     assert((try LoadedConfig.from_toml("harness = \"/bin/agent\"\n[server]\nlisten = \"127.0.0.1:0\"\n")) is .Err(.InvalidField { section: "server", field: "listen", .. }))
+
+    // Loopback listen without token_env is allowed; non-loopback listen REQUIRES token_env.
+    assert(LoadedConfig.from_toml("harness = \"/bin/agent\"\n[server]\nlisten = \"127.0.0.1:7337\"\n")?.server.token_env.is_none())
+    assert(LoadedConfig.from_toml("harness = \"/bin/agent\"\n[server]\nlisten = \"localhost:7337\"\n")?.server.token_env.is_none())
+    assert((try LoadedConfig.from_toml("harness = \"/bin/agent\"\n[server]\nlisten = \"0.0.0.0:7337\"\n")) is .Err(.MissingField { section: "server", field: "token_env" }))
+    assert((try LoadedConfig.from_toml("harness = \"/bin/agent\"\n[server]\nlisten = \"100.64.0.10:7337\"\n")) is .Err(.MissingField { section: "server", field: "token_env" }))
+    let pub_ok = LoadedConfig.from_toml("harness = \"/bin/agent\"\n[server]\nlisten = \"100.64.0.10:7337\"\ntoken_env = \"VIZ_API_TOKEN\"\n")?
+    assert(pub_ok.server.listen is .Some(_) && pub_ok.server.token_env == .Some(SecretRef { env_var: "VIZ_API_TOKEN" }))
+}
+
+test "SSH machines require absolute remote_sock and place mandatory SSH options before user options" {
+    // Missing remote_sock on SSH machine is rejected.
+    assert((try LoadedConfig.from_toml("""
+harness = "/bin/agent"
+[machines.box]
+id = 2
+host = "box.internal"
+""")) is .Err(.MissingField { section: "machines.box", field: "remote_sock" }))
+
+    // Relative, slashless, and root remote_sock paths are rejected.
+    for bad_sock in [".local/state/viz/viz.sock", "viz.sock", "/", ""] {
+        assert((try LoadedConfig.from_toml("""
+harness = "/bin/agent"
+[machines.box]
+id = 2
+host = "box.internal"
+remote_sock = "$bad_sock"
+""")) is .Err(.InvalidSsh { section: "machines.box", .. }))
+    }
+
+    // Mandatory SSH options MUST appear before user ssh_options so BatchMode=yes cannot be overridden.
+    let cfg = LoadedConfig.from_toml("""
+harness = "/bin/agent"
+[machines.box]
+id = 2
+host = "box.internal"
+remote_sock = "/var/lib/viz/viz.sock"
+[machines.box.ssh_options]
+BatchMode = "no"
+ExitOnForwardFailure = "no"
+ConnectTimeout = "999"
+IdentitiesOnly = "yes"
+""")?
+    let .Ssh(target) = cfg.machines[0].transport else { assert false; return }
+    let cmd = target.build_forward_command("/tmp/local-viz.sock")?
+    let find_arg: fn([str], str) -> u64 = { args, needle =>
+        for i in 0u64..args.len {
+            if args[i] == needle { return i }
+        }
+        9999u64
+    }
+    let batch_yes = find_arg(cmd.args.view_of(), "BatchMode=yes")
+    let exit_yes = find_arg(cmd.args.view_of(), "ExitOnForwardFailure=yes")
+    let timeout_5 = find_arg(cmd.args.view_of(), "ConnectTimeout=5")
+    let user_batch = find_arg(cmd.args.view_of(), "BatchMode=no")
+    let user_exit = find_arg(cmd.args.view_of(), "ExitOnForwardFailure=no")
+    let user_timeout = find_arg(cmd.args.view_of(), "ConnectTimeout=999")
+    let user_id_only = find_arg(cmd.args.view_of(), "IdentitiesOnly=yes")
+    assert batch_yes < user_batch && exit_yes < user_exit && timeout_5 < user_timeout && user_id_only < 9999u64
+    // Local sock must also be absolute.
+    assert((try target.build_forward_command("relative.sock")) is .Err(std.Malformed { .. }))
 }

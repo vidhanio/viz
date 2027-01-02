@@ -266,6 +266,9 @@ priv fn parse_server_listen_config(root: toml.Value) -> ServerListenConfig fails
     if token_env.is_some() && listen.is_none() {
         fail .MissingField { section, field: "listen" }
     }
+    if listen is .Some(la) && (la.addr >> 24u32) != 127u32 && token_env.is_none() {
+        fail .MissingField { section, field: "token_env" }
+    }
     ServerListenConfig { listen, listen_raw, token_env }
 }
 

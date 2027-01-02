@@ -24,6 +24,7 @@ token_env = "VIZ_TS_TOKEN"
 id = 3
 host = "::1"
 port = 2222
+remote_sock = "/run/viz/arm.sock"
 
 [machines.gpu-box]
 id = 2
@@ -57,7 +58,7 @@ IdentitiesOnly = "yes"
 
     assert(parsed[1].id == viz.core.Machine { value: 3u64 } && parsed[1].name == "arm_node")
     let .Ssh(arm_ssh) = parsed[1].transport else { assert(false); return }
-    assert(arm_ssh.remote_sock == ".local/state/viz/viz.sock")
+    assert(arm_ssh.remote_sock == "/run/viz/arm.sock")
     assert(arm_ssh.port == .Some(SshPort.new(2222u16)?))
 
     assert(parsed[2].id == viz.core.Machine { value: 4u64 } && parsed[2].name == "tailscale_box")
@@ -71,6 +72,7 @@ IdentitiesOnly = "yes"
 [machines.alpha]
 id = 2
 host = "a.example.com"
+remote_sock = "/run/viz/viz.sock"
 [machines.beta]
 id = 2
 url = "http://127.0.0.1:7337"
@@ -81,31 +83,33 @@ url = "http://127.0.0.1:7337"
 [machines.GpuBox]
 id = 2
 host = "a.example.com"
+remote_sock = "/run/viz/viz.sock"
 [machines.gpubox]
 id = 3
 host = "b.example.com"
+remote_sock = "/run/viz/viz.sock"
 """
     assert((try test_parse_machines_toml(dup_name)) is .Err(.InvalidField { section: "machines.gpubox", field: "name", .. }))
-    assert((try test_parse_machines_toml("[machines.zero]\nid = 0\nhost = \"a.local\"\n")) is .Err(.InvalidField { section: "machines.zero", field: "id", .. }))
-    assert((try test_parse_machines_toml("[machines.\"-bad\"]\nid = 2\nhost = \"a.local\"\n")) is .Err(.InvalidField { section: "machines", field: "-bad", .. }))
+    assert((try test_parse_machines_toml("[machines.zero]\nid = 0\nhost = \"a.local\"\nremote_sock = \"/run/viz/viz.sock\"\n")) is .Err(.InvalidField { section: "machines.zero", field: "id", .. }))
+    assert((try test_parse_machines_toml("[machines.\"-bad\"]\nid = 2\nhost = \"a.local\"\nremote_sock = \"/run/viz/viz.sock\"\n")) is .Err(.InvalidField { section: "machines", field: "-bad", .. }))
 
     // Mixing HTTP and SSH, raw tokens, invalid URLs, and SSH option injection are rejected.
     assert((try test_parse_machines_toml("[machines.m]\nid = 2\nurl = \"http://127.0.0.1:7337\"\nhost = \"a.local\"\n")) is .Err(.InvalidField { section: "machines.m", field: "url", .. }))
     assert((try test_parse_machines_toml("[machines.m]\nid = 2\nurl = \"http://127.0.0.1:7337\"\ntoken = \"secret\"\n")) == .Err(.RawTokenForbidden { section: "machines.m", field: "token" }))
     assert((try test_parse_machines_toml("[machines.m]\nid = 2\nurl = \"ftp://127.0.0.1:7337\"\n")) is .Err(.InvalidField { section: "machines.m", field: "url", .. }))
     assert((try test_parse_machines_toml("[machines.m]\nid = 2\nurl = \"http://user:pass@127.0.0.1:7337\"\n")) is .Err(.InvalidField { section: "machines.m", field: "url", .. }))
-    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\ntoken_env = \"VIZ_TOKEN\"\n")) is .Err(.InvalidField { section: "machines.m", field: "token_env", .. }))
-    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"-oProxyCommand=id\"\n")) is .Err(.InvalidSsh { section: "machines.m", .. }))
-    assert((try test_parse_machines_toml("[machines.badv6]\nid = 9\nhost = \"[::1]\"\n")) is .Err(.InvalidSsh { section: "machines.badv6", .. }))
-    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nuser = \"-oProxyCommand=id\"\n")) is .Err(.InvalidSsh { section: "machines.m", .. }))
-    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nport = \"2222\"\n")) is .Err(.InvalidField { section: "machines.m", field: "port", .. }))
-    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nport = 0\n")) is .Err(.InvalidSsh { section: "machines.m", .. }))
-    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nport = 70000\n")) is .Err(.InvalidSsh { section: "machines.m", .. }))
-    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nidentity_file = \"-oProxyCommand=id\"\n")) is .Err(.InvalidSsh { section: "machines.m", .. }))
+    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nremote_sock = \"/run/viz/viz.sock\"\ntoken_env = \"VIZ_TOKEN\"\n")) is .Err(.InvalidField { section: "machines.m", field: "token_env", .. }))
+    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"-oProxyCommand=id\"\nremote_sock = \"/run/viz/viz.sock\"\n")) is .Err(.InvalidSsh { section: "machines.m", .. }))
+    assert((try test_parse_machines_toml("[machines.badv6]\nid = 9\nhost = \"[::1]\"\nremote_sock = \"/run/viz/viz.sock\"\n")) is .Err(.InvalidSsh { section: "machines.badv6", .. }))
+    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nuser = \"-oProxyCommand=id\"\nremote_sock = \"/run/viz/viz.sock\"\n")) is .Err(.InvalidSsh { section: "machines.m", .. }))
+    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nport = \"2222\"\nremote_sock = \"/run/viz/viz.sock\"\n")) is .Err(.InvalidField { section: "machines.m", field: "port", .. }))
+    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nport = 0\nremote_sock = \"/run/viz/viz.sock\"\n")) is .Err(.InvalidSsh { section: "machines.m", .. }))
+    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nport = 70000\nremote_sock = \"/run/viz/viz.sock\"\n")) is .Err(.InvalidSsh { section: "machines.m", .. }))
+    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nidentity_file = \"-oProxyCommand=id\"\nremote_sock = \"/run/viz/viz.sock\"\n")) is .Err(.InvalidSsh { section: "machines.m", .. }))
     assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nremote_sock = \"-oEvil\"\n")) is .Err(.InvalidSsh { section: "machines.m", .. }))
-    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\n[machines.m.ssh_options]\nProxyCommand = \"ssh -W %h:%p jump\"\n")).is_ok())
-    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\n[machines.m.ssh_options]\nConnectTimeout = \"5\\nEvil=1\"\n")) is .Err(.InvalidSsh { section: "machines.m", .. }))
-    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nunknown_key = \"x\"\n")) == .Err(.UnknownKey { section: "machines.m", field: "unknown_key" }))
+    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nremote_sock = \"/run/viz/viz.sock\"\n[machines.m.ssh_options]\nProxyCommand = \"ssh -W %h:%p jump\"\n")).is_ok())
+    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nremote_sock = \"/run/viz/viz.sock\"\n[machines.m.ssh_options]\nConnectTimeout = \"5\\nEvil=1\"\n")) is .Err(.InvalidSsh { section: "machines.m", .. }))
+    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nremote_sock = \"/run/viz/viz.sock\"\nunknown_key = \"x\"\n")) == .Err(.UnknownKey { section: "machines.m", field: "unknown_key" }))
 
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/etc/viz")?

@@ -325,6 +325,44 @@ priv fn cleanup_empty_claimed_dir(path: str) -> Option<str> needs { std.sys.Fs }
     }
 }
 
+priv fn run_git_cleanup(move args: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    try {
+        let out = run_git_cmd(move args)?
+        if out.status is .Code { code: 0u8 } { .None } else { .Some(out.stderr.trim()) }
+    } catch {
+        err => .Some(std.text.show(err))
+    }
+}
+
+priv fn rollback_partial_worktree_add(
+    repo_root: RepoRoot,
+    target_path: str,
+    branch: BranchName,
+    preexisting_branch: bool,
+) -> Vec<str> needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let notes: Vec<str> = []
+    if run_git_cleanup(["-C", repo_root.path.clone(), "worktree", "remove", "--force", "--", target_path.clone()]) is .Some(n) && !n.is_empty() {
+        notes.push(n)
+    }
+    if run_git_cleanup(["-C", repo_root.path.clone(), "worktree", "prune"]) is .Some(n) && !n.is_empty() {
+        notes.push(n)
+    }
+    if !preexisting_branch {
+        if run_git_cleanup(["-C", repo_root.path.clone(), "branch", "-D", "--", branch.value.clone()]) is .Some(n) && !n.is_empty() {
+            notes.push(n)
+        }
+    }
+    let rm_note: Option<str> = try {
+        std.sys.Fs.remove_tree(target_path)?
+        .None
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None
+        std.sys.IoError { kind, .. } => .Some(kind.message())
+    }
+    if rm_note is .Some(n) { notes.push(n) }
+    notes
+}
+
 /// Creates a linked git worktree wrapped in a linear `UnadmittedWorktree` token that
 /// captures the intended starting HEAD commit OID BEFORE creation, atomically claims
 /// `worktree_path` via `mkdir` (`Fs.create_dir`) to eliminate concurrent creation races,
@@ -381,8 +419,7 @@ pub fn create_unadmitted_worktree(
         "worktree", "add", "-b", branch.value.clone(), "--", target_path.clone(), base_oid.clone(),
     ]) catch {
         err => {
-            // Non-recursive remove cleans up our empty directory only if git left it empty.
-            let _ = cleanup_empty_claimed_dir(target_path)
+            let _ = rollback_partial_worktree_add(repo_root, target_path, branch, preexisting_branch)
             fail err
         }
     }

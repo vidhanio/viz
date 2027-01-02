@@ -278,14 +278,14 @@ priv fn acp_sut_step(mut sut: AcpSut, a: AcpAct) fails { Error } {
         .SideOk => {
             let .Ok((sid, is_steer)) = try sut.side_calls.swap_remove(0u64) else { fail .Mismatch }
             let payload = if is_steer { "{\"outcome\":\"injected\"}" } else { "{\"configOptions\":[]}" }
-            let .Controlled(got, _) = sut.client.receive(ok_resp(sid, payload)?)? else { fail .Mismatch }
+            let .Controlled(got, _, _) = sut.client.receive(ok_resp(sid, payload)?)? else { fail .Mismatch }
             if got != sid { sut.inv_ok = false }
         }
         .SideCancelErr => {
             let .Ok((sid, _)) = try sut.side_calls.pop() else { fail .Mismatch }
             let phase_before = acp_obs_phase(sut.client.phase)
             let res = sut.client.receive(err_resp(sid, -32800, "cancelled")?)?
-            if res != .ControlFailed(sid, .Cancelled) || acp_obs_phase(sut.client.phase) != phase_before {
+            if res != .ControlFailed(sid, .Cancelled, []) || acp_obs_phase(sut.client.phase) != phase_before {
                 sut.inv_ok = false
             }
         }
@@ -437,7 +437,7 @@ test "v1 vs v2 wire differences, version guards, error recovery, and control ID 
     let .Asked(inq) = v2.receive(elicit)? else { assert false; return }
     assert inq.scope == .Some(.Request(login_v2.id))
     let _ = v2.respond(inq.ticket, .AcceptUrl)?
-    assert v2.receive(ok_resp(login_v2.id, "{}")?)? == .Controlled(login_v2.id, .LoggedIn)
+    assert v2.receive(ok_resp(login_v2.id, "{}")?)? == .Controlled(login_v2.id, .LoggedIn, [])
 
     let set_v2 = v2.control(.Set(ConfigId { value: "model" }, .Id("m2")))?
     assert std.json.Cursor.new(req_params_json(set_v2.frame)?).field("type")?.as_str()? == "id"
@@ -476,13 +476,13 @@ test "v1 vs v2 wire differences, version guards, error recovery, and control ID 
     let _ = c5.receive(ok_resp(s5_open, "{\"sessionId\":\"s5\",\"configOptions\":[{\"id\":\"model\",\"type\":\"select\",\"currentValue\":\"m1\",\"options\":[]}]}")?)?
     let p5 = c5.prompt("go")?
     let st5 = c5.steer("redirect")?
-    assert c5.receive(ok_resp(st5.id, "{\"outcome\":\"startedNewTurn\"}")?)? == .Controlled(st5.id, .Steered(.Started))
+    assert c5.receive(ok_resp(st5.id, "{\"outcome\":\"startedNewTurn\"}")?)? == .Controlled(st5.id, .Steered(.Started), [])
     let cfg5 = c5.control(.Set(ConfigId { value: "model" }, .Id("m2")))?
     let cancel_note = c5.cancel_request(cfg5.id)?
     assert cancel_note.contains("cancel_request")
     // In-flight map retains entry until the eventual response arrives.
     assert c5.has_in_flight()
-    assert c5.receive(ok_resp(cfg5.id, "{\"configOptions\":[{\"id\":\"model\",\"type\":\"select\",\"currentValue\":\"m2\",\"options\":[]}]}")?)? is .Controlled(_, .Configured(_))
+    assert c5.receive(ok_resp(cfg5.id, "{\"configOptions\":[{\"id\":\"model\",\"type\":\"select\",\"currentValue\":\"m2\",\"options\":[]}]}")?)? is .Controlled(_, .Configured(_), _)
     assert !c5.has_in_flight()
     let chunk_note = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s5\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"msg5\",\"content\":{\"type\":\"text\",\"text\":\"hi\"}}}}"
     assert c5.receive(chunk_note)? == .Text("hi")
@@ -503,11 +503,11 @@ test "side-RPC errors return ControlFailed and preserve active phase in Working,
     let _ = v1.receive(ok_resp(open1, "{\"sessionId\":\"s1\"}")?)?
     let p1 = v1.prompt("run")?
     let st_cancel = v1.steer("nudge-cancel")?
-    assert v1.receive(err_resp(st_cancel.id, -32800, "cancelled")?)? == .ControlFailed(st_cancel.id, .Cancelled)
+    assert v1.receive(err_resp(st_cancel.id, -32800, "cancelled")?)? == .ControlFailed(st_cancel.id, .Cancelled, [])
     assert !v1.has_in_flight()
     assert v1.phase is .Working
     let st_refuse = v1.steer("nudge-refuse")?
-    assert v1.receive(err_resp(st_refuse.id, -32000, "refused")?)? == .ControlFailed(st_refuse.id, .Refused)
+    assert v1.receive(err_resp(st_refuse.id, -32000, "refused")?)? == .ControlFailed(st_refuse.id, .Refused, [])
     assert !v1.has_in_flight()
     assert v1.phase is .Working
     let chunk1 = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"m1\",\"content\":{\"type\":\"text\",\"text\":\"still alive\"}}}}"
@@ -526,12 +526,12 @@ test "side-RPC errors return ControlFailed and preserve active phase in Working,
     assert v2.phase is .Inserted && v2.outstanding().is_none()
 
     let ct1 = v2.control(.CancelTool(ToolId { value: "tc-1" }))?
-    assert v2.receive(err_resp(ct1.id, -32800, "cancelled")?)? == .ControlFailed(ct1.id, .Cancelled)
+    assert v2.receive(err_resp(ct1.id, -32800, "cancelled")?)? == .ControlFailed(ct1.id, .Cancelled, [])
     assert !v2.has_in_flight()
     assert v2.phase is .Inserted
 
     let cterm = v2.control(.CancelTerminal(TerminalId { value: "term-1" }))?
-    assert v2.receive(err_resp(cterm.id, -32000, "refused")?)? == .ControlFailed(cterm.id, .Refused)
+    assert v2.receive(err_resp(cterm.id, -32000, "refused")?)? == .ControlFailed(cterm.id, .Refused, [])
     assert !v2.has_in_flight()
     assert v2.phase is .Inserted
 
@@ -543,12 +543,12 @@ test "side-RPC errors return ControlFailed and preserve active phase in Working,
 
     // ACP v2 .Idle: background tool_call/cancel errors keep client alive and idle.
     let bg_cancel = v2.control(.CancelTool(ToolId { value: "bg-tc" }))?
-    assert v2.receive(err_resp(bg_cancel.id, -32800, "cancelled")?)? == .ControlFailed(bg_cancel.id, .Cancelled)
+    assert v2.receive(err_resp(bg_cancel.id, -32800, "cancelled")?)? == .ControlFailed(bg_cancel.id, .Cancelled, [])
     assert !v2.has_in_flight()
     assert v2.is_idle()
 
     let bg_refuse = v2.control(.CancelTerminal(TerminalId { value: "bg-term" }))?
-    assert v2.receive(err_resp(bg_refuse.id, -32000, "refused")?)? == .ControlFailed(bg_refuse.id, .Refused)
+    assert v2.receive(err_resp(bg_refuse.id, -32000, "refused")?)? == .ControlFailed(bg_refuse.id, .Refused, [])
     assert !v2.has_in_flight()
     assert v2.is_idle()
 
@@ -571,7 +571,7 @@ test "primary -32800 preserves live side RPC, v2 token_usage populates tokens, e
     assert (try v1.receive(err_resp(p1.id, -32800, "cancelled")?)) is .Err(.Cancelled)
     assert v1.is_idle()
     assert v1.has_in_flight()
-    assert v1.receive(ok_resp(side_login.id, "{}")?)? == .Controlled(side_login.id, .LoggedIn)
+    assert v1.receive(ok_resp(side_login.id, "{}")?)? == .Controlled(side_login.id, .LoggedIn, [])
     assert !v1.has_in_flight()
 
     // 2. Client.cancel keeps unrelated side-RPC inquiries alive while clearing session-scoped inquiries.
@@ -584,7 +584,7 @@ test "primary -32800 preserves live side RPC, v2 token_usage populates tokens, e
     let _ = v1.cancel(p1b.id)?
     assert (try v1.respond(sess_inq.ticket, .AllowOnce)) is .Err(.Mismatch)
     let _ = v1.respond(side_inq.ticket, .AcceptUrl)?
-    assert v1.receive(ok_resp(side_login2.id, "{}")?)? == .Controlled(side_login2.id, .LoggedIn)
+    assert v1.receive(ok_resp(side_login2.id, "{}")?)? == .Controlled(side_login2.id, .LoggedIn, [])
     assert (try v1.receive(err_resp(p1b.id, -32800, "cancelled")?)) is .Err(.Cancelled)
     assert v1.is_idle()
 
@@ -687,14 +687,14 @@ test "concurrent out-of-order control, steer, cancel_tool, cancel_terminal, inqu
     // Resolve inquiries and deliver responses completely out of order with partial cancellation.
     let _ = v1.respond(inq_opts.ticket, .Submit("{}"))?
     let _ = v1.respond(inq_login.ticket, .AcceptUrl)?
-    assert v1.receive(err_resp(steer1.id, -32800, "cancelled")?)? == .ControlFailed(steer1.id, .Cancelled)
+    assert v1.receive(err_resp(steer1.id, -32800, "cancelled")?)? == .ControlFailed(steer1.id, .Cancelled, [])
     assert v1.in_flight.len() == 3
-    assert v1.receive(ok_resp(opts1.id, "{\"modes\":null}")?)? is .Controlled(_, .Options(_))
+    assert v1.receive(ok_resp(opts1.id, "{\"modes\":null}")?)? is .Controlled(_, .Options(_), _)
     assert v1.in_flight.len() == 2
-    assert v1.receive(ok_resp(cfg1.id, "{\"configOptions\":[{\"id\":\"model\",\"type\":\"select\",\"currentValue\":\"m2\",\"options\":[]}]}")?)? is .Controlled(_, .Configured(_))
+    assert v1.receive(ok_resp(cfg1.id, "{\"configOptions\":[{\"id\":\"model\",\"type\":\"select\",\"currentValue\":\"m2\",\"options\":[]}]}")?)? is .Controlled(_, .Configured(_), _)
     assert v1.offers.config_options.len() == 1
     assert v1.in_flight.len() == 1
-    assert v1.receive(ok_resp(login1.id, "{}")?)? == .Controlled(login1.id, .LoggedIn)
+    assert v1.receive(ok_resp(login1.id, "{}")?)? == .Controlled(login1.id, .LoggedIn, [])
     assert !v1.has_in_flight()
 
     // 2. Recoverable v1 .Working refusal preserves concurrent in-flight RPCs.
@@ -703,8 +703,8 @@ test "concurrent out-of-order control, steer, cancel_tool, cancel_terminal, inqu
     let title_keep = v1.control(.Title("My Title"))?
     assert (try v1.receive(err_resp(p1b.id, -32000, "boom")?)) is .Err(.Refused)
     assert v1.is_idle() && v1.in_flight.len() == 2
-    assert v1.receive(ok_resp(title_keep.id, "{\"title\":\"My Title\"}")?)? == .Controlled(title_keep.id, .TitleSet("My Title"))
-    assert v1.receive(ok_resp(steer_keep.id, "{\"outcome\":\"injected\"}")?)? == .Controlled(steer_keep.id, .Steered(.Injected))
+    assert v1.receive(ok_resp(title_keep.id, "{\"title\":\"My Title\"}")?)? == .Controlled(title_keep.id, .TitleSet("My Title"), [])
+    assert v1.receive(ok_resp(steer_keep.id, "{\"outcome\":\"injected\"}")?)? == .Controlled(steer_keep.id, .Steered(.Injected), [])
     assert !v1.has_in_flight()
 
     // 3. ACP v2: concurrent cancel_tool + cancel_terminal + set_config_option + primary prompt.
@@ -722,9 +722,9 @@ test "concurrent out-of-order control, steer, cancel_tool, cancel_terminal, inqu
     assert v2.in_flight.len() == 4
 
     // Responses arrive out of order while primary prompt is still awaiting messageId, then completes.
-    assert v2.receive(ok_resp(cterm.id, "{}")?)? == .Controlled(cterm.id, .TerminalCancelled)
+    assert v2.receive(ok_resp(cterm.id, "{}")?)? == .Controlled(cterm.id, .TerminalCancelled, [])
     assert v2.receive(ok_resp(p2.id, "{\"messageId\":\"u1\"}")?)? is .Inserted(_)
-    assert v2.receive(err_resp(ct1.id, -32000, "already done")?)? == .ControlFailed(ct1.id, .Refused)
+    assert v2.receive(err_resp(ct1.id, -32000, "already done")?)? == .ControlFailed(ct1.id, .Refused, [])
     // Primary turn ends while ct2 and cfg2 are still in flight; request-scoped inquiry on cfg2 survives turn end!
     let elicit_cfg = "{\"jsonrpc\":\"2.0\",\"id\":301,\"method\":\"elicitation/create\",\"params\":{\"requestId\":${cfg2.id.value},\"mode\":\"form\",\"message\":\"Confirm\",\"requestedSchema\":{\"type\":\"object\"}}}"
     let .Asked(inq_cfg) = v2.receive(elicit_cfg)? else { assert false; return }
@@ -732,8 +732,8 @@ test "concurrent out-of-order control, steer, cancel_tool, cancel_terminal, inqu
     assert v2.receive(done2)? == .Ended(.Complete)
     assert v2.is_idle() && v2.in_flight.len() == 2
     let _ = v2.respond(inq_cfg.ticket, .Submit("{}"))?
-    assert v2.receive(ok_resp(cfg2.id, "{\"configOptions\":[{\"id\":\"model\",\"type\":\"select\",\"currentValue\":\"m3\",\"options\":[]}]}")?)? is .Controlled(_, .Configured(_))
-    assert v2.receive(ok_resp(ct2.id, "{}")?)? == .Controlled(ct2.id, .ToolCancelled)
+    assert v2.receive(ok_resp(cfg2.id, "{\"configOptions\":[{\"id\":\"model\",\"type\":\"select\",\"currentValue\":\"m3\",\"options\":[]}]}")?)? is .Controlled(_, .Configured(_), _)
+    assert v2.receive(ok_resp(ct2.id, "{}")?)? == .Controlled(ct2.id, .ToolCancelled, [])
     assert !v2.has_in_flight()
 
     // 4. Fatal primary failure and disconnect() both clear in_flight.
@@ -757,4 +757,112 @@ test "concurrent out-of-order control, steer, cancel_tool, cancel_terminal, inqu
     assert v2_disc.has_in_flight()
     assert v2_disc.disconnect() == .Transport
     assert !v2_disc.has_in_flight()
+}
+
+test "side-RPC completion and failure return withdrawn request-scoped tickets" {
+    let v2 = Client.new()
+    let _ = init_with_caps(mut v2, .V2, V2_CAPS_JSON)?
+    let _ = v2.open("/work")?
+    let .Some(open_id) = v2.outstanding() else { assert false; return }
+    let _ = v2.receive(ok_resp(open_id, "{\"sessionId\":\"s1\"}")?)?
+
+    let login_ok = v2.control(.Login(MethodId { value: "oauth" }))?
+    let login_fail = v2.control(.Login(MethodId { value: "pat" }))?
+    let e1 = "{\"jsonrpc\":\"2.0\",\"id\":501,\"method\":\"elicitation/create\",\"params\":{\"requestId\":${login_ok.id.value},\"mode\":\"url\",\"message\":\"Login 1\",\"elicitationId\":\"e501\",\"url\":\"https://example.invalid/1\"}}"
+    let e2 = "{\"jsonrpc\":\"2.0\",\"id\":502,\"method\":\"elicitation/create\",\"params\":{\"requestId\":${login_ok.id.value},\"mode\":\"form\",\"message\":\"Login 2\",\"requestedSchema\":{\"type\":\"object\"}}}"
+    let e3 = "{\"jsonrpc\":\"2.0\",\"id\":503,\"method\":\"elicitation/create\",\"params\":{\"requestId\":${login_fail.id.value},\"mode\":\"url\",\"message\":\"Login 3\",\"elicitationId\":\"e503\",\"url\":\"https://example.invalid/3\"}}"
+    let .Asked(inq1) = v2.receive(e1)? else { assert false; return }
+    let .Asked(inq2) = v2.receive(e2)? else { assert false; return }
+    let .Asked(inq3) = v2.receive(e3)? else { assert false; return }
+
+    // Completing login_ok withdraws its two unresolved inquiries and leaves login_fail's inquiry alive.
+    let .Controlled(got_ok, .LoggedIn, w_ok) = v2.receive(ok_resp(login_ok.id, "{}")?)? else { assert false; return }
+    assert got_ok == login_ok.id
+    assert w_ok == [inq1.ticket.clone(), inq2.ticket.clone()]
+    assert (try v2.respond(inq1.ticket, .AcceptUrl)) is .Err(.Mismatch)
+    assert (try v2.respond(inq2.ticket, .Submit("{}"))) is .Err(.Mismatch)
+
+    // Failing login_fail withdraws its unresolved inquiry too.
+    let .ControlFailed(got_fail, .Cancelled, w_fail) = v2.receive(err_resp(login_fail.id, -32800, "cancelled")?)? else { assert false; return }
+    assert got_fail == login_fail.id
+    assert w_fail == [inq3.ticket.clone()]
+    assert (try v2.respond(inq3.ticket, .AcceptUrl)) is .Err(.Mismatch)
+}
+
+test "R6 ACP FSM fixes: mid-turn V1 -32002, V2 early_idle Failed preserves side inquiry, delayed set_config_option after close, and -32800 during Opening" {
+    // 1. Mid-turn V1 -32002 transitions cleanly to .Ready with SessionLost and cleared session.
+    let v1 = Client.new()
+    let _ = init_with_caps(mut v1, .V1, V1_CAPS_JSON)?
+    let _ = v1.open("/work")?
+    let .Some(o1) = v1.outstanding() else { assert false; return }
+    let _ = v1.receive(ok_resp(o1, "{\"sessionId\":\"s1\"}")?)?
+    let p1 = v1.prompt("go")?
+    let side_v1 = v1.control(.Login(MethodId { value: "oauth" }))?
+    let side_elicit = "{\"jsonrpc\":\"2.0\",\"id\":601,\"method\":\"elicitation/create\",\"params\":{\"requestId\":${side_v1.id.value},\"mode\":\"url\",\"message\":\"Auth\",\"elicitationId\":\"e601\",\"url\":\"https://example.invalid/a\"}}"
+    let .Asked(side_inq_v1) = v1.receive(side_elicit)? else { assert false; return }
+    let sess_perm = "{\"jsonrpc\":\"2.0\",\"id\":602,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s1\",\"toolCall\":{\"toolCallId\":\"tc1\",\"title\":\"Allow?\"},\"options\":[{\"optionId\":\"yes\",\"name\":\"Yes\",\"kind\":\"allow_once\"}]}}"
+    let .Asked(sess_inq_v1) = v1.receive(sess_perm)? else { assert false; return }
+    assert (try v1.receive(err_resp(p1.id, -32002, "session gone")?)) is .Err(.SessionLost)
+    assert v1.phase is .Ready && v1.session.is_none()
+    assert (try v1.respond(sess_inq_v1.ticket, .AllowOnce)) is .Err(.Mismatch)
+    // Live side-RPC inquiry survived mid-turn SessionLost and can still be answered.
+    let _ = v1.respond(side_inq_v1.ticket, .AcceptUrl)?
+    assert v1.receive(ok_resp(side_v1.id, "{}")?)? == .Controlled(side_v1.id, .LoggedIn, [])
+    // Client can immediately open a fresh session.
+    let _ = v1.open("/work")?
+    let .Some(o1b) = v1.outstanding() else { assert false; return }
+    assert v1.receive(ok_resp(o1b, "{\"sessionId\":\"s1-new\"}")?)? == .Opened(SessionId { value: "s1-new" })
+
+    // 2. V2 early_idle == .Some(.Failed) preserves live side-RPC inquiries while clearing primary pending.
+    let v2 = Client.new()
+    let _ = init_with_caps(mut v2, .V2, V2_CAPS_JSON)?
+    let _ = v2.open("/work")?
+    let .Some(o2) = v2.outstanding() else { assert false; return }
+    let _ = v2.receive(ok_resp(o2, "{\"sessionId\":\"s2\"}")?)?
+    let p2 = v2.prompt("fail-fast")?
+    let side_v2 = v2.control(.Login(MethodId { value: "oauth" }))?
+    let side_e2 = "{\"jsonrpc\":\"2.0\",\"id\":611,\"method\":\"elicitation/create\",\"params\":{\"requestId\":${side_v2.id.value},\"mode\":\"url\",\"message\":\"Auth\",\"elicitationId\":\"e611\",\"url\":\"https://example.invalid/b\"}}"
+    let .Asked(side_inq_v2) = v2.receive(side_e2)? else { assert false; return }
+    let sess_e2 = "{\"jsonrpc\":\"2.0\",\"id\":612,\"method\":\"elicitation/create\",\"params\":{\"sessionId\":\"s2\",\"mode\":\"url\",\"message\":\"Sess\",\"elicitationId\":\"e612\",\"url\":\"https://example.invalid/c\"}}"
+    let .Asked(sess_inq_v2) = v2.receive(sess_e2)? else { assert false; return }
+    let early_fail = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s2\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"error\":{\"message\":\"boom\"}}}}"
+    assert v2.receive(early_fail)? is .Stream(_)
+    assert (try v2.receive(ok_resp(p2.id, "{\"messageId\":\"u1\"}")?)) is .Err(.Refused)
+    assert v2.is_idle()
+    assert (try v2.respond(sess_inq_v2.ticket, .AcceptUrl)) is .Err(.Mismatch)
+    let _ = v2.respond(side_inq_v2.ticket, .AcceptUrl)?
+    assert v2.receive(ok_resp(side_v2.id, "{}")?)? == .Controlled(side_v2.id, .LoggedIn, [])
+
+    // 3. Delayed session/set_config_option after session/close does NOT poison closed or new session offers.
+    let stale_cfg_closed = v2.control(.Set(ConfigId { value: "model" }, .Id("stale-1")))?
+    let stale_cfg_new = v2.control(.Set(ConfigId { value: "model" }, .Id("stale-2")))?
+    let _ = v2.close()?
+    let .Some(cls_id) = v2.outstanding() else { assert false; return }
+    assert v2.receive(ok_resp(cls_id, "{}")?)? == .Closed
+    assert v2.offers.config_options.is_empty()
+    assert v2.receive(ok_resp(stale_cfg_closed.id, "{\"configOptions\":[{\"id\":\"model\",\"type\":\"select\",\"currentValue\":\"stale-1\",\"options\":[]}]}")?)? is .Controlled(_, .Configured(_), _)
+    assert v2.offers.config_options.is_empty()
+    let _ = v2.open("/work")?
+    let .Some(o2b) = v2.outstanding() else { assert false; return }
+    let _ = v2.receive(ok_resp(o2b, "{\"sessionId\":\"s2-new\",\"configOptions\":[{\"id\":\"model\",\"type\":\"select\",\"currentValue\":\"fresh\",\"options\":[]}]}")?)?
+    let fresh_opts = v2.offers.config_options.clone()
+    assert v2.receive(ok_resp(stale_cfg_new.id, "{\"configOptions\":[{\"id\":\"model\",\"type\":\"select\",\"currentValue\":\"stale-2\",\"options\":[]}]}")?)? is .Controlled(_, .Configured(_), _)
+    assert v2.offers.config_options == fresh_opts
+
+    // 4. JSON-RPC -32800 during .Opening(_) recovers cleanly to .Ready with c.session = .None.
+    let c_open = Client.new()
+    let _ = init_with_caps(mut c_open, .V2, V2_CAPS_JSON)?
+    let side_open = c_open.control(.Login(MethodId { value: "oauth" }))?
+    let _ = c_open.open("/work")?
+    let .Some(open_new_id) = c_open.outstanding() else { assert false; return }
+    assert (try c_open.receive(err_resp(open_new_id, -32800, "cancelled")?)) is .Err(.Cancelled)
+    assert c_open.phase is .Ready && c_open.session.is_none() && c_open.has_in_flight()
+    let _ = c_open.open("/work", .Some(SessionId { value: "resume-me" }))?
+    let .Some(open_res_id) = c_open.outstanding() else { assert false; return }
+    assert (try c_open.receive(err_resp(open_res_id, -32800, "cancelled")?)) is .Err(.Cancelled)
+    assert c_open.phase is .Ready && c_open.session.is_none() && c_open.has_in_flight()
+    assert c_open.receive(ok_resp(side_open.id, "{}")?)? == .Controlled(side_open.id, .LoggedIn, [])
+    let _ = c_open.open("/work")?
+    let .Some(open_ok) = c_open.outstanding() else { assert false; return }
+    assert c_open.receive(ok_resp(open_ok, "{\"sessionId\":\"ok-after-cancel\"}")?)? == .Opened(SessionId { value: "ok-after-cancel" })
 }

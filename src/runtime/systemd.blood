@@ -115,11 +115,13 @@ pub fn sanitize_systemd_status(text: str) -> str {
 
 pub fn SystemdBridge.from_env(current_pid: u64) -> SystemdBridge needs { std.sys.Env } fails { SystemdStartupError } {
     let notify_socket = parse_notify_socket(std.sys.Env.var_non_empty("NOTIFY_SOCKET"))?
-    let watchdog = parse_watchdog_env(
+    let parsed_watchdog = parse_watchdog_env(
         current_pid,
         std.sys.Env.var_non_empty("WATCHDOG_USEC"),
         std.sys.Env.var_non_empty("WATCHDOG_PID"),
     )?
+    // Validate WATCHDOG_* syntax at startup, but disable watchdog whenever NOTIFY_SOCKET is absent or empty.
+    let watchdog: Option<WatchdogSchedule> = if notify_socket.is_some() { parsed_watchdog } else { .None }
     SystemdBridge { notify_socket, watchdog }
 }
 
@@ -135,9 +137,8 @@ pub fn SystemdBridge.watchdog_ping_count(b: SystemdBridge) -> u64 { b.watchdog_p
 /// Returns the next monotonic microsecond deadline at which a readiness retry, watchdog heartbeat,
 /// or heartbeat retry is due.
 pub fn SystemdBridge.next_watchdog_due_usec(b: SystemdBridge) -> Option<u64> {
-    if b.phase == .Stopping { return .None }
+    if b.phase == .Stopping || b.notify_socket.is_none() { return .None }
     if b.phase == .Starting {
-        if b.notify_socket.is_none() { return .None }
         return b.next_retry_usec
     }
     let .Some(sched) = b.watchdog else { return .None }
@@ -151,9 +152,8 @@ pub fn SystemdBridge.next_watchdog_due_usec(b: SystemdBridge) -> Option<u64> {
 }
 
 pub fn SystemdBridge.watchdog_due(b: SystemdBridge, now_usec: u64) -> bool {
-    if b.phase == .Stopping { return false }
+    if b.phase == .Stopping || b.notify_socket.is_none() { return false }
     if b.phase == .Starting {
-        if b.notify_socket.is_none() { return false }
         return match b.next_retry_usec {
             .Some(retry_at) => now_usec >= retry_at
             .None => false
@@ -170,17 +170,24 @@ pub fn SystemdBridge.watchdog_due(b: SystemdBridge, now_usec: u64) -> bool {
 }
 
 pub fn SystemdBridge.confirm_watchdog_sent(mut b: SystemdBridge, now_usec: u64) {
-    if b.phase == .Stopping || b.watchdog.is_none() { return }
+    if b.phase == .Stopping || b.notify_socket.is_none() || b.watchdog.is_none() { return }
     b.last_watchdog_usec = .Some(now_usec)
     b.next_retry_usec = .None
     b.retry_backoff_usec = 0u64
     b.watchdog_pings += 1u64
 }
 
-priv fn SystemdBridge.dispatch_notify(b: SystemdBridge, control_arg: str, status: Option<str>) -> NotifyOutcome needs { std.sys.Process } {
-    if b.notify_socket.is_none() { return .Disabled }
-    let args: Vec<str> = [control_arg.clone()]
-    if status is .Some(msg) {
+/// Prepared `systemd-notify` invocation that performs subprocess I/O outside any mutex.
+@derive(Eq)
+pub struct PendingNotify {
+    priv control_arg: str
+    priv status: Option<str>
+    priv is_ready: bool
+}
+
+pub fn PendingNotify.send(req: PendingNotify) -> NotifyOutcome needs { std.sys.Process } {
+    let args: Vec<str> = [req.control_arg.clone()]
+    if req.status is .Some(msg) {
         args.push("--status=${sanitize_systemd_status(msg)}")
     }
     let cmd = std.sys.command("systemd-notify")
@@ -195,9 +202,19 @@ priv fn SystemdBridge.dispatch_notify(b: SystemdBridge, control_arg: str, status
     if sent { .Sent } else { .Failed }
 }
 
-pub fn SystemdBridge.notify_ready(mut b: SystemdBridge, now_usec: u64, status: Option<str> = .None) -> NotifyOutcome needs { std.sys.Process } fails { SystemdStartupError } {
+pub fn SystemdBridge.prepare_ready(mut b: SystemdBridge, status: Option<str> = .None) -> Option<PendingNotify> fails { SystemdStartupError } {
     if b.phase != .Starting { fail .Protocol("invalid ready transition") }
-    let outcome = b.dispatch_notify("--ready", status)
+    if b.notify_socket.is_none() {
+        b.phase = .Ready
+        b.next_retry_usec = .None
+        b.retry_backoff_usec = 0u64
+        return .None
+    }
+    .Some(PendingNotify { control_arg: "--ready", status: status.clone(), is_ready: true })
+}
+
+pub fn SystemdBridge.finish_ready(mut b: SystemdBridge, outcome: NotifyOutcome, now_usec: u64) {
+    if b.phase != .Starting { return }
     if outcome != .Failed {
         b.phase = .Ready
         b.next_retry_usec = .None
@@ -207,19 +224,20 @@ pub fn SystemdBridge.notify_ready(mut b: SystemdBridge, now_usec: u64, status: O
         b.retry_backoff_usec = WATCHDOG_RETRY_BASE_USEC
         b.next_retry_usec = .Some(std.u64.saturating_add(now_usec, WATCHDOG_RETRY_BASE_USEC))
     }
-    outcome
 }
 
-pub fn SystemdBridge.notify_stopping(mut b: SystemdBridge, status: Option<str> = .None) -> NotifyOutcome needs { std.sys.Process } fails { SystemdStartupError } {
-    if b.phase == .Stopping { fail .Protocol("invalid stopping transition") }
-    b.phase = .Stopping
-    b.dispatch_notify("--stopping", status)
-}
-
-pub fn SystemdBridge.notify_watchdog_if_due(mut b: SystemdBridge, now_usec: u64) -> bool needs { std.sys.Process } {
-    if !b.watchdog_due(now_usec) { return false }
+pub fn SystemdBridge.prepare_watchdog(b: SystemdBridge, now_usec: u64) -> Option<PendingNotify> {
+    if !b.watchdog_due(now_usec) { return .None }
     if b.phase == .Starting {
-        if b.dispatch_notify("--ready", .None) == .Sent {
+        return .Some(PendingNotify { control_arg: "--ready", status: .None, is_ready: true })
+    }
+    .Some(PendingNotify { control_arg: "WATCHDOG=1", status: .None, is_ready: false })
+}
+
+pub fn SystemdBridge.finish_watchdog(mut b: SystemdBridge, req: PendingNotify, outcome: NotifyOutcome, now_usec: u64) -> bool {
+    if b.phase == .Stopping || b.notify_socket.is_none() { return false }
+    if req.is_ready {
+        if outcome == .Sent {
             b.phase = .Ready
             b.next_retry_usec = .None
             b.retry_backoff_usec = 0u64
@@ -235,7 +253,7 @@ pub fn SystemdBridge.notify_watchdog_if_due(mut b: SystemdBridge, now_usec: u64)
         b.next_retry_usec = .Some(std.u64.saturating_add(now_usec, next_delay))
         return false
     }
-    if b.dispatch_notify("WATCHDOG=1", .None) == .Sent {
+    if outcome == .Sent {
         b.confirm_watchdog_sent(now_usec)
         return true
     }
@@ -252,4 +270,24 @@ pub fn SystemdBridge.notify_watchdog_if_due(mut b: SystemdBridge, now_usec: u64)
     b.retry_backoff_usec = next_delay
     b.next_retry_usec = .Some(std.u64.saturating_add(now_usec, next_delay))
     false
+}
+
+pub fn SystemdBridge.notify_ready(mut b: SystemdBridge, now_usec: u64, status: Option<str> = .None) -> NotifyOutcome needs { std.sys.Process } fails { SystemdStartupError } {
+    let .Some(req) = b.prepare_ready(status)? else { return .Disabled }
+    let outcome = req.send()
+    b.finish_ready(outcome, now_usec)
+    outcome
+}
+
+pub fn SystemdBridge.notify_stopping(mut b: SystemdBridge, status: Option<str> = .None) -> NotifyOutcome needs { std.sys.Process } fails { SystemdStartupError } {
+    if b.phase == .Stopping { fail .Protocol("invalid stopping transition") }
+    b.phase = .Stopping
+    if b.notify_socket.is_none() { return .Disabled }
+    PendingNotify { control_arg: "--stopping", status: status.clone(), is_ready: false }.send()
+}
+
+pub fn SystemdBridge.notify_watchdog_if_due(mut b: SystemdBridge, now_usec: u64) -> bool needs { std.sys.Process } {
+    let .Some(req) = b.prepare_watchdog(now_usec) else { return false }
+    let outcome = req.send()
+    b.finish_watchdog(req, outcome, now_usec)
 }

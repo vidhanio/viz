@@ -90,7 +90,7 @@ pub struct Block {
 @derive(Eq)
 pub enum Update {
     Chunk(Author, Option<MessageId>, Block)
-    Message(Author, MessageId, Option<Vec<Block>>)
+    Message(Author, Option<MessageId>, Option<Vec<Block>>)
     Tool(Tool)
     ToolChunk(ToolId, std.json.Value)
     Terminal(Terminal)
@@ -138,11 +138,20 @@ priv fn decode_update(u: std.json.Cursor, version: Version) -> Update fails { Er
             .Chunk(author(kind), message, content)
         }
         "user_message" | "agent_message" | "agent_thought" | "session_message" => {
-            let mid = u.field("messageId")?.decode<MessageId>()?
-            if mid.value.is_empty() { fail .Malformed }
+            let message: Option<MessageId> = .None
+            if opt_non_null_str(u, "messageId")? is .Some(id) {
+                if id.is_empty() { fail .Malformed }
+                message = .Some(MessageId { value: id.clone() })
+            } else if version == .V2 || kind == "session_message" { fail .Malformed }
             let content: Option<Vec<Block>> = .None
-            if opt_non_null(u, "content")? is .Some(items) { content = .Some(items.decode<Vec<Block>>()?) }
-            .Message(author(kind), mid, content)
+            if opt_non_null(u, "content")? is .Some(items) {
+                let blocks = items.decode<Vec<Block>>()?
+                for block in blocks {
+                    if block.kind == "text" && block.text.is_none() { fail .Malformed }
+                }
+                content = .Some(blocks)
+            }
+            .Message(author(kind), message, content)
         }
         "tool_call" | "tool_call_update" => .Tool(u.decode<Tool>()?)
         "tool_call_content_chunk" => .ToolChunk(u.field("toolCallId")?.decode<ToolId>()?, u.field("content")?.decode<std.json.Value>()?)

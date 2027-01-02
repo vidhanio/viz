@@ -685,9 +685,9 @@ priv fn vopr_step_runtime(
             }
             d.workers[idx].flush_outbox()
         }
-        if active.is_some() && !d.workers[idx].core.stopping && d.workers[idx].core.ready {
+        if active.is_some() && !d.workers[idx].core.stopping && d.workers[idx].core.ready && !d.workers[idx].core.has_in_flight_steer() {
             let next_steer = rt.with_store { s => s.next_steering_work(dest)? }
-            if next_steer is .Some(item) {
+            if next_steer is .Some(item) && !d.workers[idx].core.is_steering_in_flight(item.id) {
                 if d.workers[idx].core.caps_steering {
                     d.workers[idx].agent.steer_mode = d.steer_mode_next
                     d.workers[idx].agent.reverse_next_pair = d.reverse_pair_next
@@ -799,9 +799,7 @@ priv fn vopr_step_runtime(
                 } else if vopr_idle_compat_evict(d.workers[idx], post_snap) is .Some(rr) {
                     vopr_evict_worker(mut d, mut rt, idx, rr, wall_now)?
                 } else {
-                    for r in d.pool.mark_idle(dest, now) {
-                        vopr_evict_target(mut d, mut rt, r.target, r.reason, wall_now)?
-                    }
+                    d.pool.mark_idle(dest, now)
                 }
             }
         }
@@ -1940,7 +1938,7 @@ priv fn vopr_verify_simdisk_post_crash(
 priv fn vopr_run_simdisk_tape(
     mut t: std.Tape,
     mut rt: verify.ReachTracker,
-) -> verify.Check needs { std.Log, std.sys.Random, std.sys.Clock, std.sim.ClockCtrl, std.sim.Disk, std.sys.Fs, sql.Db, sql.sqlite.Sqlite } {
+) -> verify.Check needs { std.Log, std.sys.Random, std.sys.Clock, std.sim.ClockCtrl, std.sim.Disk, std.sys.Fs } {
     std.sim.ClockCtrl.reset()
     std.sim.ClockCtrl.set_wall_base(VOPR_BASE_WALL_NS)
     std.sim.ClockCtrl.set_mono(VOPR_BASE_MONO_NS)

@@ -51,6 +51,11 @@ pub enum Outcome {
 @derive(Copy)
 priv enum Action { Options, Config, Mode, Title, Tool, Terminal, Login, Logout, Status, Steering }
 
+priv struct InFlight {
+    priv action: Action
+    priv session: Option<SessionId>
+}
+
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 priv struct LoginParams {
@@ -119,7 +124,7 @@ priv struct CancelRequestParams {
 fn Client.side_call<P: std.Json>(mut c: Client, method: str, params: P, action: Action) -> Call fails { Error } {
     let frame = c.encode<P>(method, params)?
     let id = RequestId { value: c.serial }
-    c.in_flight.insert(id, action)
+    c.in_flight.insert(id, InFlight { action, session: c.session.clone() })
     Call { id, frame }
 }
 

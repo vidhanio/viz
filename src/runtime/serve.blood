@@ -67,9 +67,31 @@ priv fn ServerOps.log_systemd_err(ops: ServerOps, phase: str, err: SystemdStartu
     })
 }
 
-pub fn ServerOps.notify_ready(mut ops: ServerOps, now_ns: u64) needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    match (try ops.systemd.notify_ready(now_ns / 1_000u64, .Some("ready"))) {
-        .Ok(.Sent) => {
+pub fn ServerOps.prepare_ready(mut ops: ServerOps) -> Option<PendingNotify> needs { std.Log, std.sys.Fs, std.sys.Clock } {
+    match (try ops.systemd.prepare_ready(.Some("ready"))) {
+        .Ok(.Some(req)) => .Some(req)
+        .Ok(.None) => {
+            let _ = ops.log_event(LogEvent {
+                level: .Info,
+                thread_id: .None,
+                component: "server",
+                event: "server_started",
+                detail: "ready systemd=false",
+                fields: [std.log.OwnedField.bool("systemd_notify", false)],
+            })
+            .None
+        }
+        .Err(err) => {
+            ops.log_systemd_err("ready", err)
+            .None
+        }
+    }
+}
+
+pub fn ServerOps.finish_ready(mut ops: ServerOps, outcome: NotifyOutcome, now_ns: u64) needs { std.Log, std.sys.Fs, std.sys.Clock } {
+    ops.systemd.finish_ready(outcome, now_ns / 1_000u64)
+    match outcome {
+        .Sent => {
             let _ = ops.log_event(LogEvent {
                 level: .Info,
                 thread_id: .None,
@@ -79,7 +101,7 @@ pub fn ServerOps.notify_ready(mut ops: ServerOps, now_ns: u64) needs { std.Log, 
                 fields: [std.log.OwnedField.bool("systemd_notify", true)],
             })
         }
-        .Ok(.Disabled) => {
+        .Disabled => {
             let _ = ops.log_event(LogEvent {
                 level: .Info,
                 thread_id: .None,
@@ -89,7 +111,7 @@ pub fn ServerOps.notify_ready(mut ops: ServerOps, now_ns: u64) needs { std.Log, 
                 fields: [std.log.OwnedField.bool("systemd_notify", false)],
             })
         }
-        .Ok(.Failed) => {
+        .Failed => {
             let _ = ops.log_event(LogEvent {
                 level: .Warn,
                 thread_id: .None,
@@ -99,16 +121,26 @@ pub fn ServerOps.notify_ready(mut ops: ServerOps, now_ns: u64) needs { std.Log, 
                 fields: [std.log.OwnedField.str("phase", "ready")],
             })
         }
-        .Err(err) => ops.log_systemd_err("ready", err)
     }
+}
+
+pub fn ServerOps.notify_ready(mut ops: ServerOps, now_ns: u64) needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if ops.prepare_ready() is .Some(req) {
+        let outcome = req.send()
+        ops.finish_ready(outcome, now_ns)
+    }
+}
+
+pub fn ServerOps.prepare_watchdog(ops: ServerOps, now_ns: u64) -> Option<PendingNotify> {
+    ops.systemd.prepare_watchdog(now_ns / 1_000u64)
+}
+
+pub fn ServerOps.finish_watchdog(mut ops: ServerOps, req: PendingNotify, outcome: NotifyOutcome, now_ns: u64) -> bool {
+    ops.systemd.finish_watchdog(req, outcome, now_ns / 1_000u64)
 }
 
 pub fn ServerOps.tick_watchdog(mut ops: ServerOps, now_ns: u64) -> bool needs { std.sys.Process } {
     ops.systemd.notify_watchdog_if_due(now_ns / 1_000u64)
-}
-
-pub fn ServerOps.next_watchdog_deadline_ns(ops: ServerOps) -> Option<u64> {
-    ops.systemd.next_watchdog_due_usec().map { move usec => usec.saturating_mul(1_000u64) }
 }
 
 priv fn project_log_fields(target: viz.core.Target, move extra: Vec<std.log.OwnedField>) -> Vec<std.log.OwnedField> {
@@ -503,7 +535,6 @@ fn Runtime.dispatch(
                     if model_changed {
                         let old_gen = workers[index].core.session_gen
                         r.store.retire_session_tasks(item.target, old_gen, wall_now)
-                        r.store.clear_commands(item.target)
                         workers[index].core.session_gen = viz.core.SessionGen { value: next_session_gen }
                         next_session_gen += 1
                         session_switched = true
@@ -721,9 +752,9 @@ priv fn Runtime.drive_worker_controls(
             }
         }
     }
-    if active.is_some() && !worker.core.stopping && !worker.has_pending_write() && worker.core.ready {
+    if active.is_some() && !worker.core.stopping && !worker.has_pending_write() && worker.core.ready && !worker.core.has_in_flight_steer() {
         let next_steer = r.store.next_steering_work(dest) catch { _ => fail Error.Storage }
-        if next_steer is .Some(item) {
+        if next_steer is .Some(item) && !worker.core.is_steering_in_flight(item.id) {
             did_work = true
             if worker.core.caps_steering {
                 let steer_text = if item.attachments.is_empty() {
@@ -807,7 +838,6 @@ fn Runtime.drive(
     mut ops: ServerOps,
 ) -> bool needs { sql.Db, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Error } {
     let did_work = false
-    let to_close: Vec<Retired> = []
     let count = workers.len_linear()
     for n in 0..count {
         let index = count - 1 - n
@@ -1109,14 +1139,10 @@ fn Runtime.drive(
                 } else if idle_worker_retire_reason(workers[index].core, post_snap, ops.config) is .Some((evict_retire, evict_reason)) {
                     r.evict_worker(mut workers, mut pool, mut ops, index, evict_retire, evict_reason, wall_now)?
                 } else {
-                    for retired in pool.mark_idle(dest, now) { to_close.push(retired) }
+                    pool.mark_idle(dest, now)
                 }
             }
         }
-    }
-    if !to_close.is_empty() {
-        did_work = true
-        r.close_retired(mut workers, mut pool, to_close.view_of(), mut ops, wall_now)?
     }
     did_work
 }
@@ -1140,12 +1166,15 @@ priv layer VizTicker(
     fn on_tick(_now_ms: u64) -> http.TickAction {
         let now = std.sys.Clock.now()
         let wall_now = clamped_wall_now()
+        let pending_wd = ticker_core.with_mutex { mut tc => tc.ops.prepare_watchdog(now) }
+        if pending_wd is .Some(req) {
+            let outcome = req.send()
+            let done_now = std.sys.Clock.now()
+            ticker_core.with_mutex { mut tc => let _ = tc.ops.finish_watchdog(req, outcome, done_now) }
+        }
         let stop = state.inner.with_mutex { mut st =>
             ticker_core.with_mutex { mut tc =>
                 let step_res: Result<(), Error> = try {
-                    if tc.ops.next_watchdog_deadline_ns() is .Some(due_ns) && now >= due_ns {
-                        let _ = tc.ops.tick_watchdog(now)
-                    }
                     let busy_idle_targets: Vec<viz.core.Target> = []
                     for i in 0..tc.workers.len_linear() {
                         if !tc.workers[i].core.can_evict_idle() {
@@ -1339,16 +1368,20 @@ priv fn serve_loop(
                 .None => .None
             }
 
-            ticker_core.with_mutex { mut tc => tc.ops.notify_ready(std.sys.Clock.now()) }
+            let ready_req = ticker_core.with_mutex { mut tc => tc.ops.prepare_ready() }
+            if ready_req is .Some(req) {
+                let outcome = req.send()
+                let done_now = std.sys.Clock.now()
+                ticker_core.with_mutex { mut tc => tc.ops.finish_ready(outcome, done_now) }
+            }
 
             let ex_state = state.share()
             let tick_state = state.share()
-            let tick_core_ref = std.sync.Shared.share(ticker_core)
             let unix_res: ServeExit = provide {
                 http.WorkerLane.FromPool(worker_pool),
                 http.PipeLane.None,
                 VizExchange(ex_state),
-                VizTicker(tick_state, tick_core_ref),
+                VizTicker(tick_state, ticker_core),
             } {
                 try {
                     unix_server.run_unix_on_signals(watch)?
@@ -1365,10 +1398,6 @@ priv fn serve_loop(
             }
             ex_state.release()
             tick_state.release()
-            std.sync.Shared.release_mutex_with(move tick_core_ref) { move tc =>
-                let TickerCore { workers, ops: final_ops, .. } = move tc
-                shutdown_workers_and_children(final_ops, move workers)
-            }
 
             if move tcp_handle_opt is .Some(th) {
                 th.shutdown()

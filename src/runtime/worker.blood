@@ -71,8 +71,6 @@ fn StderrTail.push(mut t: StderrTail, bytes: [u8]) {
     t.buf.push_bytes(bytes)
 }
 
-fn StderrTail.len(t: StderrTail) -> u64 { t.buf.len() }
-
 fn StderrTail.text(t: StderrTail) -> str {
     let raw = t.buf.view_of()
     if raw.is_empty() { return "" }
@@ -258,10 +256,6 @@ fn Worker.has_pending_write(w: Worker) -> bool {
     w.write.offset < w.write.output.len()
 }
 
-fn Worker.has_buffered_frames(w: Worker) -> bool {
-    !w.frames.is_empty()
-}
-
 fn Worker.flush(mut w: Worker, now: u64) fails { std.sys.IoError, acp.Error } {
     if w.write.offset == w.write.output.len() {
         w.write.output.clear()
@@ -269,30 +263,38 @@ fn Worker.flush(mut w: Worker, now: u64) fails { std.sys.IoError, acp.Error } {
         w.write.deadline = 0
         return
     }
-    if w.write.deadline == 0 {
-        w.write.deadline = now + WORKER_WRITE_TIMEOUT_NS
+    while w.write.offset < w.write.output.len() {
+        let count = w.child.write_some(w.write.output.view_of()[w.write.offset..w.write.output.len()]) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                w.write.on_write_result(0u64, now)?
+                return
+            }
+            _ => ?
+        }
+        w.write.on_write_result(count, now)?
+        if count == 0u64 { return }
     }
-    let count = w.child.write_some(w.write.output.view_of()[w.write.offset..w.write.output.len()]) catch {
-        std.sys.IoError { kind: .WouldBlock, .. } => 0u64
-        _ => ?
-    }
-    w.write.on_write_result(count, now)?
 }
 
 fn Worker.drain_errors(mut w: Worker) {
     if w.stderr_eof { return }
     let bytes = std.bytes.Bytes.new()
-    match (try w.child.read_stderr_within(mut bytes, 0)) {
-        .Ok(0) => {
-            w.stderr_eof = true
-        }
-        .Ok(_) => {
-            w.stderr_tail.push(bytes.view_of())
-        }
-        .Err(std.sys.IoError { kind: .TimedOut | .WouldBlock, .. }) => {}
-        .Err(_) => {
-            // Treat stderr pipe errors as non-fatal EOF so a healthy worker isn't killed.
-            w.stderr_eof = true
+    loop {
+        bytes.clear()
+        match (try w.child.read_stderr_within(mut bytes, 0)) {
+            .Ok(0) => {
+                w.stderr_eof = true
+                return
+            }
+            .Ok(_) => {
+                w.stderr_tail.push(bytes.view_of())
+            }
+            .Err(std.sys.IoError { kind: .TimedOut | .WouldBlock, .. }) => return
+            .Err(_) => {
+                // Treat stderr pipe errors as non-fatal EOF so a healthy worker isn't killed.
+                w.stderr_eof = true
+                return
+            }
         }
     }
 }
@@ -308,24 +310,21 @@ fn Worker.diagnostic(mut w: Worker, reason: str) -> str {
     "$reason ($exit) stderr ${std.json.encode(w.stderr_tail.text().trim())}"
 }
 
-fn Worker.line(mut w: Worker, allow_pipe_read: bool) -> (Option<str>, bool) fails { std.sys.IoError, acp.Error } {
-    if w.frames.pop() is .Some(text) { return (.Some(text), false) }
-    if !allow_pipe_read { return (.None, false) }
+fn Worker.line(mut w: Worker) -> Option<str> fails { std.sys.IoError, acp.Error } {
+    if w.frames.pop() is .Some(text) { return .Some(text) }
     let chunk = std.bytes.Bytes.new()
-    let read_any = false
     loop {
         chunk.clear()
         let count = w.child.read_stdout_within(mut chunk, 0) catch {
-            std.sys.IoError { kind: .TimedOut | .WouldBlock, .. } => return (.None, read_any)
+            std.sys.IoError { kind: .TimedOut | .WouldBlock, .. } => return .None
             _ => ?
         }
         if count == 0 {
-            if w.frames.finish()? is .Some(text) { return (.Some(text), true) }
+            if w.frames.finish()? is .Some(text) { return .Some(text) }
             fail acp.Error.Transport
         }
-        read_any = true
         w.frames.feed(chunk.view_of())?
-        if w.frames.pop() is .Some(text) { return (.Some(text), true) }
+        if w.frames.pop() is .Some(text) { return .Some(text) }
     }
 }
 
@@ -376,32 +375,28 @@ fn Worker.decline_ticket(mut w: Worker, ticket: acp.Ticket) fails { acp.Error } 
 }
 
 /// Pumps one non-blocking step of the worker pipe and pure `WorkerSession`, returning
-/// `(stop_batch, did_pipe_read)` where `stop_batch` is `true` when a terminal/barrier
-/// event requires ending the current drain batch immediately.
+/// `true` when `WouldBlock` or a terminal/barrier event requires ending the current drain batch.
 priv fn Worker.step_once(
     mut w: Worker,
     turn_status: Option<viz.core.Status>,
     now: u64,
     mut coalesced_chunk: str,
-    allow_pipe_read: bool,
-) -> (bool, bool) fails { acp.Error, std.sys.IoError } {
+) -> bool fails { acp.Error, std.sys.IoError } {
     w.drain_errors()
     w.flush(now)?
     let stop_batch = w.core.step_timers_and_turn(turn_status, w.has_pending_write(), now)?
     w.flush_outbox()
     w.flush(now)?
-    if stop_batch { return (true, false) }
-    let (line_opt, did_read) = w.line(allow_pipe_read)?
-    let .Some(line) = line_opt else { return (true, did_read) }
+    if stop_batch { return true }
+    let .Some(line) = w.line()? else { return true }
     let barrier = w.core.receive_line(line, turn_status, mut coalesced_chunk)?
     w.flush_outbox()
     w.flush(now)?
-    (barrier, did_read)
+    barrier
 }
 
-/// Drains ready worker events in one bounded scheduling pass (at most one non-blocking
-/// stdout read pass per tick while coalescing all frames from that read), returning
-/// `(events, coalesced_chunk, failure_reason)`.
+/// Drains ready worker events until non-blocking stdout hits `WouldBlock`, EOF, or a
+/// real protocol barrier, coalescing text chunks across the entire drain.
 fn Worker.drain_events(
     mut w: Worker,
     turn_status: Option<viz.core.Status>,
@@ -409,11 +404,9 @@ fn Worker.drain_events(
 ) -> (Vec<WorkerEvent>, str, str) {
     let coalesced = ""
     let failure = ""
-    let read_pipe_once = false
     loop {
-        let can_read = !read_pipe_once
-        let (stop, did_read) = try {
-            w.step_once(turn_status, now, mut coalesced, can_read)?
+        let stop = try {
+            w.step_once(turn_status, now, mut coalesced)?
         } catch {
             std.sys.IoError { kind, path } => {
                 failure = if path.is_empty() {
@@ -421,14 +414,13 @@ fn Worker.drain_events(
                 } else {
                     "agent pipe failed (${kind.message()}: $path)"
                 }
-                (true, false)
+                true
             }
             e => {
                 failure = "ACP ${std.text.show(e)}"
-                (true, false)
+                true
             }
         }
-        if did_read { read_pipe_once = true }
         if stop { break }
     }
     (w.core.finish_drain_events(), coalesced, failure)

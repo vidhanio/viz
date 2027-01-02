@@ -74,3 +74,83 @@ test "cancellation crossing a normal end does not cancel the next prompt" {
         assert((try c.cancel(call.id)) is .Err(.Mismatch))
     }
 }
+
+test "complete agent_message reconciles with streamed chunks without loss or duplication" {
+    for version in [Version.V1, .V2] {
+        let c = Client.new()
+        let _ = c.initialize(version)?
+        let init_json = if version == .V1 {
+            "{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true}}"
+        } else {
+            "{\"protocolVersion\":2,\"info\":{\"name\":\"t\",\"version\":\"1\"},\"capabilities\":{\"session\":{}}}"
+        }
+        let _ = c.receive("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":$init_json}")?
+        let _ = c.open("/")?
+        let _ = c.receive("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s\"}}")?
+
+        // Turn 1: complete-only delivery with multiple text blocks + non-text block, then duplicate.
+        let p1 = c.prompt("complete-only")?
+        if version == .V2 {
+            let _ = c.receive("{\"jsonrpc\":\"2.0\",\"id\":${p1.id.value},\"result\":{\"messageId\":\"u1\"}}")?
+        }
+        let complete_m1 = u_update("{\"sessionUpdate\":\"agent_message\",\"messageId\":\"m1\",\"content\":[{\"type\":\"text\",\"text\":\"Hello \"},{\"type\":\"image\",\"data\":\"AA==\",\"mimeType\":\"image/png\"},{\"type\":\"text\",\"text\":\"world\"}]}")
+        assert c.receive(complete_m1)? == .Text("Hello world")
+        assert c.last_message == .Some(MessageId { value: "m1" })
+        // Duplicate complete agent_message for the same messageId must NOT emit duplicate text.
+        assert c.receive(complete_m1)? is .Stream(Change { update: .Message(.Agent, .Some(MessageId { value: "m1" }), _), .. })
+
+        // Chunk-plus-complete delivery for messageId m2 must emit only the chunks, never duplicate.
+        let chunk_m2_a = u_update("{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"m2\",\"content\":{\"type\":\"text\",\"text\":\"Part \"}}")
+        let chunk_m2_b = u_update("{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"m2\",\"content\":{\"type\":\"text\",\"text\":\"two\"}}")
+        let complete_m2 = u_update("{\"sessionUpdate\":\"agent_message\",\"messageId\":\"m2\",\"content\":[{\"type\":\"text\",\"text\":\"Part two\"}]}")
+        assert c.receive(chunk_m2_a)? == .Text("Part ")
+        assert c.receive(chunk_m2_b)? == .Text("two")
+        assert c.receive(complete_m2)? is .Stream(Change { update: .Message(.Agent, .Some(MessageId { value: "m2" }), _), .. })
+
+        // V1 complete agent_message without messageId still emits concatenated text.
+        if version == .V1 {
+            let no_id = u_update("{\"sessionUpdate\":\"agent_message\",\"content\":[{\"type\":\"text\",\"text\":\"anon\"}]}")
+            assert c.receive(no_id)? == .Text("anon")
+        }
+
+        // Empty content / null content emits .Stream without error.
+        let empty_msg = u_update("{\"sessionUpdate\":\"agent_message\",\"messageId\":\"m3\",\"content\":null}")
+        assert c.receive(empty_msg)? is .Stream(Change { update: .Message(.Agent, .Some(MessageId { value: "m3" }), .None), .. })
+
+        let end1 = if version == .V1 {
+            "{\"jsonrpc\":\"2.0\",\"id\":${p1.id.value},\"result\":{\"stopReason\":\"end_turn\"}}"
+        } else {
+            u_update("{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"stopReason\":\"end_turn\"}")
+        }
+        assert c.receive(end1)? == .Ended(.Complete)
+
+        // Turn 2: streamed_messages was cleared on turn end, so messageId "m1" emits text again.
+        let p2 = c.prompt("second")?
+        if version == .V2 {
+            let _ = c.receive("{\"jsonrpc\":\"2.0\",\"id\":${p2.id.value},\"result\":{\"messageId\":\"u2\"}}")?
+        }
+        assert c.receive(complete_m1)? == .Text("Hello world")
+    }
+}
+
+test "available_commands_update updates c.offers.available_commands including empty replacements" {
+    let c = Client.new()
+    let _ = c.initialize(.V2)?
+    let _ = c.receive("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":2,\"info\":{\"name\":\"t\",\"version\":\"1\"},\"capabilities\":{\"session\":{}}}}")?
+    let _ = c.open("/")?
+    let _ = c.receive("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s\",\"availableCommands\":[{\"type\":\"command\",\"name\":\"init\",\"description\":\"Initial\"}]}}")?
+    assert c.offers.available_commands.len() == 1 && c.offers.available_commands[0].name == "init"
+
+    // Background update while Idle replaces commands.
+    let bg_cmds = u_update("{\"sessionUpdate\":\"available_commands_update\",\"availableCommands\":[{\"type\":\"command\",\"name\":\"plan\",\"description\":\"Plan\"},{\"type\":\"command\",\"name\":\"review\",\"description\":\"Review\"}]}")
+    assert c.receive(bg_cmds)? is .Background(Change { update: .Commands(_), .. })
+    assert c.offers.available_commands.len() == 2
+    assert c.offers.available_commands[0].name == "plan" && c.offers.available_commands[1].name == "review"
+
+    // Active-turn empty replacement clears available_commands.
+    let p = c.prompt("go")?
+    let _ = c.receive("{\"jsonrpc\":\"2.0\",\"id\":${p.id.value},\"result\":{\"messageId\":\"u1\"}}")?
+    let clear_cmds = u_update("{\"sessionUpdate\":\"available_commands_update\",\"availableCommands\":[]}")
+    assert c.receive(clear_cmds)? is .Stream(Change { update: .Commands(_), .. })
+    assert c.offers.available_commands.is_empty()
+}

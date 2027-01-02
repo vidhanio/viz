@@ -21,8 +21,8 @@ pub enum Stop { Complete, Cancelled, MaxTokens, MaxTurnRequests, Refusal, Failed
 @derive(Eq)
 pub enum Event {
     Ready(Capabilities)
-    Controlled(RequestId, Outcome)
-    ControlFailed(RequestId, Error)
+    Controlled(RequestId, Outcome, Vec<Ticket>)
+    ControlFailed(RequestId, Error, Vec<Ticket>)
     AuthChanged(AuthStatus)
     Listed(Page)
     Closed
@@ -66,11 +66,12 @@ pub struct Client {
     priv pending: Vec<Inquiry> = []
     priv sequence: u64 = 0
     priv primary: i64 = 0
-    priv in_flight: Map<RequestId, Action> = Map.new()
+    priv in_flight: Map<RequestId, InFlight> = Map.new()
     pub offers: Offers = Offers { modes: .None }
     priv serial: i64 = 0
     priv capabilities: Capabilities = Capabilities { version: .V1, resume: false }
     pub last_message: Option<MessageId> = .None
+    priv streamed_messages: Set<str> = Set.new()
     pub tokens: Option<Tokens> = .None
     pub info: Option<Identity> = .None
     priv session: Option<SessionId> = .None
@@ -239,21 +240,26 @@ pub fn Client.prompt_blocks(mut c: Client, blocks: [PromptBlock]) -> Call fails 
     let params = PromptBlocksParams { session_id: session.value.clone(), prompt: move wire }
     let frame = c.request("session/prompt", params, .Working)?
     c.last_message = .None
+    c.streamed_messages.clear()
     c.tokens = .None
     c.cancelling = false
     c.early_idle = .None
     Call { id: RequestId { value: c.serial }, frame }
 }
 
-priv fn Client.clear_request_pending(mut c: Client, id: RequestId) {
-    if c.pending.is_empty() { return }
+priv fn Client.clear_request_pending(mut c: Client, id: RequestId) -> Vec<Ticket> {
+    let withdrawn: Vec<Ticket> = []
+    if c.pending.is_empty() { return withdrawn }
     let kept: Vec<Inquiry> = []
     for q in c.pending {
-        if q.scope != .Some(.Request(id)) {
+        if q.scope == .Some(.Request(id)) {
+            withdrawn.push(q.ticket.clone())
+        } else {
             kept.push(q.clone())
         }
     }
     c.pending = move kept
+    withdrawn
 }
 
 priv fn Client.clear_primary_pending(mut c: Client) {
@@ -286,6 +292,7 @@ pub fn Client.disconnect(mut c: Client) -> Error {
     c.in_flight.clear()
     c.offers = Offers { modes: .None }
     c.last_message = .None
+    c.streamed_messages.clear()
     c.tokens = .None
     c.session = .None
     c.cancelling = false
@@ -296,6 +303,7 @@ pub fn Client.disconnect(mut c: Client) -> Error {
 
 priv fn Client.end(mut c: Client, reason: str) -> Event {
     c.clear_primary_pending()
+    c.streamed_messages.clear()
     c.cancelling = false
     c.early_idle = .None
     c.phase = .Idle
@@ -327,6 +335,7 @@ priv fn Client.result(mut c: Client, value: std.json.Cursor) -> Event fails { Er
             c.clear_primary_pending()
             c.offers = Offers { modes: .None }
             c.last_message = .None
+            c.streamed_messages.clear()
             c.tokens = .None
             c.cancelling = false
             c.early_idle = .None
@@ -368,6 +377,7 @@ priv fn Client.result(mut c: Client, value: std.json.Cursor) -> Event fails { Er
                 .Some(.Ended(reason)) => c.end(reason)
                 .Some(.Failed) => {
                     c.clear_primary_pending()
+                    c.streamed_messages.clear()
                     c.cancelling = false
                     c.phase = .Idle
                     fail .Refused
@@ -376,6 +386,18 @@ priv fn Client.result(mut c: Client, value: std.json.Cursor) -> Event fails { Er
         }
         _ => fail .Mismatch
     }
+}
+
+priv fn collect_text_blocks(blocks: [Block]) -> str {
+    let out = ""
+    for block in blocks {
+        if block.kind == "text" {
+            if block.text is .Some(t) {
+                out.push(t)
+            }
+        }
+    }
+    out
 }
 
 priv fn Client.update(mut c: Client, raw: str) -> Event fails { Error, std.json.Bad } {
@@ -392,6 +414,9 @@ priv fn Client.update(mut c: Client, raw: str) -> Event fails { Error, std.json.
     if change.update is .Config(opts) {
         c.offers.config_options = opts.clone()
     }
+    if change.update is .Commands(cmds) {
+        c.offers.available_commands = cmds.clone()
+    }
     if change.update is .Tokens(tok, _) {
         c.tokens = .Some(tok.clone())
     }
@@ -400,7 +425,29 @@ priv fn Client.update(mut c: Client, raw: str) -> Event fails { Error, std.json.
     match change.update {
         .Chunk(.Agent, message, block) if block.kind == "text" => {
             c.last_message = message.clone()
-            .Text(block.text.clone() ?? "")
+            let text = block.text.clone() ?? ""
+            if !text.is_empty() && message is .Some(mid) {
+                let _ = c.streamed_messages.insert(mid.value.clone())
+            }
+            .Text(text)
+        }
+        .Message(.Agent, message, blocks_opt) => {
+            if message is .Some(mid) {
+                c.last_message = .Some(mid.clone())
+                if c.streamed_messages.contains(mid.value) {
+                    return .Stream(change)
+                }
+            }
+            if blocks_opt is .Some(blocks) {
+                let text = collect_text_blocks(blocks.view_of())
+                if !text.is_empty() {
+                    if message is .Some(mid) {
+                        let _ = c.streamed_messages.insert(mid.value.clone())
+                    }
+                    return .Text(text)
+                }
+            }
+            .Stream(change)
         }
         .State(.Idle) if c.phase is .Working | .Inserted => {
             let has_err = match u.opt_field("error")? {
@@ -413,6 +460,7 @@ priv fn Client.update(mut c: Client, raw: str) -> Event fails { Error, std.json.
                     return .Stream(change)
                 }
                 c.clear_primary_pending()
+                c.streamed_messages.clear()
                 c.cancelling = false
                 c.phase = .Idle
                 fail .Refused
@@ -426,6 +474,7 @@ priv fn Client.update(mut c: Client, raw: str) -> Event fails { Error, std.json.
                         return .Stream(change)
                     }
                     c.clear_primary_pending()
+                    c.streamed_messages.clear()
                     c.cancelling = false
                     c.phase = .Idle
                     fail e
@@ -451,21 +500,21 @@ priv fn Client.dispatch(mut c: Client, msg: jsonrpc.Message) -> Event fails { Er
         .Response { response } => {
             if response.id.as_i64() is .Some(raw_id) {
                 let id = RequestId { value: raw_id }
-                if c.in_flight.remove(id) is .Some(action) {
-                    c.clear_request_pending(id)
+                if c.in_flight.remove(id) is .Some(entry) {
+                    let withdrawn = c.clear_request_pending(id)
                     let .Result { raw } = response.outcome else {
                         let err: Error = if response.error() is .Some(rpc_err) && rpc_err.code == -32800 {
                             .Cancelled
                         } else {
                             .Refused
                         }
-                        return .ControlFailed(id, err)
+                        return .ControlFailed(id, err, withdrawn)
                     }
-                    let result = Action.decode(action, std.json.Cursor.new(raw))?
-                    if result is .Configured(opts) {
+                    let result = Action.decode(entry.action, std.json.Cursor.new(raw))?
+                    if result is .Configured(opts) && c.session == entry.session {
                         c.offers.config_options = opts.clone()
                     }
-                    return .Controlled(id, result)
+                    return .Controlled(id, result, withdrawn)
                 }
             }
             let .Some(id) = c.outstanding() else { fail .Mismatch }
@@ -481,13 +530,19 @@ priv fn Client.dispatch(mut c: Client, msg: jsonrpc.Message) -> Event fails { Er
                     if err.code == -32800 {
                         if in_session {
                             c.clear_primary_pending()
+                            c.streamed_messages.clear()
                             c.phase = .Idle
                         } else if in_ready {
                             c.clear_primary_pending()
                             c.phase = ready_or_idle
+                        } else if c.phase is .Opening(_) {
+                            c.clear_primary_pending()
+                            c.session = .None
+                            c.phase = .Ready
                         } else {
                             c.pending.clear()
                             c.in_flight.clear()
+                            c.streamed_messages.clear()
                             c.phase = .Closed
                         }
                         fail .Cancelled
@@ -495,11 +550,20 @@ priv fn Client.dispatch(mut c: Client, msg: jsonrpc.Message) -> Event fails { Er
                     if err.code == -32022 {
                         c.pending.clear()
                         c.in_flight.clear()
+                        c.streamed_messages.clear()
                         c.phase = .Closed
                         fail .Unsupported
                     }
-                    if opening_saved && is_session_lost(err.code) {
+                    if (opening_saved || (c.phase is .Working && c.capabilities.version == .V1)) && is_session_lost(err.code) {
+                        let mid_turn_v1 = c.phase is .Working && c.capabilities.version == .V1
                         c.clear_primary_pending()
+                        c.streamed_messages.clear()
+                        if mid_turn_v1 {
+                            c.session = .None
+                            c.offers = Offers { modes: .None }
+                            c.last_message = .None
+                            c.tokens = .None
+                        }
                         c.phase = .Ready
                         fail .SessionLost
                     }
@@ -516,12 +580,14 @@ priv fn Client.dispatch(mut c: Client, msg: jsonrpc.Message) -> Event fails { Er
                     }
                     if c.phase is .Working && c.capabilities.version == .V1 {
                         c.clear_primary_pending()
+                        c.streamed_messages.clear()
                         c.phase = .Idle
                         fail .Refused
                     }
                 }
                 c.pending.clear()
                 c.in_flight.clear()
+                c.streamed_messages.clear()
                 c.phase = .Closed
                 fail .Refused
             }
@@ -530,9 +596,12 @@ priv fn Client.dispatch(mut c: Client, msg: jsonrpc.Message) -> Event fails { Er
             } catch {
                 err => {
                     c.early_idle = .None
-                    c.pending.clear()
                     c.cancelling = false
-                    if !(c.phase is .Idle) {
+                    c.streamed_messages.clear()
+                    if c.phase is .Idle {
+                        c.clear_primary_pending()
+                    } else {
+                        c.pending.clear()
                         c.in_flight.clear()
                         c.phase = .Closed
                     }

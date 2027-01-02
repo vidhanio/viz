@@ -79,7 +79,7 @@ test "ops runtime: ServerOps lifecycle, begin_server_shutdown cleanup, and redac
                 ops.notify_ready(base_ns)
                 assert(ops.systemd.phase() == .Ready)
                 assert(!ops.tick_watchdog(base_ns + 5_000_000_000u64))
-                assert(ops.systemd.watchdog_due((base_ns + 11_000_000_000u64) / 1_000u64))
+                assert(!ops.systemd.watchdog_due((base_ns + 11_000_000_000u64) / 1_000u64))
                 assert(!ops.tick_watchdog(base_ns + 11_000_000_000u64))
                 assert(ops.systemd.watchdog_ping_count() == 0u64)
 

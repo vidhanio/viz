@@ -131,3 +131,264 @@ test "ops_read_log_file tolerates truncated trailing JSONL line and bounds read 
         assert tail[2].event == "ev150"
     }
 }
+
+priv fn r6_make_session(version: acp.Version) -> WorkerSession {
+    let target = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
+    WorkerSession.new(WorkerSessionConfig {
+        target,
+        cwd: "/work",
+        program: "/bin/agent",
+        harness_name: "alpha",
+        dispatched_selection: viz.core.AgentSelection {},
+        session_gen: viz.core.SessionGen { value: 1 },
+        version,
+    })
+}
+
+priv fn r6_boot_session(mut ws: WorkerSession, init_json: str, open_json: str) fails { acp.Error } {
+    let op = viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 }
+    let owner = Finished { machine: viz.core.Machine { value: 1 }, target: ws.target, id: op }
+    ws.begin(owner, "hello", 1u64)?
+    let _ = ws.take_outbox()
+    let chunk = ""
+    let _ = ws.receive_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":$init_json}", .Some(.Accepted), mut chunk)?
+    let _ = ws.take_outbox()
+    let _ = ws.receive_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":$open_json}", .Some(.Accepted), mut chunk)?
+    let _ = ws.take_outbox()
+    let _ = ws.finish_drain_events()
+}
+
+test "R6 WorkerSession: single-owner steering rejects duplicate in-flight QueueId and clears on resolve, fail, timeout, and turn end" {
+    let init_v1 = "{\"protocolVersion\":1,\"_meta\":{\"steering\":{\"supported\":true}},\"agentCapabilities\":{\"loadSession\":true}}"
+    let ws = r6_make_session(.V1)
+    r6_boot_session(mut ws, init_v1, "{\"sessionId\":\"s1\"}")?
+    let q1 = viz.core.QueueId { value: 11 }
+    let q2 = viz.core.QueueId { value: 12 }
+
+    // 1. Submit steering once; duplicate same or second QueueId fails .Busy with zero extra frames.
+    assert !ws.has_in_flight_steer() && !ws.is_steering_in_flight(q1)
+    ws.steer(q1, "nudge 1", 1000u64)?
+    let out1 = ws.take_outbox()
+    assert out1.len() == 1 && ws.has_in_flight_steer() && ws.is_steering_in_flight(q1)
+    assert (try ws.steer(q1, "nudge 1 dup", 1005u64)) is .Err(.Busy)
+    assert (try ws.steer(q2, "nudge 2 concurrent", 1005u64)) is .Err(.Busy)
+    assert ws.take_outbox().is_empty()
+
+    // 2. Resolving steering clears ownership so next steer succeeds.
+    let chunk = ""
+    let _ = ws.receive_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"outcome\":\"injected\"}}", .Some(.Running), mut chunk)?
+    let evs1 = ws.finish_drain_events()
+    assert !ws.has_in_flight_steer() && !ws.is_steering_in_flight(q1)
+    assert evs1.len() == 1 && evs1[0] is .SteerResult { id, outcome: .Confirmed, .. } && id == q1
+
+    // 3. Failing steering clears ownership too.
+    ws.steer(q2, "nudge 2", 2000u64)?
+    let _ = ws.take_outbox()
+    assert ws.is_steering_in_flight(q2)
+    let _ = ws.receive_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32800,\"message\":\"cancelled\"}}", .Some(.Running), mut chunk)?
+    let evs2 = ws.finish_drain_events()
+    assert !ws.has_in_flight_steer()
+    assert evs2.len() == 1 && evs2[0] is .SteerResult { id, outcome: .Halted, .. } && id == q2
+
+    // 4. Timeout in step_timers_and_turn clears ownership.
+    let q3 = viz.core.QueueId { value: 13 }
+    ws.steer(q3, "nudge 3", 3000u64)?
+    let _ = ws.take_outbox()
+    let _ = ws.step_timers_and_turn(.Some(.Running), false, 3000u64 + SIDE_OP_TIMEOUT_NS + 1u64)?
+    let evs3 = ws.finish_drain_events()
+    assert !ws.has_in_flight_steer()
+    assert evs3.len() == 1 && evs3[0] is .SteerResult { id, outcome: .Halted, .. } && id == q3
+
+    // 5. Turn end (.Ended) clears ownership.
+    let q4 = viz.core.QueueId { value: 14 }
+    ws.steer(q4, "nudge 4", 4000u64)?
+    let _ = ws.take_outbox()
+    assert ws.has_in_flight_steer()
+    let _ = ws.receive_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}", .Some(.Running), mut chunk)?
+    assert !ws.has_in_flight_steer()
+}
+
+test "R6 WorkerSession: early ACP .Ended while turn_status is .Accepted fails .Mismatch instead of crashing Store" {
+    let init_v1 = "{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true}}"
+    let ws1 = r6_make_session(.V1)
+    r6_boot_session(mut ws1, init_v1, "{\"sessionId\":\"s1\"}")?
+    let chunk = ""
+    // Premature V1 stopReason while turn is still .Accepted must fail .Mismatch!
+    assert (try ws1.receive_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}", .Some(.Accepted), mut chunk)) is .Err(.Mismatch)
+
+    let init_v2 = "{\"protocolVersion\":2,\"info\":{\"name\":\"a\",\"version\":\"1\"},\"capabilities\":{\"session\":{}}}"
+    let ws2 = r6_make_session(.V2)
+    r6_boot_session(mut ws2, init_v2, "{\"sessionId\":\"s2\"}")?
+    let _ = ws2.receive_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"messageId\":\"u1\"}}", .Some(.Accepted), mut chunk)?
+    // Premature V2 idle while turn is still .Accepted must fail .Mismatch!
+    let idle = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s2\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"stopReason\":\"end_turn\"}}}"
+    assert (try ws2.receive_line(idle, .Some(.Accepted), mut chunk)) is .Err(.Mismatch)
+}
+
+test "R6 WorkerSession: side-RPC completion and failure surface withdrawn request-scoped inquiries with barrier" {
+    let init_v2 = "{\"protocolVersion\":2,\"info\":{\"name\":\"a\",\"version\":\"1\"},\"capabilities\":{\"session\":{}}}"
+    let ws = r6_make_session(.V2)
+    r6_boot_session(mut ws, init_v2, "{\"sessionId\":\"s2\"}")?
+    let chunk = ""
+    let _ = ws.receive_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"messageId\":\"u1\"}}", .Some(.Running), mut chunk)?
+
+    // Issue a cancel_task side RPC (request id 4) and attach a request-scoped inquiry to it.
+    ws.cancel_task(viz.core.TaskId.parse("tc-1")?, .Tool, 100u64)?
+    let _ = ws.take_outbox()
+    let elicit = "{\"jsonrpc\":\"2.0\",\"id\":701,\"method\":\"elicitation/create\",\"params\":{\"requestId\":4,\"mode\":\"url\",\"message\":\"Confirm\",\"elicitationId\":\"e701\",\"url\":\"https://example.invalid/c\"}}"
+    assert ws.receive_line(elicit, .Some(.Running), mut chunk)?
+    let ask_evs = ws.finish_drain_events()
+    let .Inquiry(inq) = ask_evs[0] else { assert false; return }
+    ws.register_ticket(viz.core.QuestionId { value: 99 }, inq.ticket)
+
+    // Side RPC completes without the inquiry being answered: receive_line MUST set barrier=true and emit .Withdrawal.
+    assert ws.receive_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{}}", .Some(.Running), mut chunk)?
+    let done_evs = ws.finish_drain_events()
+    let saw_withdrawal = false
+    for ev in done_evs {
+        if ev is .Withdrawal(t) && t == inq.ticket {
+            saw_withdrawal = true
+            assert ws.take_question_for_ticket(t) == .Some(viz.core.QuestionId { value: 99 })
+        }
+    }
+    assert saw_withdrawal && ws.active_tickets.is_empty()
+
+    // Same for side-RPC failure (.ControlFailed).
+    ws.cancel_task(viz.core.TaskId.parse("tc-2")?, .Tool, 200u64)?
+    let _ = ws.take_outbox()
+    let elicit2 = "{\"jsonrpc\":\"2.0\",\"id\":702,\"method\":\"elicitation/create\",\"params\":{\"requestId\":5,\"mode\":\"url\",\"message\":\"Confirm 2\",\"elicitationId\":\"e702\",\"url\":\"https://example.invalid/c2\"}}"
+    assert ws.receive_line(elicit2, .Some(.Running), mut chunk)?
+    let ask_evs2 = ws.finish_drain_events()
+    let .Inquiry(inq2) = ask_evs2[0] else { assert false; return }
+    ws.register_ticket(viz.core.QuestionId { value: 100 }, inq2.ticket)
+    assert ws.receive_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32000,\"message\":\"refused\"}}", .Some(.Running), mut chunk)?
+    let fail_evs = ws.finish_drain_events()
+    let saw_fail_withdrawal = false
+    for ev in fail_evs {
+        if ev is .Withdrawal(t) && t == inq2.ticket {
+            saw_fail_withdrawal = true
+            assert ws.take_question_for_ticket(t) == .Some(viz.core.QuestionId { value: 100 })
+        }
+    }
+    assert saw_fail_withdrawal && ws.active_tickets.is_empty()
+}
+
+test "R6 WarmPool.mark_idle does not bypass busy-worker sweep protection" {
+    let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
+    let t2 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
+    let pool = WarmPool.new(100u64)
+    pool.mark_idle(t1, 10u64)
+    // Even well past TTL, marking t2 idle must NOT evict t1 (expiration happens only in sweep).
+    pool.mark_idle(t2, 500u64)
+    // Sweep with t1 marked busy preserves t1.
+    assert pool.sweep(500u64, [t1]).is_empty()
+    // Sweep without t1 busy expires t1 only (t2 is fresh at 500).
+    let retired = pool.sweep(500u64, [])
+    assert retired.len() == 1 && retired[0] == Retired { target: t1, reason: .IdleTimeout }
+}
+
+test "R6 SystemdBridge disables watchdog when NOTIFY_SOCKET is absent or empty and supports lock-free two-phase notify" {
+    let self_pid = 4242u64
+    let env_no_sock = std.sys.EnvMap.from([("WATCHDOG_USEC", "20000000")])?
+    provide { std.sys.Env.Fixed(move env_no_sock) } {
+        let b = SystemdBridge.from_env(self_pid)?
+        assert !b.is_notify_enabled()
+        assert b.next_watchdog_due_usec().is_none()
+        assert !b.watchdog_due(30_000_000u64)
+        assert b.prepare_watchdog(30_000_000u64).is_none()
+        assert b.prepare_ready(.Some("ready"))?.is_none()
+        assert b.phase() == .Ready
+        assert !b.watchdog_due(50_000_000u64)
+    }
+
+    let env_empty_sock = std.sys.EnvMap.from([("NOTIFY_SOCKET", ""), ("WATCHDOG_USEC", "20000000")])?
+    provide { std.sys.Env.Fixed(move env_empty_sock) } {
+        let b = SystemdBridge.from_env(self_pid)?
+        assert !b.is_notify_enabled()
+        assert b.next_watchdog_due_usec().is_none()
+        assert !b.watchdog_due(30_000_000u64)
+    }
+
+    // Two-phase prepare/finish works cleanly when NOTIFY_SOCKET is set.
+    let env_with_sock = std.sys.EnvMap.from([
+        ("NOTIFY_SOCKET", "/run/systemd/notify"),
+        ("WATCHDOG_USEC", "20000000"),
+    ])?
+    provide { std.sys.Env.Fixed(move env_with_sock) } {
+        let b = SystemdBridge.from_env(self_pid)?
+        let .Some(ready_req) = b.prepare_ready(.Some("ready"))? else { assert false; return }
+        assert ready_req.control_arg == "--ready"
+        b.finish_ready(.Sent, 1_000_000u64)
+        assert b.phase() == .Ready
+        assert b.prepare_watchdog(5_000_000u64).is_none()
+        let .Some(wd_req) = b.prepare_watchdog(12_000_000u64) else { assert false; return }
+        assert wd_req.control_arg == "WATCHDOG=1"
+        assert b.finish_watchdog(wd_req, .Sent, 12_000_000u64)
+        assert b.watchdog_ping_count() == 1u64
+        assert b.prepare_watchdog(15_000_000u64).is_none()
+    }
+}
+
+@tag("host")
+test "R6 Worker.drain_events drains multi-chunk stdout and noisy stderr without per-tick throttle" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.with_prefix("viz-drain-")?
+        defer std.r#test.TempDir.close(move dir)?
+        // Script emits initialize, session/new, messageId, 40 chunks (~160 KiB) + 16 KiB stderr, then idle.
+        let script = """
+read -r _
+printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2,"info":{"name":"a","version":"1"},"capabilities":{"session":{}}}}\\n'
+read -r _
+printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}\\n'
+read -r _
+printf '{"jsonrpc":"2.0","id":3,"result":{"messageId":"u1"}}\\n'
+pad=$$(printf '%0.sA' $$(seq 1 4000))
+i=0
+while [ "$$i" -lt 40 ]; do
+  printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{"type":"text","text":"%s"}}}}\\n' "$$pad"
+  printf 'stderr-noise-%04d-%s\\n' "$$i" "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz" >&2
+  i=$$((i + 1))
+done
+printf 'FINAL-STDERR-MARKER\\n' >&2
+printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}}}\\n'
+sleep 5
+"""
+        let job = DispatchJob {
+            target: viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } },
+            id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 },
+            revision: viz.core.Revision { value: 1 },
+            context_since: viz.core.EntryPos { value: 0 },
+            cwd: dir.path(),
+            program: "sh",
+            args: ["-c", script],
+            env: [],
+            harness_name: "alpha",
+            model_name: .None,
+            effort_name: .None,
+            effective_selection: viz.core.AgentSelection {},
+            instructions: "",
+            pinned: .Some(.V2),
+        }
+        let w = Worker.launch(job, viz.core.SessionGen { value: 1 }, .V2, .None, WorkerRoutingEnv {})?
+        defer Worker.close(move w)
+        let owner = Finished { machine: viz.core.Machine { value: 1 }, target: job.target, id: job.id }
+        Worker.begin(mut w, owner, "go", 1u64)?
+        let status: viz.core.Status = .Accepted
+        let total_text = ""
+        let completed = std.r#test.wait_until(std.time.seconds(5), std.time.millis(5)) {
+            let (evs, chunk, failure) = Worker.drain_events(mut w, .Some(status), std.sys.Clock.now())
+            assert failure.is_empty()
+            total_text.push(chunk)
+            let done = false
+            for ev in evs {
+                if ev is .Progress(.Started) { status = .Running }
+                if ev is .Progress(.Completed) { done = true }
+            }
+            done
+        }
+        assert completed
+        assert total_text.len() == 160_000u64
+        w.drain_errors()
+        assert w.stderr_tail.text().contains("FINAL-STDERR-MARKER")
+    }
+}

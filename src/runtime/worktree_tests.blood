@@ -259,6 +259,50 @@ test "worktree succeeds with LFS/SSH git config, resolves RepoRoot, and enforces
         assert std.sys.Fs.exists(wt_hook)?
         assert std.sys.Fs.read_text(std.path.join(wt_hook, "hook-artifact.txt"))? == "hook-data\n"
         assert wt_git_run(hook_repo, ["rev-parse", "--verify", "refs/heads/feat/hook-fail"])?.status == .Code { code: 0u8 }
+
+        // 9. Timeout / IoError after `git worktree add` starts triggers full rollback
+        //    (worktree remove --force, worktree prune, branch -D, remove_tree) without touching preexisting branches.
+        let wt_timeout = dir.join("wt-timeout-rb")?
+        provide { wt_TimeoutAfterAdd(wt_timeout) } {
+            match (try create_unadmitted_worktree(root_from_sub, wt_timeout, BranchName.parse("feat/timeout-rb")?)) {
+                .Err(.Io { kind: .TimedOut, .. }) => {}
+                .Err(_) => assert false
+                .Ok(tok) => {
+                    let _ = UnadmittedWorktree.commit(move tok)
+                    assert false
+                }
+            }
+        }
+        assert !std.sys.Fs.exists(wt_timeout)?
+        assert wt_git_run(repo, ["rev-parse", "--verify", "refs/heads/feat/timeout-rb"])?.status != .Code { code: 0u8 }
+        assert !wt_git_must(repo, ["worktree", "list", "--porcelain"])?.contains(wt_timeout)
+
+        let wt_timeout_pre = dir.join("wt-timeout-preexisting")?
+        provide { wt_TimeoutAfterAdd(wt_timeout_pre) } {
+            match (try create_unadmitted_worktree(root_from_sub, wt_timeout_pre, BranchName.parse("feat/lfs-ok")?)) {
+                .Err(.Io { kind: .TimedOut, .. }) => {}
+                .Err(_) => assert false
+                .Ok(tok) => {
+                    let _ = UnadmittedWorktree.commit(move tok)
+                    assert false
+                }
+            }
+        }
+        assert !std.sys.Fs.exists(wt_timeout_pre)?
+        assert wt_git_run(repo, ["rev-parse", "--verify", "refs/heads/feat/lfs-ok"])?.status == .Code { code: 0u8 }
         }
     }
+}
+
+priv layer wt_TimeoutAfterAdd(wt_path: str): std.sys.Process needs { std.sys.Process, std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let is_wt_add = cmd.program == "git" && cmd.args.contains("worktree") && cmd.args.contains("add")
+        let out = std.sys.Process.run_status(cmd)?
+        if is_wt_add {
+            let _ = try std.sys.write_text(std.path.join(wt_path, "partial-timeout.tmp"), "partial\n")
+            return std.sys.Output { status: .Unknown, stdout: "", stderr: "", timed_out: true }
+        }
+        out
+    }
+    ..
 }

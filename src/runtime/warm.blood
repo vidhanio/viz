@@ -24,22 +24,6 @@ pub fn WarmPool.new(idle_ttl_ns: u64 = DEFAULT_IDLE_TIMEOUT_NS) -> WarmPool {
     WarmPool { idle_ttl_ns }
 }
 
-/// Returns the earliest monotonic deadline (ns) at which an idle worker will expire, if any.
-pub fn WarmPool.next_expiry_ns(p: WarmPool) -> Option<u64> {
-    if p.idle_ttl_ns == 0u64 || p.idle.is_empty() { return .None }
-    let earliest: Option<u64> = .None
-    for target in p.idle.keys_view() {
-        if p.idle.lookup(target) is .Some(last_ns) {
-            let exp = last_ns.saturating_add(p.idle_ttl_ns)
-            earliest = match earliest {
-                .Some(prev) => .Some(std.num.min(prev, exp))
-                .None => .Some(exp)
-            }
-        }
-    }
-    earliest
-}
-
 pub fn WarmPool.sweep(mut p: WarmPool, now_ns: u64, busy: [viz.core.Target] = []) -> Vec<Retired> {
     let retired: Vec<Retired> = []
     if p.idle_ttl_ns == 0u64 || p.idle.is_empty() { return retired }
@@ -72,11 +56,9 @@ pub fn WarmPool.mark_active(mut p: WarmPool, target: viz.core.Target) {
     let _ = p.active.insert(target)
 }
 
-pub fn WarmPool.mark_idle(mut p: WarmPool, target: viz.core.Target, now_ns: u64) -> Vec<Retired> {
+pub fn WarmPool.mark_idle(mut p: WarmPool, target: viz.core.Target, now_ns: u64) {
     let _ = p.active.remove(target)
-    let retired = p.sweep(now_ns)
     p.idle.insert(target, now_ns)
-    retired
 }
 
 /// Refreshes the idle expiry timestamp when an idle worker emits unsolicited background output,

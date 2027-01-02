@@ -137,8 +137,8 @@ test "questions, deferral, background tasks, cancellation, provenance, and liter
                 }
             }
             assert(provenance_ok)
-            // Stale availableCommands cleared on session switch.
-            assert(proc_json_count(as_cur.field("commands")?)? == 0)
+            // Advertised availableCommands preserved when reusing warm ACP session across model switch.
+            assert(proc_json_count(as_cur.field("commands")?)? == 2)
 
             // URL question accepted with --accept completes cleanly; second URL question left pending across restart.
             let url_res = proc_cli_raw(cfg, ["send", t1.clone(), "ask-url"])?

@@ -77,6 +77,7 @@ pub struct WorkerSession {
     pub dispatched_selection: viz.core.AgentSelection
     pub config_sync: ConfigSyncState = ConfigSyncState {}
     pub pending_rpcs: Map<acp.RequestId, PendingRpc> = Map.new()
+    priv in_flight_steer: Option<viz.core.QueueId> = .None
     pub instructions: str = ""
     pub instructions_delivered: bool = false
     pub pending_handoff: Option<HandoffSummary> = .None
@@ -217,6 +218,7 @@ pub fn WorkerSession.can_evict_idle(s: WorkerSession) -> bool {
     s.active.is_none()
         && s.active_tickets.is_empty()
         && s.pending_rpcs.is_empty()
+        && s.in_flight_steer.is_none()
         && !s.protocol.has_in_flight()
 }
 
@@ -224,6 +226,7 @@ pub fn WorkerSession.is_busy(s: WorkerSession) -> bool {
     s.active.is_some()
         || !s.ready
         || !s.pending_rpcs.is_empty()
+        || s.in_flight_steer.is_some()
         || s.protocol.has_in_flight()
 }
 
@@ -232,6 +235,7 @@ pub fn WorkerSession.post_turn_evict_reason(s: WorkerSession, current_instr: str
     if current_cwd != s.cwd { return .Some("moved") }
     if current_instr != s.instructions { return .Some("instructions_changed") }
     if !s.pending_rpcs.is_empty()
+        || s.in_flight_steer.is_some()
         || s.protocol.has_in_flight()
         || s.config_sync.is_waiting()
     {
@@ -325,9 +329,37 @@ priv fn WorkerSession.send_wire_prompt(mut s: WorkerSession) fails { acp.Error }
     s.queue(call.frame)
 }
 
+pub fn WorkerSession.has_in_flight_steer(s: WorkerSession) -> bool {
+    s.in_flight_steer.is_some()
+}
+
+pub fn WorkerSession.is_steering_in_flight(s: WorkerSession, queue_id: viz.core.QueueId) -> bool {
+    if s.in_flight_steer == .Some(queue_id) { return true }
+    for req_id in s.pending_rpcs.keys_view() {
+        if s.pending_rpcs.get_view(req_id) is .Some(.Steer { queue_id: existing, .. }) && existing == queue_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn WorkerSession.clear_in_flight_steer(mut s: WorkerSession, queue_id: Option<viz.core.QueueId> = .None) {
+    match queue_id {
+        .Some(qid) => if s.in_flight_steer == .Some(qid) { s.in_flight_steer = .None }
+        .None => s.in_flight_steer = .None
+    }
+}
+
 pub fn WorkerSession.steer(mut s: WorkerSession, queue_id: viz.core.QueueId, text: str, now: u64) fails { acp.Error } {
+    if s.in_flight_steer.is_some() { fail acp.Error.Busy }
+    for req_id in s.pending_rpcs.keys_view() {
+        if s.pending_rpcs.get_view(req_id) is .Some(.Steer { .. }) {
+            fail acp.Error.Busy
+        }
+    }
     let call = s.protocol.steer(text)?
     s.pending_rpcs.insert(call.id, .Steer { queue_id, deadline: now + SIDE_OP_TIMEOUT_NS })
+    s.in_flight_steer = .Some(queue_id)
     s.queue(call.frame)
 }
 
@@ -483,6 +515,18 @@ priv fn WorkerSession.record_change(mut s: WorkerSession, change: acp.Change, ba
                 s.events.push(.Notice(PendingNoticeEvent { severity: .Info, title: t.clone(), background: true }))
             }
         }
+        .Message(.Agent, _, .Some(blocks)) if background => {
+            let text = ""
+            for block in blocks {
+                if block.kind == "text" {
+                    if block.text is .Some(t) { text.push(t) }
+                }
+            }
+            if !text.is_empty() {
+                s.events.push(.BackgroundOutput(text.clone()))
+                s.events.push(.Notice(PendingNoticeEvent { severity: .Info, title: text, background: true }))
+            }
+        }
         .Output(_, data) if background => {
             if !data.is_empty() {
                 s.events.push(.BackgroundOutput(data.clone()))
@@ -520,6 +564,7 @@ pub fn WorkerSession.begin(
     s.stopping = false
     s.cancel_sent = false
     s.deadline = 0u64
+    s.clear_in_flight_steer()
     s.reset_turn_usage()
     if s.ready {
         s.advance_config_or_prompt()?
@@ -550,6 +595,7 @@ pub fn WorkerSession.reopen_fresh(
     s.request = .None
     s.active_tickets.clear()
     s.pending_rpcs.clear()
+    s.clear_in_flight_steer()
     s.ready = false
     s.stopping = false
     s.cancel_sent = false
@@ -586,6 +632,7 @@ pub fn WorkerSession.step_timers_and_turn(
         if s.pending_rpcs.remove(req_id) is .Some(rpc) {
             match rpc {
                 .Steer { queue_id, .. } => {
+                    s.clear_in_flight_steer(.Some(queue_id))
                     s.events.push(.SteerResult { id: queue_id, outcome: .Halted, note: "steering timed out; outcome unknown" })
                 }
                 .CancelTask { task_id, kind, .. } => {
@@ -601,12 +648,14 @@ pub fn WorkerSession.step_timers_and_turn(
     if turn_status is .Some(status) {
         if status == .Stopping && s.begin_stopping(now) {
             if s.request.is_none() {
+                s.clear_in_flight_steer()
                 s.events.push(.Progress(.Cancelled))
                 return true
             }
         }
         if s.stopping && !s.cancel_sent && !has_pending_write {
             let .Some(id) = s.request else {
+                s.clear_in_flight_steer()
                 s.events.push(.Progress(.Cancelled))
                 return true
             }
@@ -623,6 +672,14 @@ pub fn WorkerSession.step_timers_and_turn(
     false
 }
 
+priv fn WorkerSession.emit_withdrawn(mut s: WorkerSession, withdrawn: [acp.Ticket]) -> bool {
+    if withdrawn.is_empty() { return false }
+    for ticket in withdrawn {
+        s.events.push(.Withdrawal(ticket.clone()))
+    }
+    true
+}
+
 /// Decodes and applies one ACP v1/v2 frame. Returns `true` when the caller should end
 /// the current drain batch immediately (barrier or terminal transition).
 pub fn WorkerSession.receive_line(
@@ -636,6 +693,7 @@ pub fn WorkerSession.receive_line(
     } catch {
         acp.Error.SessionLost => {
             s.binding = .None
+            s.clear_in_flight_steer()
             s.events.push(.SessionLost)
             return true
         }
@@ -643,6 +701,7 @@ pub fn WorkerSession.receive_line(
             if (turn_status is .Some(.Running | .Stopping)) && s.request.is_some() && s.ready && s.protocol.is_idle() {
                 s.active_tickets.clear()
                 s.request = .None
+                s.clear_in_flight_steer()
                 s.events.push(.Progress(.Cancelled))
                 return true
             }
@@ -700,16 +759,17 @@ pub fn WorkerSession.receive_line(
             s.advance_config_or_prompt()?
         }
         .Text(text) => {
-            let .Some(status) = turn_status else { fail acp.Error.Mismatch }
-            if status == .Accepted || s.request.is_none() { fail acp.Error.Mismatch }
+            if !(turn_status is .Some(.Running | .Stopping)) || s.request.is_none() { fail acp.Error.Mismatch }
             if !text.is_empty() {
                 coalesced_chunk.push(text)
             }
         }
         .Ended(reason) => {
+            if !(turn_status is .Some(.Running | .Stopping)) || s.request.is_none() { fail acp.Error.Mismatch }
             if s.protocol.tokens is .Some(tok) { s.record_tokens(tok) }
             s.active_tickets.clear()
             s.request = .None
+            s.clear_in_flight_steer()
             match reason {
                 .Complete => { s.events.push(.Progress(.Completed)); return true }
                 .Cancelled => { s.events.push(.Progress(.Cancelled)); return true }
@@ -732,55 +792,63 @@ pub fn WorkerSession.receive_line(
         }
         .Stream(change) => s.record_change(change, false)
         .Background(change) => s.record_change(change, true)
-        .Controlled(req_id, .Configured(opts)) => {
-            let snap = extract_config_snapshot(opts.view_of())
-            s.events.push(.ConfigOptions(opts.clone()))
-            if s.pending_rpcs.get_view(req_id) is .Some(.Config) {
-                let _ = s.pending_rpcs.remove(req_id)
-                let action = s.config_sync.on_configured(snap.model_id, snap.effort_id, snap.current_model, snap.current_effort)
-                s.execute_config_action(move action)?
-            } else {
-                s.config_sync.observe_offers(snap.model_id, snap.effort_id, snap.current_model, snap.current_effort)
-            }
-        }
-        .Controlled(req_id, .Steered(res)) => {
-            if s.pending_rpcs.remove(req_id) is .Some(.Steer { queue_id: qid, .. }) {
-                match res {
-                    .Injected | .Started => {
-                        s.events.push(.SteerResult { id: qid, outcome: .Confirmed, note: "" })
+        .Controlled(req_id, outcome, withdrawn) => {
+            if s.emit_withdrawn(withdrawn.view_of()) { barrier = true }
+            match outcome {
+                .Configured(opts) => {
+                    let snap = extract_config_snapshot(opts.view_of())
+                    s.events.push(.ConfigOptions(opts.clone()))
+                    if s.pending_rpcs.get_view(req_id) is .Some(.Config) {
+                        let _ = s.pending_rpcs.remove(req_id)
+                        let action = s.config_sync.on_configured(snap.model_id, snap.effort_id, snap.current_model, snap.current_effort)
+                        if action is .SendPrompt { barrier = true }
+                        s.execute_config_action(move action)?
+                    } else {
+                        s.config_sync.observe_offers(snap.model_id, snap.effort_id, snap.current_model, snap.current_effort)
                     }
-                    .Other(other) => {
-                        if other == "missed" || other == "promptRequired" || other == "idle" {
-                            s.events.push(.SteerResult { id: qid, outcome: .Missed, note: NOTE_MISSED })
-                        } else {
-                            s.events.push(.SteerResult { id: qid, outcome: .Halted, note: "steering returned unknown outcome ($other)" })
+                }
+                .Steered(res) => {
+                    if s.pending_rpcs.remove(req_id) is .Some(.Steer { queue_id: qid, .. }) {
+                        s.clear_in_flight_steer(.Some(qid))
+                        match res {
+                            .Injected | .Started => {
+                                s.events.push(.SteerResult { id: qid, outcome: .Confirmed, note: "" })
+                            }
+                            .Other(other) => {
+                                if other == "missed" || other == "promptRequired" || other == "idle" {
+                                    s.events.push(.SteerResult { id: qid, outcome: .Missed, note: NOTE_MISSED })
+                                } else {
+                                    s.events.push(.SteerResult { id: qid, outcome: .Halted, note: "steering returned unknown outcome ($other)" })
+                                }
+                            }
                         }
                     }
                 }
+                .ToolCancelled | .TerminalCancelled => {
+                    if s.pending_rpcs.remove(req_id) is .Some(.CancelTask { task_id, kind, .. }) {
+                        s.events.push(.TaskCancelResult { kind, id: task_id.clone(), succeeded: true })
+                    }
+                }
+                _ => {}
             }
         }
-        .Controlled(req_id, .ToolCancelled) | .Controlled(req_id, .TerminalCancelled) => {
-            if s.pending_rpcs.remove(req_id) is .Some(.CancelTask { task_id, kind, .. }) {
-                s.events.push(.TaskCancelResult { kind, id: task_id.clone(), succeeded: true })
-            }
-        }
-        .Controlled(_, _) | .AuthChanged(_) | .ElicitationComplete(_) => {}
-        .ControlFailed(req_id, err) => {
+        .AuthChanged(_) | .ElicitationComplete(_) => {}
+        .ControlFailed(req_id, err, withdrawn) => {
+            if s.emit_withdrawn(withdrawn.view_of()) { barrier = true }
             if s.pending_rpcs.remove(req_id) is .Some(rpc) {
                 match rpc {
                     .Config => fail err
                     .Steer { queue_id: qid, .. } => {
+                        s.clear_in_flight_steer(.Some(qid))
                         let note = if err == .Cancelled {
                             "steering call cancelled; outcome unknown"
                         } else {
                             "steering call refused; outcome unknown"
                         }
                         s.events.push(.SteerResult { id: qid, outcome: .Halted, note })
-                        return false
                     }
                     .CancelTask { task_id, kind, .. } => {
                         s.events.push(.TaskCancelResult { kind, id: task_id.clone(), succeeded: false })
-                        return false
                     }
                 }
             }
