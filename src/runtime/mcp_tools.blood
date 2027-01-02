@@ -1,4 +1,5 @@
 /// Curated 16-tool MCP catalog, derived JSON schemas, typed DTOs, and per-tool handlers.
+/// Single source of truth: `McpToolId` owns wire name, visibility, annotations, schema, and dispatch.
 namespace viz.runtime
 
 const NOT_CAPTAIN_REFUSAL: str = "This thread is not a captain. Reply normally; the user sees your regular messages."
@@ -293,41 +294,156 @@ priv struct McpCapabilitiesReply {
     priv platforms: Vec<viz.core.PlatformInfo>
 }
 
-// --- Catalog builder (all 16 curated tools, derived via std.JsonSchema) ---
+// --- Unified 16-tool identity enum (single source of truth for catalog & dispatch) ---
 
-priv fn tool_of<T: std.JsonSchema>(name: str, desc: str) -> mcp.Tool fails { mcp.Error } {
-    mcp.Tool.new(name.clone(), desc.clone(), mcp.Schema.from_value(std.JsonSchema.json_schema<T>())?)
+@derive(Copy, Eq)
+priv enum McpToolId {
+    MessageUser
+    SetStatus
+    CaptainThread
+    CrewRules
+    Delegate
+    SendThread
+    ReadThread
+    SearchThreads
+    ListThreads
+    Capabilities
+    StopThread
+    WatchThreads
+    Schedule
+    PendingQuestions
+    PlatformAction
+    MessageThread
 }
 
-priv fn ro_tool<T: std.JsonSchema>(name: str, desc: str) -> mcp.Tool fails { mcp.Error } {
-    tool_of<T>(name, desc)?.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(true) })
+priv fn McpToolId.all() -> Vec<McpToolId> {
+    [
+        .MessageUser, .SetStatus, .CaptainThread, .CrewRules,
+        .Delegate, .SendThread, .ReadThread, .SearchThreads,
+        .ListThreads, .Capabilities, .StopThread, .WatchThreads,
+        .Schedule, .PendingQuestions, .PlatformAction, .MessageThread,
+    ]
 }
 
-priv fn always_load_cap<T: std.JsonSchema>(name: str, desc: str, vis: mcp.Tool.Visibility) -> mcp.Tool fails { mcp.Error } {
-    let t = ro_tool<T>(name, desc)?.with_visibility(vis)
-    match (try mcp.JsonObject.parse(r#"{"anthropic/alwaysLoad":true}"#)) { .Ok(meta) => t.with_meta(meta), .Err(_) => t }
+priv fn McpToolId.name(id: McpToolId) -> str {
+    match id {
+        .MessageUser => "message_user"
+        .SetStatus => "set_status"
+        .CaptainThread => "captain_thread"
+        .CrewRules => "crew_rules"
+        .Delegate => "delegate"
+        .SendThread => "send_thread"
+        .ReadThread => "read_thread"
+        .SearchThreads => "search_threads"
+        .ListThreads => "list_threads"
+        .Capabilities => "capabilities"
+        .StopThread => "stop_thread"
+        .WatchThreads => "watch_threads"
+        .Schedule => "schedule"
+        .PendingQuestions => "pending_questions"
+        .PlatformAction => "platform_action"
+        .MessageThread => "message_thread"
+    }
+}
+
+priv fn McpToolId.from_name(raw: str) -> Option<McpToolId> {
+    match raw {
+        "message_user" => .Some(.MessageUser)
+        "set_status" => .Some(.SetStatus)
+        "captain_thread" => .Some(.CaptainThread)
+        "crew_rules" => .Some(.CrewRules)
+        "delegate" => .Some(.Delegate)
+        "send_thread" => .Some(.SendThread)
+        "read_thread" => .Some(.ReadThread)
+        "search_threads" => .Some(.SearchThreads)
+        "list_threads" => .Some(.ListThreads)
+        "capabilities" => .Some(.Capabilities)
+        "stop_thread" => .Some(.StopThread)
+        "watch_threads" => .Some(.WatchThreads)
+        "schedule" => .Some(.Schedule)
+        "pending_questions" => .Some(.PendingQuestions)
+        "platform_action" => .Some(.PlatformAction)
+        "message_thread" => .Some(.MessageThread)
+        _ => .None
+    }
+}
+
+priv fn McpToolId.is_captain_only(id: McpToolId) -> bool {
+    id is .MessageUser | .SetStatus | .CaptainThread | .CrewRules
+}
+
+priv fn McpToolId.is_read_only(id: McpToolId) -> bool {
+    id is .ReadThread | .SearchThreads | .ListThreads | .Capabilities
+}
+
+priv fn McpToolId.always_load(id: McpToolId) -> bool {
+    id is .MessageUser | .SetStatus
+}
+
+priv fn McpToolId.description(id: McpToolId) -> str {
+    match id {
+        .MessageUser => "Send a visible message to the user. Captains MUST use this tool to speak to the user; regular assistant text is hidden internal activity. Optionally target a bound external platform (e.g. discord + channel) or attach a non-blocking question."
+        .SetStatus => "Set or clear the Captain's concise standalone 1-line status (target <= 35 chars, max 80 bytes, plain text, no Markdown or thread counts). Omit or pass empty string to clear."
+        .CaptainThread => "Take over a thread under this Captain's management ('take_over') or return a managed thread to top-level ownership ('give_back')."
+        .CrewRules => "Read ('get') or update ('set') this Captain's standing Crew Rules inherited automatically by active and future worker threads under its command."
+        .Delegate => "Create a new worker thread (child of caller by default) and dispatch an initial task prompt immediately without blocking. Use worktree=true for isolated concurrent code edits."
+        .SendThread => "Send a follow-up prompt to an existing thread (steers an active turn by default, or queues as a separate follow-up turn when queue=true)."
+        .ReadThread => "Read a bounded page of transcript entries for a thread. Set include_activity=true to inspect internal assistant reasoning on Captain threads."
+        .SearchThreads => "Case-insensitive substring search across thread transcripts, optionally scoped to one thread or project."
+        .ListThreads => "List threads with kind, live status, parent, status_text, needs_attention flag, and pending question counts."
+        .Capabilities => "Inspect configured harnesses, models, effort levels, presets, projects, and live external platforms."
+        .StopThread => "Stop a running turn or queued dispatch on a thread, or stop an entire thread subtree when tree=true."
+        .WatchThreads => "Register ('add'), list ('list'), or cancel ('cancel') durable reactive watches that wake this thread when target threads finish or ask a question."
+        .Schedule => "Manage one-shot reminders ('add') and named repeating cron schedules ('set'), or 'list' and 'cancel' timers."
+        .PendingQuestions => "List ('list'), inspect ('read'), or answer ('answer') pending agent questions. For Captains with no thread filter, 'list' returns questions across the entire descendant subtree."
+        .PlatformAction => "Interact with a configured external platform channel (currently Discord): 'read' recent messages, 'react' to a message, or 'send' a message."
+        .MessageThread => "Send an attributed direct message from this thread to another thread, waking the recipient."
+    }
+}
+
+priv fn McpToolId.schema_value(id: McpToolId) -> std.json.Value {
+    match id {
+        .MessageUser => std.JsonSchema.json_schema<MessageUserArgs>()
+        .SetStatus => std.JsonSchema.json_schema<SetStatusArgs>()
+        .CaptainThread => std.JsonSchema.json_schema<CaptainThreadArgs>()
+        .CrewRules => std.JsonSchema.json_schema<CrewRulesArgs>()
+        .Delegate => std.JsonSchema.json_schema<DelegateArgs>()
+        .SendThread => std.JsonSchema.json_schema<SendThreadArgs>()
+        .ReadThread => std.JsonSchema.json_schema<ReadThreadArgs>()
+        .SearchThreads => std.JsonSchema.json_schema<SearchThreadsArgs>()
+        .ListThreads => std.JsonSchema.json_schema<ListThreadsArgs>()
+        .Capabilities => std.JsonSchema.json_schema<CapabilitiesArgs>()
+        .StopThread => std.JsonSchema.json_schema<StopThreadArgs>()
+        .WatchThreads => std.JsonSchema.json_schema<WatchThreadsArgs>()
+        .Schedule => std.JsonSchema.json_schema<ScheduleArgs>()
+        .PendingQuestions => std.JsonSchema.json_schema<PendingQuestionsArgs>()
+        .PlatformAction => std.JsonSchema.json_schema<PlatformActionArgs>()
+        .MessageThread => std.JsonSchema.json_schema<MessageThreadArgs>()
+    }
+}
+
+priv fn McpToolId.build_tool(id: McpToolId, captain: bool) -> mcp.Tool fails { mcp.Error } {
+    let t = mcp.Tool.new(id.name(), id.description(), mcp.Schema.from_value(id.schema_value())?)
+    if id.is_read_only() {
+        t = t.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(true) })
+    }
+    if id.always_load() {
+        if (try mcp.JsonObject.parse(r#"{"anthropic/alwaysLoad":true}"#)) is .Ok(meta) {
+            t = t.with_meta(meta)
+        }
+    }
+    if id.is_captain_only() && !captain {
+        t = t.with_visibility(.Unlisted)
+    }
+    t
 }
 
 fn build_mcp_catalog(captain: bool) -> mcp.Catalog fails { mcp.Error } {
-    let cap_vis: mcp.Tool.Visibility = if captain { .Listed } else { .Unlisted }
-    let tools: Vec<mcp.Tool> = [
-        always_load_cap<MessageUserArgs>("message_user", "Send a visible message to the user. Captains MUST use this tool to speak to the user; regular assistant text is hidden internal activity. Optionally target a bound external platform (e.g. discord + channel) or attach a non-blocking question.", cap_vis)?,
-        always_load_cap<SetStatusArgs>("set_status", "Set or clear the Captain's concise standalone 1-line status (target <= 35 chars, max 80 bytes, plain text, no Markdown or thread counts). Omit or pass empty string to clear.", cap_vis)?,
-        tool_of<CaptainThreadArgs>("captain_thread", "Take over a thread under this Captain's management ('take_over') or return a managed thread to top-level ownership ('give_back').")?.with_visibility(cap_vis),
-        tool_of<CrewRulesArgs>("crew_rules", "Read ('get') or update ('set') this Captain's standing Crew Rules inherited automatically by active and future worker threads under its command.")?.with_visibility(cap_vis),
-        tool_of<DelegateArgs>("delegate", "Create a new worker thread (child of caller by default) and dispatch an initial task prompt immediately without blocking. Use worktree=true for isolated concurrent code edits.")?,
-        tool_of<SendThreadArgs>("send_thread", "Send a follow-up prompt to an existing thread (steers an active turn by default, or queues as a separate follow-up turn when queue=true).")?,
-        ro_tool<ReadThreadArgs>("read_thread", "Read a bounded page of transcript entries for a thread. Set include_activity=true to inspect internal assistant reasoning on Captain threads.")?,
-        ro_tool<SearchThreadsArgs>("search_threads", "Case-insensitive substring search across thread transcripts, optionally scoped to one thread or project.")?,
-        ro_tool<ListThreadsArgs>("list_threads", "List threads with kind, live status, parent, status_text, needs_attention flag, and pending question counts.")?,
-        ro_tool<CapabilitiesArgs>("capabilities", "Inspect configured harnesses, models, effort levels, presets, projects, and live external platforms.")?,
-        tool_of<StopThreadArgs>("stop_thread", "Stop a running turn or queued dispatch on a thread, or stop an entire thread subtree when tree=true.")?,
-        tool_of<WatchThreadsArgs>("watch_threads", "Register ('add'), list ('list'), or cancel ('cancel') durable reactive watches that wake this thread when target threads finish or ask a question.")?,
-        tool_of<ScheduleArgs>("schedule", "Manage one-shot reminders ('add') and named repeating cron schedules ('set'), or 'list' and 'cancel' timers.")?,
-        tool_of<PendingQuestionsArgs>("pending_questions", "List ('list'), inspect ('read'), or answer ('answer') pending agent questions. For Captains with no thread filter, 'list' returns questions across the entire descendant subtree.")?,
-        tool_of<PlatformActionArgs>("platform_action", "Interact with a configured external platform channel (currently Discord): 'read' recent messages, 'react' to a message, or 'send' a message.")?,
-        tool_of<MessageThreadArgs>("message_thread", "Send an attributed direct message from this thread to another thread, waking the recipient.")?,
-    ]
+    let all_ids = McpToolId.all()
+    let tools: Vec<mcp.Tool> = Vec.with_capacity(all_ids.len())
+    for id in all_ids {
+        tools.push(id.build_tool(captain)?)
+    }
     mcp.Catalog.new(mcp.Catalog.Spec { tools })?
 }
 
@@ -432,7 +548,7 @@ priv fn store_attachment_blob(
     let buf = std.sys.Fs.read_regular_bounded(path, std.u64.MAX) catch { std.sys.IoError { kind, .. } => fail tool_err("cannot read attachment '$path': ${kind.message()}") }
     let raw = std.bytes.Bytes.into_vec(move buf)
     let filename = (try std.path.file_name(path)).ok() ?? "attachment"
-    let mime: Option<str> = match std.mime.from_path(filename) { .Some(m) => .Some(m), .None => .Some(std.mime.sniff(raw.view_of())) }
+    let mime = std.mime.from_path(filename)
     match (rt.put_blob(raw.view_of(), filename, mime, now) catch { _ => fail tool_err("storage error storing attachment '$path'") }) {
         .Ok(info) => (info, filename, mime)
         .Err(berr) => fail tool_err("failed to store attachment '$path': ${std.text.show(berr)}")
@@ -442,20 +558,34 @@ priv fn store_attachment_blob(
 priv fn ingest_attachments(rt: Runtime, paths: [str], now: viz.core.Timestamp) -> Vec<viz.core.AttachmentSlot> needs { sql.Db, std.sys.Fs } fails { ToolError } {
     let slots: Vec<viz.core.AttachmentSlot> = Vec.with_capacity(paths.len())
     for i in 0u64..paths.len() {
-        let (info, _, _) = store_attachment_blob(rt, paths[i], now)?
-        slots.push(viz.core.AttachmentSlot { position: i, blob: info })
+        let (info, filename, mime) = store_attachment_blob(rt, paths[i], now)?
+        slots.push(viz.core.AttachmentSlot {
+            position: i,
+            blob: viz.core.BlobRef {
+                digest: info.digest,
+                size_bytes: info.size_bytes,
+                mime: mime ?? info.mime,
+                filename,
+            },
+        })
     }
     slots
 }
 
-priv fn ingest_platform_uploads(rt: Runtime, paths: [str], now: viz.core.Timestamp) -> Vec<PlatformUpload> needs { sql.Db, std.sys.Fs } fails { ToolError } {
+priv fn ingest_platform_uploads(rt: Runtime, paths: [str], now: viz.core.Timestamp) -> (Vec<PlatformUpload>, u64) needs { sql.Db, std.sys.Fs } fails { ToolError } {
     let uploads: Vec<PlatformUpload> = Vec.with_capacity(paths.len())
+    let total_bytes: u64 = 0u64
     for path in paths {
         let (info, filename, mime) = store_attachment_blob(rt, path, now)?
         let upload_name = viz.core.UploadFilename.parse(filename) catch { _ => fail tool_err("invalid upload filename for '$path'") }
-        uploads.push(PlatformUpload { digest: info.digest, filename: upload_name, mime })
+        total_bytes = total_bytes.saturating_add(info.size_bytes)
+        let eff_mime: Option<str> = match mime {
+            .Some(m) => .Some(m)
+            .None => if info.mime.is_empty() { .None } else { .Some(info.mime) }
+        }
+        uploads.push(PlatformUpload { digest: info.digest, filename: upload_name, mime: eff_mime })
     }
-    uploads
+    (uploads, total_bytes)
 }
 
 priv fn parse_timestamp_str(raw: str) -> viz.core.Timestamp fails { ToolError } {
@@ -572,7 +702,18 @@ fn format_external_message_with_question(message: str, question: Option<viz.core
 
 // --- Per-tool handlers (16 concise functions) ---
 
-enum ToolDispatch { Done(mcp.Tool.Result), Async(McpAsyncJob) }
+enum ToolDispatch {
+    Done { result: mcp.Tool.Result, mutated: bool }
+    Async { job: McpToolAsyncJob, mutated: bool, pinned_digests: Vec<viz.core.BlobDigest> }
+}
+
+priv fn done_ro(move result: mcp.Tool.Result) -> ToolDispatch {
+    .Done { result, mutated: false }
+}
+
+priv fn done_mut(move result: mcp.Tool.Result, mutated: bool = false) -> ToolDispatch {
+    .Done { result, mutated }
+}
 
 priv fn handle_message_user(
     mut st: VizServerInner, caller: Option<McpCaller>, call: mcp.Tool.Call,
@@ -590,6 +731,7 @@ priv fn handle_message_user(
         .Some(p) if !std.text.eq_ignore_ascii_case(p, "viz") => .Some(p)
         _ => .None
     }
+    let outbound_message = format_external_message_with_question(msg, question_spec)
     let external_target: Option<(viz.core.PlatformRef, viz.core.DiscordChannelId, Option<viz.core.DiscordMessageId>, Vec<PlatformUpload>)> =
         match target_plat {
             .None => {
@@ -597,7 +739,9 @@ priv fn handle_message_user(
                 .None
             }
             .Some(raw_plat) => {
-                if !st.mcp.has_async() { fail tool_err("external platforms unavailable on this server") }
+                if !st.mcp.has_async() || st.platforms.is_empty_linear() {
+                    fail tool_err("external platforms unavailable on this server")
+                }
                 let cat = read_catalog(st.rt)?
                 let conv = for t in cat.threads { if t.target == cap_target { break t.clone() } } else { fail tool_err("unknown Captain thread") }
                 let pref = resolve_captain_platform_ref(conv, raw_plat)?
@@ -606,19 +750,35 @@ priv fn handle_message_user(
                 }
                 let ch_id = parse_discord_channel(raw_ch)?
                 let reply_id = parse_opt_discord_msg(args.reply_to, "Discord reply_to message ID")?
-                .Some((pref, ch_id, reply_id, ingest_platform_uploads(st.rt, args.attach.view_of(), now)?))
+                if args.attach.len() > discord.MAX_FILES_PER_MESSAGE {
+                    fail tool_err("too many Discord attachments (maximum is ${discord.MAX_FILES_PER_MESSAGE})")
+                }
+                // Pre-check profile/channel policy BEFORE ingesting blobs or committing CaptainMessage.
+                st.platforms[0].precheck_discord_send(
+                    .Some(pref.profile.clone()), .Some(cap_target.thread), ch_id, outbound_message, args.attach.len(), 0u64,
+                ) catch { err => fail tool_err(err.message) }
+                let (uploads, total_bytes) = ingest_platform_uploads(st.rt, args.attach.view_of(), now)?
+                // Pre-check total upload size against Discord's 25 MiB spec BEFORE committing CaptainMessage!
+                st.platforms[0].precheck_discord_send(
+                    .Some(pref.profile.clone()), .Some(cap_target.thread), ch_id, outbound_message, uploads.len(), total_bytes,
+                ) catch { err => fail tool_err(err.message) }
+                .Some((pref, ch_id, reply_id, uploads))
             }
         }
     let pref_for_intent: Option<viz.core.PlatformRef> = match external_target { .Some((pref, _, _, _)) => .Some(pref.clone()), .None => .None }
-    let outbound_message = format_external_message_with_question(msg, question_spec)
     let _ = submit_accepted(mut st, .CaptainMessage { thread: cap_target.thread, message: msg, platform: pref_for_intent, question: question_spec }, now, "message_user")?
     if external_target is .Some((pref, ch_id, reply_id, uploads)) {
-        return .Async(.CaptainExternalSend {
-            flight_id, is_captain: is_captain_srv, stream_id, caller: cap_target.thread,
-            platform_ref: pref, channel: ch_id, reply_to: reply_id, message: outbound_message, uploads, had_question,
-        })
+        let pinned_digests = [u.digest.clone() for u in uploads]
+        return .Async {
+            job: .CaptainExternalSend {
+                flight_id, is_captain: is_captain_srv, stream_id, caller: cap_target.thread,
+                platform_ref: pref, channel: ch_id, reply_to: reply_id, message: outbound_message, uploads, had_question,
+            },
+            mutated: false,
+            pinned_digests,
+        }
     }
-    .Done(mcp.Tool.Result.text(if had_question {
+    done_mut(mcp.Tool.Result.text(if had_question {
         "Sent to the user with your question. End your turn now or continue coordinating workers; you will be woken when the user replies."
     } else {
         "Sent to the user. Your normal assistant text is hidden internal activity, so do not repeat this message."
@@ -651,20 +811,20 @@ priv fn handle_captain_thread(mut st: VizServerInner, caller: Option<McpCaller>,
     })
 }
 
-priv fn handle_crew_rules(mut st: VizServerInner, caller: Option<McpCaller>, call: mcp.Tool.Call, now: viz.core.Timestamp) -> mcp.Tool.Result needs { sql.Db, std.sys.Fs } fails { ToolError } {
+priv fn handle_crew_rules(mut st: VizServerInner, caller: Option<McpCaller>, call: mcp.Tool.Call, now: viz.core.Timestamp) -> ToolDispatch needs { sql.Db, std.sys.Fs } fails { ToolError } {
     let cap_target = require_captain(caller)?
     let args = decode_args<CrewRulesArgs>(call)?
     match args.action {
         .Get => {
             let cat = read_catalog(st.rt)?
             let rules = for t in cat.threads { if t.target == cap_target { break t.crew_instructions.clone() } } else { "" }
-            structured_result(McpCrewRulesReply { instructions: rules })
+            done_ro(structured_result(McpCrewRulesReply { instructions: rules }))
         }
         .Set => {
             let .Some(text) = args.instructions else { fail tool_err("instructions is required when action is \"set\"") }
             if text.contains("\0") { fail tool_err("instructions must not contain NUL bytes") }
             let _ = submit_accepted(mut st, .UpdateCaptain { thread: cap_target.thread, crew_instructions: .Some(text.clone()) }, now, "crew_rules")?
-            structured_result(McpCrewRulesReply { instructions: text })
+            done_mut(structured_result(McpCrewRulesReply { instructions: text }), true)
         }
     }
 }
@@ -699,10 +859,15 @@ priv fn handle_delegate(
             .None => match caller { .Some(c) => cat.directory(c.target), .None => cat.default_cwd.clone() }
         }
         if repo_source.is_empty() { fail tool_err("cannot determine repository directory for worktree") }
-        return .Async(.DelegateWorktree {
-            flight_id, is_captain: is_captain_srv, stream_id, repo_source, state_dir: st.mcp.state_dir.clone(),
-            branch: branch_opt, spec: DelegateCommitSpec { project, title, parent, selection, prompt, attachments },
-        })
+        let pinned_digests = [slot.blob.digest.clone() for slot in attachments]
+        return .Async {
+            job: .DelegateWorktree {
+                flight_id, is_captain: is_captain_srv, stream_id, repo_source, state_dir: st.mcp.state_dir.clone(),
+                branch: branch_opt, spec: DelegateCommitSpec { project, title, parent, selection, prompt, attachments },
+            },
+            mutated: false,
+            pinned_digests,
+        }
     }
 
     let cwd_opt: Option<str> = match args.dir {
@@ -714,7 +879,7 @@ priv fn handle_delegate(
     }
     let start_reply = submit_accepted(mut st, .StartThread { project, title, parent, cwd: cwd_opt, selection }, now, "delegate")?
     let .Some(.Thread(new_target)) = start_reply.allocated else { fail tool_err("server did not allocate thread ID") }
-    .Done(send_delegate_prompt(mut st, new_target, move prompt, move attachments, .None, .None, now))
+    done_mut(send_delegate_prompt(mut st, new_target, move prompt, move attachments, .None, .None, now), true)
 }
 
 priv fn handle_send_thread(mut st: VizServerInner, call: mcp.Tool.Call, now: viz.core.Timestamp) -> mcp.Tool.Result needs { sql.Db, std.sys.Fs } fails { ToolError } {
@@ -790,7 +955,7 @@ priv fn handle_list_threads(rt: Runtime, call: mcp.Tool.Call) -> mcp.Tool.Result
             if tr.target == conv.target && (tr.status is .Accepted | .Running | .Stopping) { break tr.status.as_str() }
         } else { "idle" }
         let subtree_qs: Vec<viz.core.PendingQuestion> = if conv.kind.is_captain() {
-            (try rt.subtree_questions(conv.target)).ok() ?? []
+            rt.subtree_questions(conv.target) catch { _ => fail tool_err("failed to query subtree questions") }
         } else {
             snap.questions.filter { q => q.target == conv.target }
         }
@@ -923,6 +1088,21 @@ priv fn handle_pending_questions(mut st: VizServerInner, caller: Option<McpCalle
         .Answer => {
             let .Some(raw_qid) = args.question_id else { fail tool_err("question_id is required for action='answer'") }
             let qid = require_pos(raw_qid, "question_id")?
+            let filter_tid: Option<u64> = match args.thread {
+                .Some(t) => .Some(require_pos(t, "thread")?)
+                .None => .None
+            }
+            let found_q = for q in read_snapshot(st.rt)?.questions {
+                if q.id.value != qid { continue }
+                if filter_tid is .Some(t) && q.target.thread.value != t { continue }
+                break q.clone()
+            } else {
+                fail tool_err("pending question #$qid not found")
+            }
+            // Enforce human consent policy (matching CAPTAIN_BRIEF): non-human MCP callers may NOT approve/answer permissions.
+            if found_q.kind is .Permission { .. } && caller.is_some() {
+                fail tool_err("permission approvals are reserved for the human user; ask the user to approve or decline via viz answer")
+            }
             let fields_opt: Option<Vec<(str, viz.core.FormValue)>> = match args.fields { .Some(m) => .Some(form_values_from_map(m)?), .None => .None }
             let accept_flag = args.accept ?? false
             let decline_flag = args.decline ?? false
@@ -936,13 +1116,8 @@ priv fn handle_pending_questions(mut st: VizServerInner, caller: Option<McpCalle
                 (.None, .None, false, true) => .Decline
                 _ => fail tool_err("specify exactly one of choose, fields, accept:true, or decline:true")
             }
-            let target_tid = match args.thread {
-                .Some(t) => require_pos(t, "thread")?
-                .None => for q in read_snapshot(st.rt)?.questions {
-                    if q.id.value == qid { break q.target.thread.value }
-                } else { fail tool_err("pending question #$qid not found") }
-            }
-            let _ = submit_accepted(mut st, .Answer { thread: viz.core.Thread { value: target_tid }, question: viz.core.QuestionId { value: qid }, value: ans_val }, now, "answer")?
+            let target_tid = found_q.target.thread.value
+            let _ = submit_accepted(mut st, .Answer { thread: found_q.target.thread, question: viz.core.QuestionId { value: qid }, value: ans_val }, now, "answer")?
             mcp.Tool.Result.text("Answered question #$qid on thread #$target_tid.")
         }
     }
@@ -976,7 +1151,11 @@ priv fn handle_platform_action(
             .Send { profile, channel, reply_to: parse_opt_discord_msg(args.reply_to, "reply_to message ID")?, text: raw_text }
         }
     }
-    .Async(.PlatformAction { flight_id, is_captain: is_captain_srv, stream_id, caller: caller.map { move c => c.target.thread }, op })
+    .Async {
+        job: .PlatformAction { flight_id, is_captain: is_captain_srv, stream_id, caller: caller.map { move c => c.target.thread }, op },
+        mutated: false,
+        pinned_digests: [],
+    }
 }
 
 priv fn handle_message_thread(mut st: VizServerInner, caller: Option<McpCaller>, call: mcp.Tool.Call, now: viz.core.Timestamp) -> mcp.Tool.Result needs { sql.Db, std.sys.Fs } fails { ToolError } {
@@ -988,31 +1167,46 @@ priv fn handle_message_thread(mut st: VizServerInner, caller: Option<McpCaller>,
     mcp.Tool.Result.text("Message sent to thread #$to_tid.")
 }
 
+priv fn McpToolId.dispatch(
+    id: McpToolId,
+    mut st: VizServerInner,
+    caller: Option<McpCaller>,
+    call: mcp.Tool.Call,
+    flight_id: u64,
+    is_captain_srv: bool,
+    stream_id: u64,
+    now: viz.core.Timestamp,
+) -> ToolDispatch needs { sql.Db, std.sys.Fs } fails { ToolError } {
+    match id {
+        .MessageUser => handle_message_user(mut st, caller, call, flight_id, is_captain_srv, stream_id, now)?
+        .SetStatus => done_mut(handle_set_status(mut st, caller, call, now)?)
+        .CaptainThread => done_mut(handle_captain_thread(mut st, caller, call, now)?, true)
+        .CrewRules => handle_crew_rules(mut st, caller, call, now)?
+        .Delegate => handle_delegate(mut st, caller, call, flight_id, is_captain_srv, stream_id, now)?
+        .SendThread => done_mut(handle_send_thread(mut st, call, now)?)
+        .ReadThread => done_ro(handle_read_thread(st.rt, call)?)
+        .SearchThreads => done_ro(handle_search_threads(st.rt, call)?)
+        .ListThreads => done_ro(handle_list_threads(st.rt, call)?)
+        .Capabilities => done_ro(handle_capabilities(st)?)
+        .StopThread => done_mut(handle_stop_thread(mut st, call, now)?)
+        .WatchThreads => done_mut(handle_watch_threads(mut st, caller, call, now)?)
+        .Schedule => done_mut(handle_schedule(mut st, caller, call, now)?)
+        .PendingQuestions => done_mut(handle_pending_questions(mut st, caller, call, now)?)
+        .PlatformAction => handle_platform_action(st.mcp, caller, call, flight_id, is_captain_srv, stream_id)?
+        .MessageThread => done_mut(handle_message_thread(mut st, caller, call, now)?)
+    }
+}
+
 fn dispatch_tool_call(
     mut st: VizServerInner, caller: Option<McpCaller>, call: mcp.Tool.Call,
     flight_id: u64, is_captain_srv: bool, stream_id: u64, now: viz.core.Timestamp,
 ) -> ToolDispatch needs { sql.Db, std.sys.Fs } {
     try {
-        match call.name {
-            "message_user" => handle_message_user(mut st, caller, call, flight_id, is_captain_srv, stream_id, now)?
-            "set_status" => .Done(handle_set_status(mut st, caller, call, now)?)
-            "captain_thread" => .Done(handle_captain_thread(mut st, caller, call, now)?)
-            "crew_rules" => .Done(handle_crew_rules(mut st, caller, call, now)?)
-            "delegate" => handle_delegate(mut st, caller, call, flight_id, is_captain_srv, stream_id, now)?
-            "send_thread" => .Done(handle_send_thread(mut st, call, now)?)
-            "read_thread" => .Done(handle_read_thread(st.rt, call)?)
-            "search_threads" => .Done(handle_search_threads(st.rt, call)?)
-            "list_threads" => .Done(handle_list_threads(st.rt, call)?)
-            "capabilities" => .Done(handle_capabilities(st)?)
-            "stop_thread" => .Done(handle_stop_thread(mut st, call, now)?)
-            "watch_threads" => .Done(handle_watch_threads(mut st, caller, call, now)?)
-            "schedule" => .Done(handle_schedule(mut st, caller, call, now)?)
-            "pending_questions" => .Done(handle_pending_questions(mut st, caller, call, now)?)
-            "platform_action" => handle_platform_action(st.mcp, caller, call, flight_id, is_captain_srv, stream_id)?
-            "message_thread" => .Done(handle_message_thread(mut st, caller, call, now)?)
-            other => fail tool_err("unknown tool '$other'")
+        let .Some(tool_id) = McpToolId.from_name(call.name) else {
+            fail tool_err("unknown tool '${call.name}'")
         }
+        tool_id.dispatch(mut st, caller, call, flight_id, is_captain_srv, stream_id, now)?
     } catch {
-        ToolError { message } => .Done(mcp.Tool.Result.error(message))
+        ToolError { message } => done_ro(mcp.Tool.Result.error(message))
     }
 }

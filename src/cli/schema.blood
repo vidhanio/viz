@@ -266,7 +266,7 @@ pub enum ServerAction {
 /// Project subcommands.
 @derive(cli.Command)
 pub enum ProjectAction {
-    /// Create a project with a lead identity and working directory.
+    /// Create a project with a default Captain and working directory.
     Create {
         @cli.Command(long: "dir", value_name: "PATH", help: "Existing absolute directory (defaults to current directory)")
         dir: Option<AbsPathArg>

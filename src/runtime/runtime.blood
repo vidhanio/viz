@@ -136,6 +136,13 @@ pub fn Runtime.find_thread_for_platform(
     r.store.find_thread_for_platform(binding) catch { _ => fail Error.Storage }
 }
 
+pub fn Runtime.resolve_mcp_caller(
+    r: Runtime,
+    thread: viz.core.Thread,
+) -> Option<(viz.core.Target, bool)> needs { sql.Db } fails { Error } {
+    r.store.resolve_mcp_caller(thread) catch { _ => fail Error.Storage }
+}
+
 pub fn Runtime.subtree_questions(
     r: Runtime,
     target: viz.core.Target,
@@ -355,9 +362,13 @@ pub fn Runtime.cleanup_blobs(
     r: Runtime,
     retention_ns: u64,
     now: viz.core.Timestamp,
+    pinned: Set<viz.core.BlobDigest> = Set.new<viz.core.BlobDigest>(),
 ) -> Result<(u64, u64), viz.core.BlobError> needs { sql.Db, std.sys.Fs } fails { Error } {
-    let .Ok(eligible) = try prune_eligible_unreferenced_blobs(retention_ns, now) else { fail .Storage }
+    let .Ok(eligible) = try prune_eligible_unreferenced_blobs(retention_ns, now, pinned) else { fail .Storage }
     let .Ok(known) = try load_all_blob_digests() else { fail .Storage }
+    for p in pinned.items_view() {
+        let _ = known.insert(p.clone())
+    }
     let unlinked: u64 = 0u64
     let had_io_error = false
     for digest in move eligible {

@@ -141,7 +141,7 @@ test "stdin decoding, literal slash prompts, wait deleted, and exit codes" {
     assert(bad_proj.is_none() && bad_preset.is_none())
 
     let deleted = wait_state_row(client, viz.core.Target { project: .None, thread: viz.core.Thread { value: 42 } })
-    assert(deleted.status == "deleted" && deleted.ready && wait_has_deleted([deleted]))
+    assert(deleted.row.status == "deleted" && deleted.row.ready && wait_has_deleted([deleted]))
 
     assert(decode_stdin_prompt(['h', 'i'])? == "hi")
     assert((try decode_stdin_prompt([0xffu8, 0xfeu8])) == .Err(.InvalidUtf8 { at: 0 }))

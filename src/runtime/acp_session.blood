@@ -52,11 +52,11 @@ pub enum AcpCompat {
 
 /// Configuration for attaching the daemon's canonical `/mcp` server to ACP sessions.
 pub struct McpAttachConfig {
-    pub http_url: str = ""
-    pub http_token: Option<std.Redacted<str>> = .None
-    pub viz_bin_path: str = ""
-    pub state_dir: str = ""
-    pub config_path: str = ""
+    pub http_url: Option<str> = .None
+    pub http_key: Option<McpTokenKey> = .None
+    pub viz_bin_path: Option<str> = .None
+    pub state_dir: Option<str> = .None
+    pub config_path: Option<str> = .None
 }
 
 pub struct AcpSessionConfig {
@@ -161,14 +161,16 @@ pub fn AcpSession.new(config: AcpSessionConfig) -> AcpSession {
 }
 
 /// Selects the ACP `mcpServers` entry for `s` based on negotiated `caps.mcp_http`:
-/// prefers the authenticated loopback HTTP `/mcp` listener when supported, otherwise
-/// falls back to the `viz mcp --thread <id>` stdio bridge when `viz_bin_path` is known.
+/// prefers the authenticated loopback HTTP `/mcp` listener with a per-thread BLAKE3 token
+/// when supported, otherwise falls back to the `viz mcp --thread <id>` stdio bridge when
+/// `viz_bin_path` is known.
 pub fn AcpSession.select_mcp_servers(s: AcpSession) -> Vec<acp.McpServer> {
-    if s.caps_mcp_http && !s.mcp.http_url.is_empty() {
-        if s.mcp.http_token is .Some(tok) {
+    if s.caps_mcp_http {
+        if s.mcp.http_url is .Some(url) && s.mcp.http_key is .Some(key) {
+            let tok = key.mint_thread_token(s.target.thread)
             return [.Http {
                 name: "viz",
-                url: s.mcp.http_url.clone(),
+                url: url.clone(),
                 headers: [
                     ("Authorization", "Bearer ${tok.expose()}"),
                     ("X-Viz-Thread", "${s.target.thread.value}"),
@@ -176,17 +178,17 @@ pub fn AcpSession.select_mcp_servers(s: AcpSession) -> Vec<acp.McpServer> {
             }]
         }
     }
-    if !s.mcp.viz_bin_path.is_empty() {
+    if s.mcp.viz_bin_path is .Some(bin_path) {
         let env: Vec<(str, str)> = []
-        if !s.mcp.state_dir.is_empty() {
-            env.push(("VIZ_STATE", s.mcp.state_dir.clone()))
+        if s.mcp.state_dir is .Some(sd) {
+            env.push(("VIZ_STATE", sd.clone()))
         }
-        if !s.mcp.config_path.is_empty() {
-            env.push(("VIZ_CONFIG", s.mcp.config_path.clone()))
+        if s.mcp.config_path is .Some(cp) {
+            env.push(("VIZ_CONFIG", cp.clone()))
         }
         return [.Stdio {
             name: "viz",
-            command: s.mcp.viz_bin_path.clone(),
+            command: bin_path.clone(),
             args: ["mcp", "--thread", "${s.target.thread.value}"],
             env,
         }]

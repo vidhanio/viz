@@ -144,12 +144,12 @@ pub fn SshForwardTarget.build_forward_command(target: SshForwardTarget, local_so
     validate_ssh_path(local_sock)?
     let cmd = std.sys.command("ssh")
     cmd.args.push("-N")
-    // OpenSSH honors the first-seen value per option; mandatory non-interactive
-    // and fail-fast options MUST precede user-supplied `target.options`.
+    // OpenSSH honors the first-seen value per option: mandatory non-interactive
+    // safety options precede user `target.options`, while tunable defaults like
+    // `ConnectTimeout` follow user `target.options` so user settings are respected.
     for opt in [
         "BatchMode=yes",
         "ExitOnForwardFailure=yes",
-        "ConnectTimeout=5",
     ] {
         cmd.args.push("-o")
         cmd.args.push(opt.clone())
@@ -159,6 +159,7 @@ pub fn SshForwardTarget.build_forward_command(target: SshForwardTarget, local_so
         cmd.args.push("$key=$value")
     }
     for opt in [
+        "ConnectTimeout=5",
         "StreamLocalBindUnlink=yes",
         "ServerAliveInterval=15",
         "ServerAliveCountMax=3",

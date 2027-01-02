@@ -621,7 +621,7 @@ IdentitiesOnly = "yes"
     let user_exit = find_arg(cmd.args.view_of(), "ExitOnForwardFailure=no")
     let user_timeout = find_arg(cmd.args.view_of(), "ConnectTimeout=999")
     let user_id_only = find_arg(cmd.args.view_of(), "IdentitiesOnly=yes")
-    assert batch_yes < user_batch && exit_yes < user_exit && timeout_5 < user_timeout && user_id_only < 9999u64
+    assert batch_yes < user_batch && exit_yes < user_exit && user_timeout < timeout_5 && user_id_only < 9999u64
     // Local sock must also be absolute.
     assert((try target.build_forward_command("relative.sock")) is .Err(std.Malformed { .. }))
 }

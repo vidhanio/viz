@@ -27,12 +27,46 @@ priv struct SendDetachedJson {
     priv mode: str
 }
 
-priv fn write_transcript(page: view viz.core.Page, mut out: std.io.StdoutWriter) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let last: u64 = 0
+fn is_captain_thread(c: viz.core.client.Client, target: viz.core.Target) -> bool {
+    for conv in c.snapshot().catalog.threads {
+        if conv.target == target {
+            return conv.kind.is_captain()
+        }
+    }
+    false
+}
+
+/// Canonical public-output projection for a turn page:
+/// - Captain threads expose ONLY `.CaptainMessage` entries (never private `.Assistant` reasoning).
+/// - Regular threads expose `.Assistant` text.
+fn public_turn_output(page: view viz.core.Page, is_captain: bool) -> str {
+    if is_captain {
+        let parts: Vec<str> = []
+        for e in page.entries {
+            if e.kind == .CaptainMessage && !e.text.is_empty() {
+                parts.push(e.text.clone())
+            }
+        }
+        return std.text.join(parts, "\n")
+    }
     for e in page.entries {
+        if e.kind == .Assistant {
+            return e.text.clone()
+        }
+    }
+    ""
+}
+
+priv fn write_transcript_entries(
+    entries: [viz.core.Entry],
+    hide_assistant: bool,
+    mut out: std.io.StdoutWriter,
+) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let last: u64 = 0
+    for e in entries {
         match e.kind {
             .Prompt => out.write_str("> ${e.text}\n")?
-            .Assistant => out.write_str("${e.text}\n")?
+            .Assistant => if !hide_assistant { out.write_str("${e.text}\n")? }
             .CaptainMessage => {
                 if e.platform is .Some(p) {
                     out.write_str("[${p.format()}] ${e.text}\n")?
@@ -50,13 +84,21 @@ priv fn write_transcript(page: view viz.core.Page, mut out: std.io.StdoutWriter)
     last
 }
 
-fn show_command(thread: TargetRef, mode: Option<ShowPage>, limit_opt: Option<PageLimit>, include_activity: bool, format: OutputFormat, mut link: viz.runtime.HttpClient, mut c: viz.core.client.Client) needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
-    let key = thread.as_key()
+fn show_command(
+    thread: TargetRef,
+    mode: Option<ShowPage>,
+    limit_opt: Option<PageLimit>,
+    include_activity: bool,
+    format: OutputFormat,
+    mut link: viz.runtime.HttpClient,
+    mut c: viz.core.client.Client,
+) needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
     if mode.is_none() && limit_opt.is_none() {
-        history(key, include_activity, format, mut link, mut c)?
+        history(thread, include_activity, format, mut link, mut c)?
         return
     }
-    let t = c.locate(key)?
+    let t = thread.resolve_thread(c)?
+    let hide_assistant = is_captain_thread(c, t) && !include_activity
     let limit = if limit_opt is .Some(parsed) { parsed.value } else { 24u64 }
     let query = match mode {
         .None => viz.core.client.page(t.thread, .Before, 0, limit, include_activity)
@@ -66,12 +108,17 @@ fn show_command(thread: TargetRef, mode: Option<ShowPage>, limit_opt: Option<Pag
         .Some(.Turn(rev)) => viz.core.client.page(t.thread, .Turn, rev.value, limit, include_activity)
     }
     let page = link.history(query)?
+    let entries: Vec<viz.core.Entry> = if hide_assistant {
+        page.entries.filter { e => e.kind != .Assistant }
+    } else {
+        page.entries
+    }
     if format == .Json {
-        write_json_line(page.entries)?
+        write_json_line(entries)?
         return
     }
     let out = std.io.StdoutWriter.new()
-    let _ = write_transcript(page, mut out)?
+    let _ = write_transcript_entries(entries.view_of(), hide_assistant, mut out)?
     out.finish()?
 }
 
@@ -86,8 +133,8 @@ fn search_command(
 ) needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
     let wire_scope: viz.core.Scope = match scope {
         .All => .All
-        .Thread(key) => .Thread(c.locate(key.as_key())?.thread)
-        .Project(key) => .Project(c.locate_project(key.as_key())?)
+        .Thread(key) => .Thread(key.resolve_thread(c)?.thread)
+        .Project(key) => .Project(key.resolve_project(c)?)
     }
     let cursor: u64 = if before is .Some(b) { b.value } else { 0u64 }
     let limit: u64 = if limit_opt is .Some(parsed) { parsed.value } else { 24 }
@@ -105,10 +152,18 @@ fn search_command(
     out.finish()?
 }
 
-// Fix the final entry before walking forward so a busy conversation cannot
-// extend a history invocation indefinitely.
-fn history(key: str, include_activity: bool, format: OutputFormat, mut link: viz.runtime.HttpClient, mut c: viz.core.client.Client) needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
-    let t = c.locate(key)?
+// Fix the final visible entry before walking forward so a busy conversation cannot
+// extend a history invocation indefinitely, and clamp entries to `<= last` so hidden
+// `.Assistant` gaps on Captain threads never skip past `last`.
+fn history(
+    thread: TargetRef,
+    include_activity: bool,
+    format: OutputFormat,
+    mut link: viz.runtime.HttpClient,
+    mut c: viz.core.client.Client,
+) needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
+    let t = thread.resolve_thread(c)?
+    let hide_assistant = is_captain_thread(c, t) && !include_activity
     let tail_page = link.history(viz.core.client.page(t.thread, .Before, 0, 1, include_activity))?
     if tail_page.entries.is_empty() {
         if format == .Json { std.sys.Stdio.write_out("[]\n")? }
@@ -119,17 +174,30 @@ fn history(key: str, include_activity: bool, format: OutputFormat, mut link: viz
     let out = std.io.StdoutWriter.new()
     let cursor: u64 = 0
     while cursor < last {
-        let page = link.history(viz.core.client.page(t.thread, .After, cursor, last - cursor, include_activity))?
-        if page.entries.is_empty() { fail .Transport(.Closed("")) }
+        let req_limit = last - cursor
+        let page = link.history(viz.core.client.page(t.thread, .After, cursor, req_limit, include_activity))?
+        if page.entries.is_empty() { break }
+        let bounded: Vec<viz.core.Entry> = []
+        let passed_last = for e in page.entries {
+            if e.entry.value > last {
+                break true
+            }
+            if hide_assistant && e.kind == .Assistant { continue }
+            bounded.push(e.clone())
+        } else {
+            false
+        }
+        if bounded.is_empty() { break }
         let next_cursor = if format == .Json {
             let cur = cursor
-            for e in page.entries { cur = e.entry.value; all.push(e.clone()) }
+            for e in bounded { cur = e.entry.value; all.push(e.clone()) }
             cur
         } else {
-            write_transcript(page, mut out)?
+            write_transcript_entries(bounded.view_of(), hide_assistant, mut out)?
         }
         if next_cursor <= cursor { fail .Transport(.Closed("")) }
         cursor = next_cursor
+        if passed_last || page.entries.len() < req_limit { break }
     }
     if format == .Json { write_json_line(all)? } else { out.finish()? }
 }
@@ -141,15 +209,11 @@ priv struct TurnState {
     priv diagnostic: str
 }
 
-priv fn turn_state_from_page(page: view viz.core.Page) -> TurnState fails { viz.runtime.ClientFailure } {
-    let assistant_text = ""
+priv fn turn_state_from_page(page: view viz.core.Page, is_captain: bool) -> TurnState fails { viz.runtime.ClientFailure } {
     let found_state: Option<(viz.core.Status, str)> = .None
     for e in page.entries {
-        match e.kind {
-            .Assistant => if assistant_text.is_empty() { assistant_text = e.text.clone() }
-            .CaptainMessage => assistant_text = e.text.clone()
-            .State(status) => found_state = .Some((status, e.text.clone()))
-            .Prompt => {}
+        if e.kind is .State(status) {
+            found_state = .Some((status, e.text.clone()))
         }
     }
     let .Some((status, diagnostic)) = found_state else { fail .Transport(.Closed("")) }
@@ -162,7 +226,7 @@ priv fn turn_state_from_page(page: view viz.core.Page) -> TurnState fails { viz.
     TurnState {
         label: status.as_str(),
         exit_code,
-        output: move assistant_text,
+        output: public_turn_output(page, is_captain),
         diagnostic,
     }
 }
@@ -329,19 +393,26 @@ priv fn emit_turn_chunks(
     offset
 }
 
+@derive(Copy, Eq)
+priv enum FollowExitOutput {
+    Json
+    PlainWithNewline
+    PlainSilent
+}
+
 priv fn finish_follow_exit(
     target: viz.core.Target,
     turn: viz.core.Revision,
     label: str,
     diagnostic: str,
     code: u8,
-    json: bool,
+    output_mode: FollowExitOutput,
     move full_output: str,
 ) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if json {
-        write_json_line(RunResult { project: target.project_u64(), thread: target.thread.value, turn, status: label.clone(), output: move full_output, diagnostic: diagnostic.clone() })?
-    } else if code == EXIT_OK {
-        std.sys.Stdio.write_out("\n")?
+    match output_mode {
+        .Json => write_json_line(RunResult { project: target.project_u64(), thread: target.thread.value, turn, status: label.clone(), output: move full_output, diagnostic: diagnostic.clone() })?
+        .PlainWithNewline => if code == EXIT_OK { std.sys.Stdio.write_out("\n")? }
+        .PlainSilent => {}
     }
     if code == EXIT_CANCELLED {
         std.sys.Stdio.eprintln("turn cancelled")
@@ -349,6 +420,15 @@ priv fn finish_follow_exit(
         std.sys.Stdio.eprintln("turn interrupted: $diagnostic")
     }
     code
+}
+
+priv fn fetch_captain_turn_output(
+    target: viz.core.Target,
+    turn: viz.core.Revision,
+    mut link: viz.runtime.HttpClient,
+) -> str needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { viz.runtime.ClientFailure } {
+    let page = link.history(viz.core.client.page(target.thread, .Turn, turn.value, std.i64.MAX.to_u64(), false))?
+    public_turn_output(page, true)
 }
 
 fn follow_sent(
@@ -360,7 +440,10 @@ fn follow_sent(
     mut c: viz.core.client.Client,
     machine: Option<viz.core.MachineName> = .None,
 ) -> u8 needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { viz.runtime.ClientFailure, std.sys.IoError } {
-    c.watch_chunks(.Some(op))
+    let is_captain = is_captain_thread(c, target)
+    if !is_captain {
+        c.watch_chunks(.Some(op))
+    }
     defer c.watch_chunks(.None)
     let events = link.open_events(.Some(c.snapshot().sync_seq), FOLLOW_SSE_IDLE_MS, viz.runtime.HTTP_COMMAND_TIMEOUT_NS, c.snapshot().incarnation)?
     defer events.close()
@@ -368,42 +451,96 @@ fn follow_sent(
     let full_output = ""
     loop {
         if !c.snapshot().catalog.has_thread(target) {
-            std.sys.Stdio.eprintln("thread ${target.thread.value} was deleted")
+            let diag = "thread ${target.thread.value} was deleted"
+            if json {
+                write_json_line(RunResult {
+                    project: target.project_u64(),
+                    thread: target.thread.value,
+                    turn,
+                    status: "deleted",
+                    output: move full_output,
+                    diagnostic: diag.clone(),
+                })?
+            }
+            std.sys.Stdio.eprintln(diag)
             return EXIT_INTERRUPTED
         }
-        let chunks = c.take_streamed_chunks(op)
-        if live_turn_index(c, target, turn) is .Some(idx) {
-            let exit_code: Option<u8> = status_exit_code(c.snapshot().turns[idx].status)
-            let label = c.snapshot().turns[idx].status.as_str()
-            {
-                let live_out: view str = c.snapshot().turns[idx].output
-                offset = emit_turn_chunks(chunks.view_of(), live_out, json, mut offset, mut full_output)?
+        if is_captain {
+            if live_turn_index(c, target, turn) is .Some(idx) {
+                let exit_code: Option<u8> = status_exit_code(c.snapshot().turns[idx].status)
+                let label = c.snapshot().turns[idx].status.as_str()
                 if exit_code.is_none() && has_pending_question(c, target) {
-                    let current_out: view str = if json { full_output } else { live_out }
+                    let pub_out = fetch_captain_turn_output(target, turn, mut link)?
+                    if check_pending_question_exit(c, target, turn, pub_out, json, machine)? {
+                        return EXIT_REFUSED
+                    }
+                }
+                if exit_code is .Some(code) {
+                    let diag = c.snapshot().turns[idx].diagnostic.clone()
+                    let pub_out = fetch_captain_turn_output(target, turn, mut link)?
+                    let has_text = !pub_out.is_empty()
+                    if !json && has_text {
+                        std.sys.Stdio.write_out(pub_out)?
+                    }
+                    let out_mode: FollowExitOutput = if json { .Json } else if has_text { .PlainWithNewline } else { .PlainSilent }
+                    return finish_follow_exit(target, turn, label, diag, code, out_mode, move pub_out)?
+                }
+            } else if c.snapshot().revision >= turn {
+                let page = link.history(viz.core.client.page(target.thread, .Turn, turn.value, std.i64.MAX.to_u64(), false))?
+                let state = turn_state_from_page(page, true)?
+                if state.exit_code.is_none() && has_pending_question(c, target) {
+                    if check_pending_question_exit(c, target, turn, state.output, json, machine)? {
+                        return EXIT_REFUSED
+                    }
+                }
+                if state.exit_code is .Some(code) {
+                    let has_text = !state.output.is_empty()
+                    if !json && has_text {
+                        std.sys.Stdio.write_out(state.output)?
+                    }
+                    let out_mode: FollowExitOutput = if json { .Json } else if has_text { .PlainWithNewline } else { .PlainSilent }
+                    return finish_follow_exit(target, turn, state.label, state.diagnostic, code, out_mode, move state.output)?
+                }
+            } else if has_pending_question(c, target) && check_pending_question_exit(c, target, turn, "", json, machine)? {
+                return EXIT_REFUSED
+            }
+        } else {
+            let chunks = c.take_streamed_chunks(op)
+            if live_turn_index(c, target, turn) is .Some(idx) {
+                let exit_code: Option<u8> = status_exit_code(c.snapshot().turns[idx].status)
+                let label = c.snapshot().turns[idx].status.as_str()
+                {
+                    let live_out: view str = c.snapshot().turns[idx].output
+                    offset = emit_turn_chunks(chunks.view_of(), live_out, json, mut offset, mut full_output)?
+                    if exit_code.is_none() && has_pending_question(c, target) {
+                        let current_out: view str = if json { full_output } else { live_out }
+                        if check_pending_question_exit(c, target, turn, current_out, json, machine)? {
+                            return EXIT_REFUSED
+                        }
+                    }
+                }
+                if exit_code is .Some(code) {
+                    let diag = c.snapshot().turns[idx].diagnostic.clone()
+                    let out_mode: FollowExitOutput = if json { .Json } else { .PlainWithNewline }
+                    return finish_follow_exit(target, turn, label, diag, code, out_mode, move full_output)?
+                }
+            } else if c.snapshot().revision >= turn {
+                let page = link.history(viz.core.client.page(target.thread, .Turn, turn.value, std.i64.MAX.to_u64(), false))?
+                let state = turn_state_from_page(page, false)?
+                offset = emit_turn_chunks(chunks.view_of(), state.output, json, mut offset, mut full_output)?
+                if state.exit_code.is_none() && has_pending_question(c, target) {
+                    let current_out: view str = if json { full_output } else { state.output }
                     if check_pending_question_exit(c, target, turn, current_out, json, machine)? {
                         return EXIT_REFUSED
                     }
                 }
-            }
-            if exit_code is .Some(code) {
-                let diag = c.snapshot().turns[idx].diagnostic.clone()
-                return finish_follow_exit(target, turn, label, diag, code, json, move full_output)?
-            }
-        } else if c.snapshot().revision >= turn {
-            let page = link.history(viz.core.client.page(target.thread, .Turn, turn.value, std.i64.MAX.to_u64(), true))?
-            let state = turn_state_from_page(page)?
-            offset = emit_turn_chunks(chunks.view_of(), state.output, json, mut offset, mut full_output)?
-            if state.exit_code.is_none() && has_pending_question(c, target) {
-                let current_out: view str = if json { full_output } else { state.output }
-                if check_pending_question_exit(c, target, turn, current_out, json, machine)? {
-                    return EXIT_REFUSED
+                if state.exit_code is .Some(code) {
+                    let out_mode: FollowExitOutput = if json { .Json } else { .PlainWithNewline }
+                    return finish_follow_exit(target, turn, state.label, state.diagnostic, code, out_mode, move full_output)?
                 }
+            } else if has_pending_question(c, target) && check_pending_question_exit(c, target, turn, "", json, machine)? {
+                return EXIT_REFUSED
             }
-            if state.exit_code is .Some(code) {
-                return finish_follow_exit(target, turn, state.label, state.diagnostic, code, json, move full_output)?
-            }
-        } else if has_pending_question(c, target) && check_pending_question_exit(c, target, turn, "", json, machine)? {
-            return EXIT_REFUSED
         }
         let _ = events.pump_into(mut link, mut c)?
     }
@@ -439,7 +576,7 @@ fn complete_submission(
                 if c.take_steering_resolution(qid) is .Some((outcome, note)) {
                     return write_steering_resolved(target, qid, outcome, note, json)?
                 }
-                if c.snapshot().sync_seq >= resolved.sync_seq {
+                if c.snapshot().incarnation != pre_inc || c.snapshot().sync_seq >= resolved.sync_seq {
                     match lookup_queue_state(c, qid) {
                         .Some((.Steering, _)) => {}
                         .Some((.Waiting, note)) => {
@@ -508,8 +645,16 @@ struct FollowOptions {
     json: bool
 }
 
-fn follow(key: str, move prompt: str, attachments: [PathArg], options: FollowOptions, mut link: viz.runtime.HttpClient, mut c: viz.core.client.Client, machine: Option<viz.core.MachineName> = .None) -> u8 needs { http.Tls, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, Exit, viz.runtime.ClientFailure, std.sys.IoError } {
-    let t = c.locate(key)?
+fn follow(
+    thread: TargetRef,
+    move prompt: str,
+    attachments: [PathArg],
+    options: FollowOptions,
+    mut link: viz.runtime.HttpClient,
+    mut c: viz.core.client.Client,
+    machine: Option<viz.core.MachineName> = .None,
+) -> u8 needs { http.Tls, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, Exit, viz.runtime.ClientFailure, std.sys.IoError } {
+    let t = thread.resolve_thread(c)?
     let slots = ingest_attachments(attachments, mut link)?
     let cmd = match options.mode {
         .Steer => c.issue(.Send { thread: t.thread, prompt, attachments: slots })

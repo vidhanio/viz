@@ -49,11 +49,6 @@ priv fn val_err(text: str, expected: str, detail: str = "") -> cli.ValueError {
     cli.ValueError { text: text.clone(), expected: expected.clone(), detail: detail.clone() }
 }
 
-priv fn last_text(move texts: Vec<str>, expected: str) -> str fails { cli.ValueError } {
-    if texts.is_empty() { fail cli.ValueError { text: "", expected: expected.clone(), detail: "" } }
-    texts[texts.len() - 1].clone()
-}
-
 priv fn parse_unsigned(text: str, expected: str) -> u64 fails { cli.ValueError } {
     std.num.parse_u64(text) catch {
         std.Malformed { .. } => fail val_err(text, expected)
@@ -75,7 +70,9 @@ pub fn PositiveId.parse(text: str) -> PositiveId fails { cli.ValueError } {
 
 impl cli.Value for PositiveId {
     fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { PositiveId.parse(last_text(move texts, "a positive integer (1..=i64::MAX)")?)? }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        viz.core.parse_cli_value(move texts, "a positive integer (1..=i64::MAX)") { t => (try PositiveId.parse(t)).ok() }?
+    }
     fn choices() -> Vec<str> { [] }
 }
 
@@ -92,7 +89,9 @@ pub fn CursorArg.parse(text: str) -> CursorArg fails { cli.ValueError } {
 
 impl cli.Value for CursorArg {
     fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { CursorArg.parse(last_text(move texts, "a non-negative cursor (0..=i64::MAX)")?)? }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        viz.core.parse_cli_value(move texts, "a non-negative cursor (0..=i64::MAX)") { t => (try CursorArg.parse(t)).ok() }?
+    }
     fn choices() -> Vec<str> { [] }
 }
 
@@ -109,7 +108,9 @@ pub fn PageLimit.parse(text: str) -> PageLimit fails { cli.ValueError } {
 
 impl cli.Value for PageLimit {
     fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { PageLimit.parse(last_text(move texts, "a positive integer (> 0)")?)? }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        viz.core.parse_cli_value(move texts, "a positive integer (> 0)") { t => (try PageLimit.parse(t)).ok() }?
+    }
     fn choices() -> Vec<str> { [] }
 }
 
@@ -138,9 +139,27 @@ pub fn TargetRef.as_key(t: TargetRef) -> str {
     match t { .Id(n) => "$n", .Name(name) => name.clone() }
 }
 
+/// Resolves `t` to a thread target, preserving `.Id(n)` vs `.Name(s)` so numeric titles never shadow IDs.
+pub fn TargetRef.resolve_thread(t: TargetRef, c: viz.core.client.Client) -> viz.core.Target fails { NotFound } {
+    match t {
+        .Id(n) => c.locate_id(n)?
+        .Name(name) => c.locate_name(name)?
+    }
+}
+
+/// Resolves `t` to a project ID, preserving `.Id(n)` vs `.Name(s)`.
+pub fn TargetRef.resolve_project(t: TargetRef, c: viz.core.client.Client) -> viz.core.Project fails { NotFound } {
+    match t {
+        .Id(n) => c.locate_project_id(n)?
+        .Name(name) => c.locate_project_name(name)?
+    }
+}
+
 impl cli.Value for TargetRef {
     fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { TargetRef.parse(last_text(move texts, "a positive ID or non-empty name")?)? }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        viz.core.parse_cli_value(move texts, "a positive ID or non-empty name") { t => (try TargetRef.parse(t)).ok() }?
+    }
     fn choices() -> Vec<str> { [] }
 }
 
@@ -149,13 +168,15 @@ impl cli.Value for TargetRef {
 pub struct ConfirmKey { pub value: str }
 
 pub fn ConfirmKey.parse(text: str) -> ConfirmKey fails { cli.ValueError } {
-    if text.is_empty() { fail cli.ValueError { text: "", expected: "a non-empty confirmation key", detail: "" } }
+    if text.is_empty() { fail val_err("", "a non-empty confirmation key") }
     ConfirmKey { value: text.clone() }
 }
 
 impl cli.Value for ConfirmKey {
     fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { ConfirmKey.parse(last_text(move texts, "a non-empty confirmation key")?)? }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        viz.core.parse_cli_value(move texts, "a non-empty confirmation key") { t => (try ConfirmKey.parse(t)).ok() }?
+    }
     fn choices() -> Vec<str> { [] }
 }
 
@@ -170,7 +191,9 @@ pub fn PathArg.parse(text: str) -> PathArg fails { cli.ValueError } {
 
 impl cli.Value for PathArg {
     fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { PathArg.parse(last_text(move texts, "a non-empty path")?)? }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        viz.core.parse_cli_value(move texts, "a non-empty path") { t => (try PathArg.parse(t)).ok() }?
+    }
     fn choices() -> Vec<str> { [] }
 }
 
@@ -187,7 +210,9 @@ pub fn AbsPathArg.parse(text: str) -> AbsPathArg fails { cli.ValueError } {
 
 impl cli.Value for AbsPathArg {
     fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { AbsPathArg.parse(last_text(move texts, "an absolute directory path")?)? }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        viz.core.parse_cli_value(move texts, "an absolute directory path") { t => (try AbsPathArg.parse(t)).ok() }?
+    }
     fn choices() -> Vec<str> { [] }
 }
 
@@ -203,7 +228,9 @@ pub fn NonBlankArg.parse(text: str) -> NonBlankArg fails { cli.ValueError } {
 
 impl cli.Value for NonBlankArg {
     fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { NonBlankArg.parse(last_text(move texts, "a non-empty value")?)? }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        viz.core.parse_cli_value(move texts, "a non-empty value") { t => (try NonBlankArg.parse(t)).ok() }?
+    }
     fn choices() -> Vec<str> { [] }
 }
 
@@ -221,7 +248,9 @@ pub fn FieldArg.parse(text: str) -> FieldArg fails { cli.ValueError } {
 
 impl cli.Value for FieldArg {
     fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { FieldArg.parse(last_text(move texts, "KEY=VALUE")?)? }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        viz.core.parse_cli_value(move texts, "KEY=VALUE") { t => (try FieldArg.parse(t)).ok() }?
+    }
     fn choices() -> Vec<str> { [] }
 }
 
@@ -238,7 +267,9 @@ pub fn DurationArg.parse(text: str) -> DurationArg fails { cli.ValueError } {
 
 impl cli.Value for DurationArg {
     fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { DurationArg.parse(last_text(move texts, "a positive duration (e.g. 30s, 5m, 2h, 1d)")?)? }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        viz.core.parse_cli_value(move texts, "a positive duration (e.g. 30s, 5m, 2h, 1d)") { t => (try DurationArg.parse(t)).ok() }?
+    }
     fn choices() -> Vec<str> { [] }
 }
 
@@ -257,6 +288,8 @@ pub fn UnbindTarget.parse(text: str) -> UnbindTarget fails { cli.ValueError } {
 
 impl cli.Value for UnbindTarget {
     fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { UnbindTarget.parse(last_text(move texts, "a platform kind or 'all'")?)? }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        viz.core.parse_cli_value(move texts, "a platform kind or 'all'") { t => (try UnbindTarget.parse(t)).ok() }?
+    }
     fn choices() -> Vec<str> { [] }
 }

@@ -1,5 +1,7 @@
-/// `viz mcp [--thread <id>]` — newline-delimited JSON-RPC stdio bridge forwarding verbatim
-/// to the daemon's canonical Streamable HTTP `/mcp` endpoint over `HttpClient`.
+/// `viz mcp [--thread <id>]` — hardened newline-delimited JSON-RPC stdio bridge forwarding
+/// to the daemon's canonical Streamable HTTP `/mcp` endpoint over `HttpClient`, supporting
+/// concurrent in-flight `notifications/cancelled` abortion, NDJSON sanitization, stale-session
+/// 404 recovery, and strict JSON-RPC error wrapping.
 namespace viz
 
 priv const MCP_DELETE_TIMEOUT_NS: u64 = 2_000_000_000u64
@@ -10,6 +12,7 @@ priv struct FrameMeta {
     priv method: Option<str> = .None
     priv mcp_name: Option<str> = .None
     priv meta_protocol_version: Option<str> = .None
+    priv cancel_request_id: Option<str> = .None
     priv has_id: bool = false
     priv id_raw: str = "null"
 }
@@ -37,6 +40,14 @@ priv fn extract_frame_meta(line: [u8]) -> FrameMeta {
                 if (try params.opt_str("uri")) is .Ok(.Some(u)) {
                     meta.mcp_name = .Some(u)
                 }
+            } else if m == "notifications/cancelled" {
+                if (try params.opt_field("requestId")) is .Ok(.Some(req_id_cur)) {
+                    if (try req_id_cur.raw()) is .Ok(raw_rid) {
+                        if (try std.text.from_utf8_slice(raw_rid)) is .Ok(rid_str) {
+                            meta.cancel_request_id = .Some(rid_str)
+                        }
+                    }
+                }
             }
             if (try params.opt_field("_meta")) is .Ok(.Some(mobj)) && (try mobj.kind()) == .Ok(.Object) {
                 if (try mobj.opt_str("io.modelcontextprotocol/protocolVersion")) is .Ok(.Some(v)) && !v.is_empty() {
@@ -57,6 +68,41 @@ priv fn extract_result_protocol_version(line: [u8]) -> Option<str> {
         .Ok(.Some(v)) if !v.is_empty() => .Some(v)
         _ => .None
     }
+}
+
+priv fn is_jsonrpc_object(bytes: [u8]) -> bool {
+    let cur = std.json.Cursor.new(bytes)
+    if (try cur.kind()) != .Ok(.Object) { return false }
+    (try cur.opt_str("jsonrpc")) == .Ok(.Some("2.0"))
+}
+
+priv fn is_jsonrpc_reply(bytes: [u8], expected_id_raw: str) -> bool {
+    let cur = std.json.Cursor.new(bytes)
+    if (try cur.kind()) != .Ok(.Object) { return false }
+    let has_res = (try cur.opt_field("result")) is .Ok(.Some(_))
+    let has_err = (try cur.opt_field("error")) is .Ok(.Some(_))
+    if !has_res && !has_err { return false }
+    if (try cur.opt_field("id")) is .Ok(.Some(id_cur)) {
+        if (try id_cur.raw()) is .Ok(raw_id) {
+            if (try std.text.from_utf8_slice(raw_id)) is .Ok(id_str) {
+                return id_str.trim() == expected_id_raw.trim()
+            }
+        }
+    }
+    false
+}
+
+priv fn format_non_jsonrpc_http_error(status: u16, body_text: str) -> str {
+    if (try std.json.decode<viz.runtime.ApiErrorBody>(body_text)) is .Ok(err_body) {
+        if !err_body.message.is_empty() {
+            return "HTTP $status (${err_body.code}): ${err_body.message}"
+        }
+        return "HTTP $status (${err_body.code})"
+    }
+    if body_text.is_empty() {
+        return "viz MCP endpoint returned HTTP $status"
+    }
+    "viz MCP endpoint returned HTTP $status: $body_text"
 }
 
 priv fn encode_routing_header_value(value: str) -> str {
@@ -80,10 +126,16 @@ priv fn is_event_stream_content_type(ct: str) -> bool {
     std.text.ascii_lower_str(ct).contains("text/event-stream")
 }
 
+/// Writes one sanitized NDJSON line to stdout, stripping any embedded `\r`/`\n` bytes so
+/// every stdout write is strictly a single newline-delimited JSON-RPC frame.
 priv fn write_stdout_line(line: [u8], mut out_buf: std.bytes.Bytes) -> bool needs { std.sys.Stdio } {
     out_buf.clear()
     out_buf.reserve(line.len() + 1u64)
-    out_buf.push_bytes(line)
+    for b in line {
+        if b != '\n' && b != '\r' {
+            out_buf.push_byte(b)
+        }
+    }
     out_buf.push_byte('\n')
     std.sys.Stdio.write_out_no_sigpipe(out_buf.view_of()) catch {
         std.sys.IoError { .. } => return false
@@ -96,55 +148,185 @@ priv fn write_bridge_rpc_error(id_raw: str, code: i32, message: str, mut out_buf
     write_stdout_line(std.bytes.of_str(payload).view_of(), mut out_buf)
 }
 
-priv struct McpBridgeState {
+priv linear struct InFlightCancel {
+    priv id_raw: str
+    priv cancel: std.tasks.CancelSource
+}
+
+priv linear struct McpBridgeInner {
     priv thread: Option<PositiveId>
     priv session_id: Option<str> = .None
     priv protocol_version: Option<str> = .None
+    priv broken_pipe: bool = false
     priv out_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv in_flight: Vec<InFlightCancel>
 }
 
-priv fn McpBridgeState.forward_line(
-    mut st: McpBridgeState,
-    mut link: viz.runtime.HttpClient,
-    line: [u8],
-) -> bool needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Stdio } {
-    let meta = extract_frame_meta(line)
-    if meta.method == .Some("initialize") {
-        st.session_id = .None
-        st.protocol_version = .None
-    }
-    let headers: Vec<(str, str)> = [
-        ("Content-Type", "application/json"),
-        ("Accept", "application/json, text/event-stream"),
-    ]
-    if st.thread is .Some(tid) {
-        headers.push(("X-Viz-Thread", "${tid.value}"))
-    }
-    if st.session_id is .Some(sid) {
-        headers.push(("Mcp-Session-Id", sid.clone()))
-    }
-    let eff_ver: Option<str> = match meta.meta_protocol_version {
-        .Some(mv) => .Some(mv.clone())
-        .None => st.protocol_version.clone()
-    }
-    if eff_ver is .Some(v) {
-        headers.push(("MCP-Protocol-Version", v))
-    }
-    if meta.meta_protocol_version.is_some() {
-        if meta.method is .Some(m) {
-            headers.push(("Mcp-Method", m.clone()))
-        }
-        if meta.mcp_name is .Some(n) {
-            headers.push(("Mcp-Name", encode_routing_header_value(n)))
-        }
-    }
+priv struct McpBridgeShared {
+    priv inner: std.sync.Shared<std.sync.Mutex<McpBridgeInner>>
+}
 
-    let body = line.to_vec()
-    let stream = match (try link.open_mcp_request(.Post, headers.view_of(), .Some(move body))) {
+priv fn McpBridgeShared.new(thread: Option<PositiveId>) -> McpBridgeShared {
+    McpBridgeShared {
+        inner: std.sync.Shared.new_mutex(McpBridgeInner {
+            thread,
+            in_flight: Vec.new_linear<InFlightCancel>(),
+        }),
+    }
+}
+
+priv fn McpBridgeShared.share(b: McpBridgeShared) -> McpBridgeShared {
+    McpBridgeShared { inner: std.sync.Shared.share(b.inner) }
+}
+
+priv fn McpBridgeShared.release(move b: McpBridgeShared) {
+    let McpBridgeShared { inner } = move b
+    std.sync.Shared.release_mutex_with(move inner) { move st =>
+        let McpBridgeInner { in_flight, .. } = move st
+        std.Vec.drain_with(move in_flight) { move entry =>
+            let InFlightCancel { cancel, .. } = move entry
+            cancel.cancel()
+            cancel.close()
+        }
+    }
+}
+
+priv fn McpBridgeShared.register_in_flight(b: McpBridgeShared, id_raw: str, move cancel: std.tasks.CancelSource) {
+    b.inner.with_mutex { mut st =>
+        st.in_flight.push_linear(InFlightCancel { id_raw: id_raw.clone(), cancel: move cancel })
+    }
+}
+
+priv fn McpBridgeShared.unregister_in_flight(b: McpBridgeShared, id_raw: str) {
+    let removed: Option<std.tasks.CancelSource> = b.inner.with_mutex { mut st =>
+        let i: u64 = 0u64
+        while i < st.in_flight.len_linear() {
+            if st.in_flight[i].id_raw == id_raw {
+                if (try st.in_flight.swap_remove(i)) is .Ok(entry) {
+                    let InFlightCancel { cancel, .. } = move entry
+                    return .Some(move cancel)
+                }
+                return .None
+            }
+            i += 1u64
+        }
+        .None
+    }
+    if move removed is .Some(c) { c.close() }
+}
+
+priv fn McpBridgeShared.cancel_request(b: McpBridgeShared, id_raw: str) {
+    b.inner.with_mutex { st =>
+        for i in 0u64..st.in_flight.len_linear() {
+            if st.in_flight[i].id_raw == id_raw {
+                st.in_flight[i].cancel.cancel()
+            }
+        }
+    }
+}
+
+priv fn McpBridgeShared.cancel_all(b: McpBridgeShared) {
+    b.inner.with_mutex { st =>
+        for i in 0u64..st.in_flight.len_linear() {
+            st.in_flight[i].cancel.cancel()
+        }
+    }
+}
+
+priv fn McpBridgeShared.is_broken_pipe(b: McpBridgeShared) -> bool {
+    b.inner.with_mutex { st => st.broken_pipe }
+}
+
+priv fn McpBridgeShared.write_line(b: McpBridgeShared, bytes: [u8]) -> bool needs { std.sys.Stdio } {
+    b.inner.with_mutex { mut st =>
+        if st.broken_pipe { return false }
+        if !write_stdout_line(bytes, mut st.out_buf) {
+            st.broken_pipe = true
+            return false
+        }
+        true
+    }
+}
+
+priv fn McpBridgeShared.write_rpc_error(b: McpBridgeShared, id_raw: str, code: i32, message: str) -> bool needs { std.sys.Stdio } {
+    b.inner.with_mutex { mut st =>
+        if st.broken_pipe { return false }
+        if !write_bridge_rpc_error(id_raw, code, message, mut st.out_buf) {
+            st.broken_pipe = true
+            return false
+        }
+        true
+    }
+}
+
+priv fn McpBridgeShared.build_headers(b: McpBridgeShared, meta: FrameMeta) -> Vec<(str, str)> {
+    b.inner.with_mutex { mut st =>
+        if meta.method == .Some("initialize") {
+            st.session_id = .None
+            st.protocol_version = .None
+        }
+        let headers: Vec<(str, str)> = [
+            ("Content-Type", "application/json"),
+            ("Accept", "application/json, text/event-stream"),
+        ]
+        if st.thread is .Some(tid) {
+            headers.push(("X-Viz-Thread", "${tid.value}"))
+        }
+        if st.session_id is .Some(sid) {
+            headers.push(("Mcp-Session-Id", sid.clone()))
+        }
+        let eff_ver: Option<str> = match meta.meta_protocol_version {
+            .Some(mv) => .Some(mv.clone())
+            .None => st.protocol_version.clone()
+        }
+        if eff_ver is .Some(v) {
+            headers.push(("MCP-Protocol-Version", v))
+        }
+        if meta.meta_protocol_version.is_some() {
+            if meta.method is .Some(m) {
+                headers.push(("Mcp-Method", encode_routing_header_value(m)))
+            }
+            if meta.mcp_name is .Some(n) {
+                headers.push(("Mcp-Name", encode_routing_header_value(n)))
+            }
+        }
+        headers
+    }
+}
+
+priv fn McpBridgeShared.update_session(b: McpBridgeShared, status: u16, new_sid: Option<str>) {
+    b.inner.with_mutex { mut st =>
+        if status == 404u16 {
+            st.session_id = .None
+        } else if new_sid is .Some(sid) && !sid.trim().is_empty() {
+            st.session_id = .Some(sid.trim().clone())
+        }
+    }
+}
+
+priv fn McpBridgeShared.record_protocol_version(b: McpBridgeShared, bytes: [u8]) {
+    if extract_result_protocol_version(bytes) is .Some(ver) {
+        b.inner.with_mutex { mut st => st.protocol_version = .Some(ver) }
+    }
+}
+
+priv fn forward_mcp_frame(
+    bridge: McpBridgeShared,
+    sock_path: str,
+    meta: FrameMeta,
+    move body: Vec<u8>,
+    cancel: std.tasks.CancelToken,
+) -> bool needs { http.Tls, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let headers = bridge.build_headers(meta)
+    let link = viz.runtime.HttpClient.open_unix(sock_path)
+    defer viz.runtime.HttpClient.close(move link)
+
+    let stream = match (try link.open_mcp_request_with_cancel(.Post, headers.view_of(), .Some(move body), cancel)) {
         .Ok(s) => move s
         .Err(err) => {
+            if cancel.is_cancelled() { return true }
             if meta.has_id {
-                return write_bridge_rpc_error(meta.id_raw, -32603i32, "viz MCP bridge failed: ${std.text.show(err)}", mut st.out_buf)
+                return bridge.write_rpc_error(meta.id_raw, -32603i32, "viz MCP bridge failed: ${std.text.show(err)}")
             }
             return true
         }
@@ -152,13 +334,13 @@ priv fn McpBridgeState.forward_line(
     defer http.HttpStream.close(move stream)
 
     let status = stream.status()
-    if stream.header("Mcp-Session-Id") is .Some(new_sid) && !new_sid.trim().is_empty() {
-        st.session_id = .Some(new_sid.trim().clone())
-    }
+    bridge.update_session(status, stream.header("Mcp-Session-Id"))
     let ct = stream.header("Content-Type") ?? ""
 
     if status == 202u16 || status == 204u16 {
-        let _drain = stream.read_all_bytes() catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => [] }
+        let _drain = stream.read_all_bytes_with_cancel(cancel) catch {
+            http.ClientError.Request { .. } | http.ClientError.Response { .. } => []
+        }
         return true
     }
 
@@ -167,20 +349,21 @@ priv fn McpBridgeState.forward_line(
             .Ok(d) => d
             .Err(_) => {
                 if meta.has_id {
-                    return write_bridge_rpc_error(meta.id_raw, -32603i32, "failed to initialize SSE decoder", mut st.out_buf)
+                    return bridge.write_rpc_error(meta.id_raw, -32603i32, "failed to initialize SSE decoder")
                 }
                 return true
             }
         }
+        let replied = false
         loop {
-            match (try stream.next_chunk()) {
+            match (try stream.next_chunk_with_cancel(cancel)) {
                 .Ok(.Some(chunk)) => {
                     if chunk.is_empty() { continue }
                     let events = match (try decoder.feed(chunk.view_of())) {
                         .Ok(evs) => evs
                         .Err(err) => {
-                            if meta.has_id {
-                                return write_bridge_rpc_error(meta.id_raw, -32603i32, "SSE decode error: ${err.message}", mut st.out_buf)
+                            if meta.has_id && !replied && !cancel.is_cancelled() {
+                                return bridge.write_rpc_error(meta.id_raw, -32603i32, "SSE decode error: ${err.message}")
                             }
                             return true
                         }
@@ -188,18 +371,25 @@ priv fn McpBridgeState.forward_line(
                     for ev in move events {
                         let data = ev.data.trim()
                         if data.is_empty() { continue }
-                        if extract_result_protocol_version(std.bytes.of_str(data).view_of()) is .Some(ver) {
-                            st.protocol_version = .Some(ver)
+                        let data_bytes = std.bytes.of_str(data)
+                        bridge.record_protocol_version(data_bytes.view_of())
+                        if meta.has_id && is_jsonrpc_reply(data_bytes.view_of(), meta.id_raw) {
+                            replied = true
                         }
-                        if !write_stdout_line(std.bytes.of_str(data).view_of(), mut st.out_buf) {
+                        if !bridge.write_line(data_bytes.view_of()) {
                             return false
                         }
                     }
                 }
-                .Ok(.None) => break
+                .Ok(.None) => {
+                    if meta.has_id && !replied && !cancel.is_cancelled() {
+                        return bridge.write_rpc_error(meta.id_raw, -32603i32, "SSE stream ended without a JSON-RPC reply")
+                    }
+                    break
+                }
                 .Err(err) => {
-                    if meta.has_id {
-                        return write_bridge_rpc_error(meta.id_raw, -32603i32, "SSE stream error: ${std.text.show(err)}", mut st.out_buf)
+                    if meta.has_id && !replied && !cancel.is_cancelled() {
+                        return bridge.write_rpc_error(meta.id_raw, -32603i32, "SSE stream error: ${std.text.show(err)}")
                     }
                     break
                 }
@@ -208,18 +398,19 @@ priv fn McpBridgeState.forward_line(
         return true
     }
 
-    let raw_bytes = match (try stream.read_all_bytes()) {
+    let raw_bytes = match (try stream.read_all_bytes_with_cancel(cancel)) {
         .Ok(b) => move b
         .Err(err) => {
+            if cancel.is_cancelled() { return true }
             if meta.has_id {
-                return write_bridge_rpc_error(meta.id_raw, -32603i32, "HTTP response read failed: ${std.text.show(err)}", mut st.out_buf)
+                return bridge.write_rpc_error(meta.id_raw, -32603i32, "HTTP response read failed: ${std.text.show(err)}")
             }
             return true
         }
     }
     if raw_bytes.is_empty() {
         if (status < 200u16 || status >= 300u16) && meta.has_id {
-            return write_bridge_rpc_error(meta.id_raw, -32603i32, "viz MCP endpoint returned HTTP $status", mut st.out_buf)
+            return bridge.write_rpc_error(meta.id_raw, -32603i32, "viz MCP endpoint returned HTTP $status")
         }
         return true
     }
@@ -227,45 +418,128 @@ priv fn McpBridgeState.forward_line(
         .Ok(t) => t
         .Err(_) => {
             if meta.has_id {
-                return write_bridge_rpc_error(meta.id_raw, -32603i32, "viz MCP endpoint returned non-UTF-8 response", mut st.out_buf)
+                return bridge.write_rpc_error(meta.id_raw, -32603i32, "viz MCP endpoint returned non-UTF-8 response")
             }
             return true
         }
     }
     let trimmed = text.trim()
-    if trimmed.is_empty() { return true }
-    let trimmed_bytes = std.bytes.of_str(trimmed)
-    if extract_result_protocol_version(trimmed_bytes.view_of()) is .Some(ver) {
-        st.protocol_version = .Some(ver)
+    if trimmed.is_empty() {
+        if (status < 200u16 || status >= 300u16) && meta.has_id {
+            return bridge.write_rpc_error(meta.id_raw, -32603i32, "viz MCP endpoint returned HTTP $status")
+        }
+        return true
     }
-    write_stdout_line(trimmed_bytes.view_of(), mut st.out_buf)
+    let trimmed_bytes = std.bytes.of_str(trimmed)
+    if (status < 200u16 || status >= 300u16) && !is_jsonrpc_object(trimmed_bytes.view_of()) {
+        if meta.has_id {
+            return bridge.write_rpc_error(meta.id_raw, -32603i32, format_non_jsonrpc_http_error(status, trimmed))
+        }
+        return true
+    }
+    bridge.record_protocol_version(trimmed_bytes.view_of())
+    bridge.write_line(trimmed_bytes.view_of())
 }
 
-priv fn McpBridgeState.best_effort_delete(
-    st: McpBridgeState,
-    mut link: viz.runtime.HttpClient,
-) needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
-    let .Some(sid) = st.session_id else { return }
-    let headers: Vec<(str, str)> = [("Mcp-Session-Id", sid.clone())]
-    if st.thread is .Some(tid) {
-        headers.push(("X-Viz-Thread", "${tid.value}"))
+priv fn best_effort_delete(
+    bridge: McpBridgeShared,
+    sock_path: str,
+) needs { http.Tls, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Process } {
+    let hdr_opt: Option<Vec<(str, str)>> = bridge.inner.with_mutex { st =>
+        let .Some(sid) = st.session_id else { return .None }
+        let headers: Vec<(str, str)> = [("Mcp-Session-Id", sid.clone())]
+        if st.thread is .Some(tid) {
+            headers.push(("X-Viz-Thread", "${tid.value}"))
+        }
+        if st.protocol_version is .Some(v) {
+            headers.push(("MCP-Protocol-Version", v.clone()))
+        }
+        .Some(headers)
     }
-    if st.protocol_version is .Some(v) {
-        headers.push(("MCP-Protocol-Version", v.clone()))
-    }
+    let .Some(headers) = hdr_opt else { return }
+    let link = viz.runtime.HttpClient.open_unix(sock_path)
+    defer viz.runtime.HttpClient.close(move link)
     if (try link.open_mcp_request(.Delete, headers.view_of(), .None, MCP_DELETE_TIMEOUT_NS)) is .Ok(stream) {
         let _drain = stream.read_all_bytes() catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => [] }
         http.HttpStream.close(move stream)
     }
 }
 
-/// Runs the `viz mcp [--thread <id>]` stdio bridge against `link`.
+priv struct DispatchedMcpFrame {
+    priv meta: FrameMeta
+    priv body: Vec<u8>
+}
+
+priv fn reap_finished_mcp_tasks(mut tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>) needs { std.tasks.Tasks } {
+    let i: u64 = 0u64
+    while i < tasks.len_linear() {
+        if std.tasks.Task.is_finished(tasks[i]) {
+            if (try tasks.swap_remove(i)) is .Ok(done) {
+                std.tasks.Task.join_ok(move done)
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn run_mcp_forked_frame(
+    move bridge: McpBridgeShared,
+    sock_path: str,
+    dispatch: std.sync.Channel<DispatchedMcpFrame>,
+) needs { http.Tls, std.tasks.Tasks, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Process, std.sys.Stdio } {
+    defer bridge.release()
+    if (try dispatch.recv()) is .Ok(frame) {
+        let csrc = std.tasks.CancelSource.new()
+        let tok = csrc.token()
+        let tracked_id: Option<str> = if frame.meta.has_id {
+            let id_copy = frame.meta.id_raw.clone()
+            bridge.register_in_flight(id_copy, csrc.share())
+            .Some(id_copy)
+        } else {
+            .None
+        }
+        let ok = forward_mcp_frame(bridge, sock_path, frame.meta, move frame.body, tok)
+        if tracked_id is .Some(id_str) {
+            bridge.unregister_in_flight(id_str)
+        }
+        csrc.close()
+        if !ok { bridge.cancel_all() }
+    }
+}
+
+priv enum StdioLineAction {
+    Done(bool)
+    Spawn(DispatchedMcpFrame)
+}
+
+priv fn classify_mcp_stdio_line(
+    line: [u8],
+    bridge: McpBridgeShared,
+    sock_path: str,
+) -> StdioLineAction needs { http.Tls, std.tasks.Tasks, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Process, std.sys.Stdio } {
+    let meta = extract_frame_meta(line)
+    if meta.method == .Some("notifications/cancelled") {
+        if meta.cancel_request_id is .Some(rid) {
+            bridge.cancel_request(rid)
+        }
+    }
+    // Run `initialize` and `notifications/initialized` synchronously so session/protocol
+    // state is established before concurrent requests are dispatched.
+    if meta.method == .Some("initialize") || meta.method == .Some("notifications/initialized") {
+        let csrc = std.tasks.CancelSource.new()
+        defer csrc.close()
+        return .Done(forward_mcp_frame(bridge, sock_path, meta, line.to_vec(), csrc.token()))
+    }
+    .Spawn(DispatchedMcpFrame { meta, body: line.to_vec() })
+}
+
+/// Runs the `viz mcp [--thread <id>]` stdio bridge against the local Unix socket at `sock_path`.
 /// Never writes to stderr unless a fatal startup configuration error occurs.
 fn run_mcp_stdio_bridge(
     thread: Option<PositiveId>,
-    move link: viz.runtime.HttpClient,
-) -> u8 needs { http.Tls, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Process, std.sys.Stdio } {
-    defer viz.runtime.HttpClient.close(move link)
+    sock_path: str,
+) -> u8 needs { http.Tls, std.tasks.Tasks, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Process, std.sys.Stdio } {
     let framer = match (try mcp.LineFramer.new(mcp.DEFAULT_MAX_MESSAGE_BYTES)) {
         .Ok(f) => f
         .Err(err) => {
@@ -273,53 +547,80 @@ fn run_mcp_stdio_bridge(
             return EXIT_FAILURE
         }
     }
-    let state = McpBridgeState { thread }
+    let bridge = McpBridgeShared.new(thread)
+    defer bridge.release()
+    let dispatch = std.sync.Channel.unbounded<DispatchedMcpFrame>()
+    defer std.sync.Channel.close_drain(move dispatch) { move _ => {} }
+
     let read_buf = std.bytes.Bytes.new()
     let read_pos: u64 = 0u64
     let line_buf = std.bytes.Bytes.new()
-    let broken_pipe = false
 
-    loop {
-        while read_pos < read_buf.len() {
-            let step = framer.feed(read_buf.view_range(read_pos, read_buf.len()), mut line_buf)
-            match step {
-                .Line(consumed) => {
-                    read_pos += consumed
-                    if !state.forward_line(mut link, line_buf.view_of()) {
-                        broken_pipe = true
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        loop {
+            reap_finished_mcp_tasks(mut tasks)
+            while read_pos < read_buf.len() {
+                let step = framer.feed(read_buf.view_range(read_pos, read_buf.len()), mut line_buf)
+                match step {
+                    .Line(consumed) => {
+                        read_pos += consumed
+                        match classify_mcp_stdio_line(line_buf.view_of(), bridge, sock_path) {
+                            .Done(ok) => if !ok { bridge.cancel_all(); break }
+                            .Spawn(frame) => if dispatch.try_send(move frame) is .Ok(_) {
+                                tasks.push_linear(fork {
+                                    let b = bridge.share()
+                                    run_mcp_forked_frame(move b, sock_path, dispatch)
+                                })
+                            }
+                        }
+                        if bridge.is_broken_pipe() {
+                            bridge.cancel_all()
+                            break
+                        }
+                    }
+                    .TooLong(consumed) => {
+                        read_pos += consumed
+                        if !bridge.write_rpc_error("null", -32600i32, "message exceeds max_message_bytes") {
+                            bridge.cancel_all()
+                            break
+                        }
+                    }
+                    .NeedMore => {
+                        read_pos = read_buf.len()
                         break
                     }
                 }
-                .TooLong(consumed) => {
-                    read_pos += consumed
-                    if !write_bridge_rpc_error("null", -32600i32, "message exceeds max_message_bytes", mut state.out_buf) {
-                        broken_pipe = true
-                        break
-                    }
-                }
-                .NeedMore => {
-                    read_pos = read_buf.len()
-                    break
-                }
             }
-        }
-        if broken_pipe { break }
-        read_buf.clear()
-        read_pos = 0u64
+            if bridge.is_broken_pipe() { break }
+            read_buf.clear()
+            read_pos = 0u64
 
-        let n = std.sys.Stdio.read_in_max(mut read_buf, mcp.stdio.DEFAULT_READ_CHUNK_BYTES) catch {
-            std.sys.IoError { .. } => break
-        }
-        if n == 0u64 {
-            match framer.finish_into(mut line_buf) {
-                .Line => { let _ = state.forward_line(mut link, line_buf.view_of()) }
-                .TooLong => { let _ = write_bridge_rpc_error("null", -32600i32, "message exceeds max_message_bytes", mut state.out_buf) }
-                .Empty => {}
+            let n = std.sys.Stdio.read_in_max(mut read_buf, mcp.stdio.DEFAULT_READ_CHUNK_BYTES) catch {
+                std.sys.IoError { .. } => break
             }
-            break
+            if n == 0u64 {
+                match framer.finish_into(mut line_buf) {
+                    .Line => match classify_mcp_stdio_line(line_buf.view_of(), bridge, sock_path) {
+                        .Done(_) => {}
+                        .Spawn(frame) => if dispatch.try_send(move frame) is .Ok(_) {
+                            tasks.push_linear(fork {
+                                let b = bridge.share()
+                                run_mcp_forked_frame(move b, sock_path, dispatch)
+                            })
+                        }
+                    }
+                    .TooLong => { let _ = bridge.write_rpc_error("null", -32600i32, "message exceeds max_message_bytes") }
+                    .Empty => {}
+                }
+                break
+            }
         }
+
+        std.sync.Channel.close(dispatch)
+        std.Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
     }
 
-    state.best_effort_delete(mut link)
+    best_effort_delete(bridge, sock_path)
     EXIT_OK
 }

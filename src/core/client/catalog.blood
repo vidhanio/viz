@@ -53,12 +53,21 @@ pub fn Client.remove(mut c: Client, target: viz.core.CatalogTarget) -> viz.core.
     c.issue(.Delete { target, seen: c.view.revision })
 }
 
-// Resolve once against an observed catalog, then address the stable thread identity.
-// Include archived conversations in the ambiguity check.
-pub fn Client.locate(c: Client, key: str) -> viz.core.Target fails { NotFound } {
+// Resolve a thread strictly by its numeric ID.
+pub fn Client.locate_id(c: Client, id: u64) -> viz.core.Target fails { NotFound } {
+    for t in c.view.catalog.threads {
+        if t.target.thread.value == id {
+            return t.target
+        }
+    }
+    fail NotFound {}
+}
+
+// Resolve a thread strictly by unique exact title (including archived conversations in the ambiguity check).
+pub fn Client.locate_name(c: Client, name: str) -> viz.core.Target fails { NotFound } {
     let found: Option<viz.core.Target> = .None
     for t in c.view.catalog.threads {
-        if key == "${t.target.thread.value}" || key == t.title {
+        if name == t.title {
             if found.is_some() { fail NotFound {} }
             found = .Some(t.target)
         }
@@ -67,11 +76,21 @@ pub fn Client.locate(c: Client, key: str) -> viz.core.Target fails { NotFound } 
     target
 }
 
-// Resolve a project by numeric ID or exact name against an observed catalog.
-pub fn Client.locate_project(c: Client, key: str) -> viz.core.Project fails { NotFound } {
+// Resolve a project strictly by its numeric ID.
+pub fn Client.locate_project_id(c: Client, id: u64) -> viz.core.Project fails { NotFound } {
+    for p in c.view.catalog.projects {
+        if p.id.value == id {
+            return p.id
+        }
+    }
+    fail NotFound {}
+}
+
+// Resolve a project strictly by unique exact name.
+pub fn Client.locate_project_name(c: Client, name: str) -> viz.core.Project fails { NotFound } {
     let found: Option<viz.core.Project> = .None
     for p in c.view.catalog.projects {
-        if key == "${p.id.value}" || key == p.name {
+        if name == p.name {
             if found.is_some() { fail NotFound {} }
             found = .Some(p.id)
         }

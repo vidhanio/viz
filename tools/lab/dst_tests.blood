@@ -3082,6 +3082,24 @@ priv fn dst_execute_op(
                     || wrk_txt.contains("\"crew_rules\"") {
                     return .Err(DstErr { kind: "mcp_catalog_isolation_failed", detail: "MCP role catalog mismatch" })
                 }
+                // Verify mutating alwaysLoad tools do NOT advertise readOnlyHint: true.
+                let parsed_ok: bool = try {
+                    let tools = std.json.Cursor.new(cap_txt).field("result")?.field("tools")?
+                    let ok = true
+                    while tools.next_elem()? is .Some(tool_cur) {
+                        let tname = tool_cur.field("name")?.as_str()?
+                        if tname is "message_user" | "set_status" {
+                            if tool_cur.opt_field("annotations")?.is_some() { ok = false }
+                            if tool_cur.field("_meta")?.field("anthropic/alwaysLoad")?.as_bool()? != true { ok = false }
+                        } else if tname is "read_thread" | "search_threads" | "list_threads" | "capabilities" {
+                            if tool_cur.field("annotations")?.field("readOnlyHint")?.as_bool()? != true { ok = false }
+                        }
+                    }
+                    ok
+                } catch { std.json.Bad { .. } => false }
+                if !parsed_ok {
+                    return .Err(DstErr { kind: "mcp_catalog_annotations_failed", detail: "MCP tool readOnlyHint/alwaysLoad annotation mismatch" })
+                }
                 for (tool, args) in [
                     ("message_user", r#"{"message":"illegal"}"#),
                     ("set_status", r#"{"status":"illegal"}"#),

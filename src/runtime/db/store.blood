@@ -920,9 +920,11 @@ priv fn resolve_tx_attachments(
 
 /// Atomically selects eligible unreferenced blobs (`created_at <= cutoff`) and deletes their
 /// metadata rows inside one SQLite write transaction so concurrent uploads/commands never race.
+/// Any digest in `pinned` (e.g. in-flight async MCP worktree attachments) is preserved.
 fn prune_eligible_unreferenced_blobs(
     retention_ns: u64,
     now: viz.core.Timestamp,
+    pinned: Set<viz.core.BlobDigest> = Set.new<viz.core.BlobDigest>(),
 ) -> Vec<viz.core.BlobDigest> needs { sql.Db } fails { sql.Error } {
     if now.value < retention_ns { return [] }
     let cutoff = now.value - retention_ns
@@ -939,6 +941,9 @@ ORDER BY b.digest ASC
         let deleted: Vec<viz.core.BlobDigest> = Vec.with_capacity(rows.len())
         for row in rows {
             let dv = row.digest
+            if (try viz.core.BlobDigest.parse(dv)) is .Ok(parsed_d) && pinned.contains(parsed_d) {
+                continue
+            }
             let n = tx.exec(sql"""
 DELETE FROM blobs
 WHERE digest=$dv

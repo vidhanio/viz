@@ -40,26 +40,19 @@ pub fn ServerOps.from_file(
     }
 }
 
-priv fn resolve_viz_bin_path() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn resolve_viz_bin_path() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if (try std.sys.Process.self_path()) is .Ok(exe) && !exe.is_empty() {
-        return exe
+        return .Some(exe)
     }
     if std.sys.Env.arg(0u64) is .Some(arg0) && !arg0.is_empty() {
         if (try std.sys.Fs.resolve(arg0)) is .Ok(resolved) && !resolved.is_empty() {
-            return resolved
+            return .Some(resolved)
         }
         if std.path.is_abs_in(.Posix, arg0) {
-            return std.path.normalize(arg0)
+            return .Some(std.path.normalize(arg0))
         }
     }
-    ""
-}
-
-priv fn mint_mcp_bearer_token() -> Option<std.Redacted<str>> needs { std.sys.Random } {
-    match (try std.sys.Random.bytes(32u64)) {
-        .Ok(raw) => .Some(std.Redacted.new(std.enc.hex_str(raw.view_of())))
-        .Err(_) => .None
-    }
+    .None
 }
 
 priv fn ServerOps.routing_env(ops: ServerOps) -> AcpRoutingEnv {
@@ -1281,6 +1274,8 @@ priv linear struct TickerCore {
 priv layer VizTicker(
     state: VizServerState,
     ticker_core: std.sync.Shared<std.sync.Mutex<TickerCore>>,
+    mcp_comp_rx: std.sync.Channel<McpAsyncCompletion>,
+    git_env: Vec<str>,
 ): http.Ticker needs { AcpTransport, http.SseHub, DiscordTransport, sql.Db, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
     fn on_tick(_now_ms: u64) -> http.TickAction {
         let now = std.sys.Clock.now()
@@ -1291,10 +1286,11 @@ priv layer VizTicker(
             let done_now = std.sys.Clock.now()
             ticker_core.with_mutex { mut tc => let _ = tc.ops.finish_watchdog(req, outcome, done_now) }
         }
+        let fallback_rollbacks = Vec.new_linear<UnadmittedWorktree>()
         let stop = state.inner.with_mutex { mut st =>
             ticker_core.with_mutex { mut tc =>
                 let step_res: Result<(), Error> = try {
-                    drain_mcp_completions(mut st, wall_now)
+                    drain_mcp_completions(mut st, mcp_comp_rx, mut fallback_rollbacks, wall_now)
                     let _ = st.rt.evict_idle(mut tc.pool, now, mut tc.ops, wall_now)?
                     let _ = st.rt.evict_wiped(mut tc.pool, mut tc.ops, wall_now)?
                     if !tc.pool.is_empty() {
@@ -1342,6 +1338,9 @@ priv layer VizTicker(
                     }
                 }
             }
+        }
+        std.Vec.drain_with(move fallback_rollbacks) { move tok =>
+            rollback_unadmitted_worktree(move tok, git_env.view_of())
         }
         publish_pending_events(state)
         if stop { .Stop } else { .Continue }
@@ -1426,8 +1425,17 @@ priv fn serve_loop(
         .None => .None
     }
 
-    // Bind automatic ephemeral loopback HTTP MCP listener (`127.0.0.1:0`) with per-boot 256-bit bearer token.
-    let mcp_loopback_token = mint_mcp_bearer_token()
+    // Fail-closed 256-bit CSPRNG key for automatic ephemeral loopback HTTP MCP listener (`127.0.0.1:0`).
+    let mcp_loopback_key = McpTokenKey.generate() catch {
+        err => {
+            unix_server.close()
+            if move tcp_pair is .Some((ts, th)) {
+                ts.close()
+                th.release()
+            }
+            fail err
+        }
+    }
     let mcp_loopback_cfg = http.ServerConfig {
         addr: http.LOOPBACK,
         port: 0u16,
@@ -1453,11 +1461,11 @@ priv fn serve_loop(
     let mcp_http_url = "http://127.0.0.1:${mcp_loopback_srv.port()}/mcp"
     let mcp_loopback_pair: Option<(http.BoundServer, http.ServerHandle)> = .Some((move mcp_loopback_srv, move mcp_loopback_h))
     let attach_cfg = McpAttachConfig {
-        http_url: mcp_http_url,
-        http_token: mcp_loopback_token.clone(),
+        http_url: .Some(mcp_http_url),
+        http_key: .Some(mcp_loopback_key.clone()),
         viz_bin_path: resolve_viz_bin_path(),
-        state_dir: ops.state_dir.clone(),
-        config_path: ops.config_path.clone(),
+        state_dir: if ops.state_dir.is_empty() { .None } else { .Some(ops.state_dir.clone()) },
+        config_path: if ops.config_path.is_empty() { .None } else { .Some(ops.config_path.clone()) },
     }
     ops.set_mcp_attach(move attach_cfg)
 
@@ -1478,39 +1486,15 @@ priv fn serve_loop(
         ops,
     })
 
-    let run_exit: ServeExit = provide { ProcessAcpTransport(acp_state), http.SseHub.MemoryWithKey(sse_key, sse_hub_cfg), VizWorkerHandler(worker_hub) } {
-        let worker_pool = http.WorkerPool.new(http.WorkerConfig {
-            offload: http.OffloadOptions { max_in_flight: 64u64 },
-            workers: 0u64,
-            max_response_bytes: std.u64.MAX,
-        }) catch {
-            _ => {
-                unix_server.close()
-                if move tcp_pair is .Some((ts, th)) {
-                    ts.close()
-                    th.release()
-                }
-                if move mcp_loopback_pair is .Some((ms, mh)) {
-                    ms.close()
-                    mh.release()
-                }
-                state.release()
-                std.sync.Shared.release_mutex_with(move ticker_core) { move tc =>
-                    let TickerCore { pool, ops: final_ops, .. } = move tc
-                    shutdown_acp_pool(final_ops, move pool)
-                }
-                fail Error.Unavailable
-            }
-        }
-        defer worker_pool.release()
-
+    let git_env = snapshot_sanitized_git_env()
+    let run_exit: ServeExit = provide { ProcessAcpTransport(acp_state), http.SseHub.MemoryWithKey(sse_key, sse_hub_cfg) } {
         discord_wake.set(.Some(unix_handle.share()))
         defer discord_wake.set(.None)
 
-        let mcp_job_rx = std.sync.Channel.unbounded<McpAsyncJob>()
-        defer std.sync.Channel.close_drain(move mcp_job_rx) { move j => McpAsyncJob.discard(move j) }
-        state.attach_mcp_async(mcp_job_rx.sink(), unix_handle.share())
-        defer state.detach_mcp_async()
+        let mcp_job_rx = std.sync.Channel.unbounded<McpToolAsyncJob>()
+        let mcp_rb_rx = std.sync.Channel.unbounded<UnadmittedWorktree>()
+        let mcp_comp_rx = std.sync.Channel.unbounded<McpAsyncCompletion>()
+        state.attach_mcp_async(mcp_job_rx.sink(), mcp_rb_rx.sink(), unix_handle.share())
 
         let tcp_bound_ch = std.sync.Channel.new<http.BoundServer>(1u64)
         defer std.sync.Channel.close_drain(move tcp_bound_ch) { move b => b.close() }
@@ -1519,20 +1503,25 @@ priv fn serve_loop(
         let tcp_sock_arg = sock_path.clone()
         let tcp_tok_arg = tcp_token.clone()
         let mcp_sock_arg = sock_path.clone()
-        let mcp_tok_arg = mcp_loopback_token.clone()
-        let git_env = snapshot_sanitized_git_env()
-        scope {
-            let pool_task = fork { worker_pool.run() }
+        let mcp_key_arg = mcp_loopback_key.clone()
+        let mcp_git_env = git_env.clone()
+        let rb_git_env = git_env.clone()
+        let tick_git_env = git_env.clone()
+        let unix_res: ServeExit = scope {
             let mcp_async_task = fork {
                 let s = state.share()
                 let h = PlatformWorkerHub { discord: mcp_worker_hub.discord.share() }
-                run_mcp_async_supervisor(mcp_job_rx, move s, move h, git_env)
+                let comp_tx = mcp_comp_rx.sink()
+                run_mcp_async_supervisor(mcp_job_rx, move comp_tx, move s, move h, mcp_git_env)
+            }
+            let mcp_rb_task = fork {
+                run_mcp_rollback_worker(mcp_rb_rx, rb_git_env)
             }
             let tcp_tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
             let tcp_handle_opt: Option<http.ServerHandle> = match move tcp_pair {
                 .Some((tcp_srv, tcp_h)) => match tcp_bound_ch.try_send(move tcp_srv) {
                     .Ok(_) => {
-                        tcp_tasks.push_linear(fork { run_tcp_proxy(tcp_bound_ch, tcp_sock_arg, tcp_tok_arg, .Full) })
+                        tcp_tasks.push_linear(fork { run_tcp_proxy(tcp_bound_ch, tcp_sock_arg, .Full(tcp_tok_arg.clone())) })
                         .Some(tcp_h)
                     }
                     .Err(.Full { item }) | .Err(.Closed { item }) => {
@@ -1546,7 +1535,7 @@ priv fn serve_loop(
             let mcp_handle_opt: Option<http.ServerHandle> = match move mcp_loopback_pair {
                 .Some((mcp_srv, mcp_h)) => match mcp_bound_ch.try_send(move mcp_srv) {
                     .Ok(_) => {
-                        tcp_tasks.push_linear(fork { run_tcp_proxy(mcp_bound_ch, mcp_sock_arg, mcp_tok_arg, .McpOnly) })
+                        tcp_tasks.push_linear(fork { run_tcp_proxy(mcp_bound_ch, mcp_sock_arg, .McpOnly(mcp_key_arg.clone())) })
                         .Some(mcp_h)
                     }
                     .Err(.Full { item }) | .Err(.Closed { item }) => {
@@ -1567,11 +1556,11 @@ priv fn serve_loop(
 
             let ex_state = state.share()
             let tick_state = state.share()
-            let unix_res: ServeExit = provide {
-                http.WorkerLane.FromPool(worker_pool),
+            let res: ServeExit = provide {
+                http.WorkerLane.None,
                 http.PipeLane.None,
                 VizExchange(ex_state),
-                VizTicker(tick_state, ticker_core),
+                VizTicker(tick_state, ticker_core, mcp_comp_rx, tick_git_env),
             } {
                 try {
                     unix_server.run_unix_on_signals(watch)?
@@ -1602,10 +1591,14 @@ priv fn serve_loop(
             std.Vec.drain_with(move tcp_tasks) { move t => std.tasks.Task.join_ok(move t) }
             state.detach_mcp_async()
             std.tasks.Task.join_ok(move mcp_async_task)
-            worker_pool.close()
-            std.tasks.Task.join_ok(move pool_task)
-            unix_res
+            std.tasks.Task.join_ok(move mcp_rb_task)
+            res
         }
+        // Roll back every remaining unadmitted MCP worktree outside the shared mutex!
+        std.sync.Channel.close_drain(move mcp_job_rx) { move _ => {} }
+        std.sync.Channel.close_drain(move mcp_rb_rx) { move tok => rollback_unadmitted_worktree(move tok, git_env.view_of()) }
+        std.sync.Channel.close_drain(move mcp_comp_rx) { move c => McpAsyncCompletion.rollback_and_drop(move c, git_env.view_of()) }
+        unix_res
     }
 
     let fatal_err = state.fatal_error()

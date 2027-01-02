@@ -205,6 +205,27 @@ priv fn write_thread_rows(rows: Vec<ThreadRowView>, opts: ThreadListViewOptions)
     out.finish()?
 }
 
+fn ThreadRowView.from_thread(t: Thread, project_name: str, needs_attention: bool) -> ThreadRowView {
+    let conv = t.conversation
+    ThreadRowView {
+        machine_prefix: t.machine.clone(),
+        machine_id: t.machine_id,
+        project_name: project_name.clone(),
+        thread: conv.target.thread.value,
+        parent: conv.parent.map { move p => p.value },
+        title: conv.title.clone(),
+        kind: conv.kind,
+        status_text: conv.status_text.clone(),
+        needs_attention,
+        platforms: conv.platforms.clone(),
+        paused: conv.paused,
+        archived: conv.archived,
+        cwd: conv.cwd.clone() ?? "",
+        next: conv.next_selection.clone(),
+        active: conv.active_selection.clone(),
+    }
+}
+
 priv fn write_threads(c: viz.core.client.Client, scope: viz.core.Scope, opts: ThreadListViewOptions, format: OutputFormat) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let threads = thread_records(c, scope)
     if format == .Json {
@@ -219,23 +240,7 @@ priv fn write_threads(c: viz.core.client.Client, scope: viz.core.Scope, opts: Th
         } else {
             false
         }
-        rows.push(ThreadRowView {
-            machine_prefix: .None,
-            machine_id: .None,
-            project_name: project_name_of(c, conv.target.project),
-            thread: conv.target.thread.value,
-            parent: if conv.parent is .Some(p) { .Some(p.value) } else { .None },
-            title: conv.title.clone(),
-            kind: conv.kind,
-            status_text: conv.status_text.clone(),
-            needs_attention,
-            platforms: conv.platforms.clone(),
-            paused: conv.paused,
-            archived: conv.archived,
-            cwd: conv.cwd.clone() ?? "",
-            next: conv.next_selection.clone(),
-            active: conv.active_selection.clone(),
-        })
+        rows.push(ThreadRowView.from_thread(t, project_name_of(c, conv.target.project), needs_attention))
     }
     write_thread_rows(rows, opts)?
 }
@@ -281,11 +286,11 @@ priv fn write_removal_preview(c: viz.core.client.Client, target: viz.core.Catalo
 priv fn delete_target(key: TargetRef, confirm: Option<ConfirmKey>, kind: CatalogEntityKind, format: OutputFormat, mut link: viz.runtime.HttpClient, mut c: viz.core.client.Client, machine: Option<viz.core.MachineName> = .None) needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
     let (catalog_target, pid, tid): (viz.core.CatalogTarget, Option<u64>, Option<u64>) = match kind {
         .Project => {
-            let p = c.locate_project(key.as_key())?
+            let p = key.resolve_project(c)?
             (.Project(p), .Some(p.value), .None)
         }
         .Thread => {
-            let t = c.locate(key.as_key())?
+            let t = key.resolve_thread(c)?
             (.Thread(t.thread), t.project_u64(), .Some(t.thread.value))
         }
     }
@@ -316,7 +321,7 @@ priv fn plan_thread_target(
     parent: Option<TargetRef>,
 ) -> PlannedThread fails { NotFound, viz.runtime.ClientFailure } {
     let (parent_project, parent_thread, parent_cwd): (Option<u64>, Option<u64>, Option<str>) = if parent is .Some(parent_ref) {
-        let pt = c.locate(parent_ref.as_key())?
+        let pt = parent_ref.resolve_thread(c)?
         let dir = c.snapshot().catalog.directory(pt)
         let dir_opt: Option<str> = if dir.is_empty() { .None } else { .Some(dir) }
         (pt.project.map { move p => p.value }, .Some(pt.thread.value), dir_opt)
@@ -324,7 +329,7 @@ priv fn plan_thread_target(
         (.None, .None, .None)
     }
     let project_id: Option<u64> = if project is .Some(proj_ref) {
-        .Some(c.locate_project(proj_ref.as_key())?.value)
+        .Some(proj_ref.resolve_project(c)?.value)
     } else {
         parent_project
     }
@@ -347,14 +352,14 @@ priv fn perform_start_thread(
     selection: Option<viz.core.AgentSelection>,
     mut link: viz.runtime.HttpClient,
     mut c: viz.core.client.Client,
-) -> (viz.core.Target, viz.core.SyncSeq) needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { viz.runtime.ClientFailure } {
+) -> viz.core.Target needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { viz.runtime.ClientFailure } {
     let proj_opt = planned.project_id.map { move p => viz.core.Project { value: p } }
     let parent_opt = planned.parent_thread.map { move pt => viz.core.Thread { value: pt } }
     let cmd = c.issue(.StartThread { project: proj_opt, title: planned.title.clone(), parent: parent_opt, cwd: cwd.clone(), selection: selection.clone() })
     link.perform(mut c, cmd)?
     let .Some(resolved) = c.take_outcome(cmd.id) else { fail .Transport(.Closed("")) }
     let .Some(.Thread(created)) = resolved.allocated else { fail .Transport(.Closed("")) }
-    (created, resolved.sync_seq)
+    created
 }
 
 priv fn commit_thread_target(
@@ -364,7 +369,7 @@ priv fn commit_thread_target(
     mut link: viz.runtime.HttpClient,
     mut c: viz.core.client.Client,
 ) -> viz.core.Target needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { viz.runtime.ClientFailure } {
-    let (target, _) = perform_start_thread(planned, cwd, selection, mut link, mut c)?
+    let target = perform_start_thread(planned, cwd, selection, mut link, mut c)?
     link.sync_snapshot(mut c)?
     target
 }
@@ -383,7 +388,7 @@ priv fn write_thread_json(c: viz.core.client.Client, thread: viz.core.Thread) ne
 
 fn list_command(args: ListArgs, json: bool, mut c: viz.core.client.Client) needs { std.sys.Stdio } fails { NotFound, std.sys.IoError } {
     let scope: viz.core.Scope = match args.project {
-        .Some(key) => .Project(c.locate_project(key.as_key())?)
+        .Some(key) => .Project(key.resolve_project(c)?)
         .None => .All
     }
     write_threads(c, scope, ThreadListViewOptions { tree: args.tree, include_archived: args.include_archived }, if json { .Json } else { .Plain })?
@@ -448,7 +453,7 @@ fn project_command(action: ProjectAction, json: bool, mut link: viz.runtime.Http
     match action {
         .List { .. } => write_projects(c, .None, json)?
         .Show { project } => {
-            let proj = c.locate_project(project.as_key())?
+            let proj = project.resolve_project(c)?
             if json {
                 let items = project_records(c, .Some(proj))
                 if items.is_empty() { fail NotFound {} }
@@ -471,7 +476,7 @@ fn project_command(action: ProjectAction, json: bool, mut link: viz.runtime.Http
             }
         }
         .Rename { project, name } => {
-            let proj = c.locate_project(project.as_key())?
+            let proj = project.resolve_project(c)?
             let cmd = c.issue(.Rename { target: .Project(proj), name: name.value.clone() })
             link.perform(mut c, cmd)?
             if json {
@@ -480,7 +485,7 @@ fn project_command(action: ProjectAction, json: bool, mut link: viz.runtime.Http
             }
         }
         .Move { dir, project } => {
-            let proj = c.locate_project(project.as_key())?
+            let proj = project.resolve_project(c)?
             let cmd = c.issue(.MoveProject { project: proj, cwd: dir.value.clone() })
             link.perform(mut c, cmd)?
             if json {
@@ -496,7 +501,7 @@ fn thread_command(action: ThreadAction, json: bool, mut link: viz.runtime.HttpCl
     match action {
         .Show { thread } => {
             let .Some(target_ref) = thread else { fail NotFound {} }
-            let scope = c.locate(target_ref.as_key())?
+            let scope = target_ref.resolve_thread(c)?
             if json {
                 let items = thread_records(c, .Thread(scope.thread))
                 if items.is_empty() { fail NotFound {} }
@@ -514,16 +519,16 @@ fn thread_command(action: ThreadAction, json: bool, mut link: viz.runtime.HttpCl
             if json { write_thread_json(c, target.thread)? } else { std.sys.Stdio.write_out("${target.thread.value}\n")? }
         }
         .Set { harness, model, effort, preset, thread } => {
-            let t = c.locate(thread.as_key())?
+            let t = thread.resolve_thread(c)?
             apply_selection(t.thread.value, SelectionArgs { harness: harness.clone(), model: model.clone(), effort: effort.clone(), preset: preset.clone() }, mut link, mut c)?
             if json { write_thread_json(c, t.thread)? }
         }
         .Rename { thread, title } => {
-            let t = c.locate(thread.as_key())?
+            let t = thread.resolve_thread(c)?
             perform_thread_update(t.thread, .Rename { target: .Thread(t.thread), name: title.value.clone() }, json, mut link, mut c)?
         }
         .Move { target, thread } => {
-            let t = c.locate(thread.as_key())?
+            let t = thread.resolve_thread(c)?
             let cwd: Option<str> = match target {
                 .Some(.Dir(d)) => .Some(d.value.clone())
                 .Some(.Inherit) | .None => .None
@@ -531,11 +536,11 @@ fn thread_command(action: ThreadAction, json: bool, mut link: viz.runtime.HttpCl
             perform_thread_update(t.thread, .MoveThread { thread: t.thread, cwd }, json, mut link, mut c)?
         }
         .Archive { thread } => {
-            let t = c.locate(thread.as_key())?
+            let t = thread.resolve_thread(c)?
             perform_thread_update(t.thread, .Archive(t.thread), json, mut link, mut c)?
         }
         .Restore { thread } => {
-            let t = c.locate(thread.as_key())?
+            let t = thread.resolve_thread(c)?
             perform_thread_update(t.thread, .Restore(t.thread), json, mut link, mut c)?
         }
         .Delete { thread, confirm } => delete_target(thread, confirm, .Thread, if json { .Json } else { .Plain }, mut link, mut c, machine)?

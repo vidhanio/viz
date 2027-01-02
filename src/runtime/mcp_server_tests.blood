@@ -136,7 +136,7 @@ test "MCP dual-era (2025-11-25 + 2026-07-28): Captain allowlist, metadata annota
                 let name = t.field("name")?.as_str()?
                 cap_names.push(name.clone())
                 if name == "message_user" {
-                    assert(t.field("annotations")?.field("readOnlyHint")?.as_bool()? == true)
+                    assert(t.opt_field("annotations")?.is_none())
                     assert(t.field("_meta")?.field("anthropic/alwaysLoad")?.as_bool()? == true)
                     let sch = t.field("inputSchema")?
                     assert(sch.field("type")?.as_str()? == "object")
@@ -148,10 +148,15 @@ test "MCP dual-era (2025-11-25 + 2026-07-28): Captain allowlist, metadata annota
                     saw_msg_meta = true
                 }
                 if name == "set_status" {
-                    assert(t.field("annotations")?.field("readOnlyHint")?.as_bool()? == true)
+                    assert(t.opt_field("annotations")?.is_none())
                     assert(t.field("_meta")?.field("anthropic/alwaysLoad")?.as_bool()? == true)
                     assert(t.field("inputSchema")?.field("type")?.as_str()? == "object")
                     saw_status_meta = true
+                }
+                if name is "read_thread" | "search_threads" | "list_threads" | "capabilities" {
+                    assert(t.field("annotations")?.field("readOnlyHint")?.as_bool()? == true)
+                } else {
+                    assert(t.opt_field("annotations")?.is_none())
                 }
                 if name == "captain_thread" {
                     let act = t.field("inputSchema")?.field("properties")?.field("action")?
@@ -342,7 +347,8 @@ test "MCP tools end-to-end: Captain tools, unread interlock, delegation, history
             let sc_cancel_raw = mcp_test_modern_call(srv, 31, "schedule", "{\"action\":\"cancel\",\"timer_id\":$timer1}", .Some(cap_thread))?
             assert(std.json.Cursor.new(sc_cancel_raw).field("result")?.opt_bool("isError")? != .Some(true))
 
-            // 13. pending_questions: child raises permission question -> Captain list (no thread arg) sees entire subtree, reads, answers!
+            // 13. pending_questions: child raises permission question -> Captain list sees entire subtree,
+            // reads it, is REFUSED when trying to answer Permission (human consent policy), while human caller succeeds!
             let child_target = viz.core.Target { project: .Some(proj), thread: viz.core.Thread { value: child_tid } }
             let child_qid = state.inner.with_mutex { mut st =>
                 try st.rt.ask_question(child_target, .Permission {
@@ -355,7 +361,10 @@ test "MCP tools end-to-end: Captain tools, unread interlock, delegation, history
             assert(pq_txt.contains("Run tests?") && pq_txt.contains("Ship tonight?"))
             let pq_read_raw = mcp_test_modern_call(srv, 33, "pending_questions", "{\"action\":\"read\",\"question_id\":${child_qid.value}}", .Some(cap_thread))?
             assert(std.json.Cursor.new(pq_read_raw).field("result")?.field("structuredContent")?.field("id")?.as_u64()? == child_qid.value)
-            let pq_ans_raw = mcp_test_modern_call(srv, 34, "pending_questions", "{\"action\":\"answer\",\"thread\":$child_tid,\"question_id\":${child_qid.value},\"choose\":\"yes\"}", .Some(cap_thread))?
+            let pq_cap_refuse_raw = mcp_test_modern_call(srv, 34, "pending_questions", "{\"action\":\"answer\",\"thread\":$child_tid,\"question_id\":${child_qid.value},\"choose\":\"yes\"}", .Some(cap_thread))?
+            assert(std.json.Cursor.new(pq_cap_refuse_raw).field("result")?.field("isError")?.as_bool()? == true)
+            assert(std.json.Cursor.new(pq_cap_refuse_raw).field("result")?.field("content")?.index(0)?.field("text")?.as_str()?.contains("human user"))
+            let pq_ans_raw = mcp_test_modern_call(srv, 340, "pending_questions", "{\"action\":\"answer\",\"thread\":$child_tid,\"question_id\":${child_qid.value},\"choose\":\"yes\"}", .None)?
             assert(std.json.Cursor.new(pq_ans_raw).field("result")?.opt_bool("isError")? != .Some(true))
 
             // 14. message_thread
@@ -456,12 +465,18 @@ test "MCP polish helpers: Discord question formatting, SSE initial buffer, and s
 
 test "AcpSession selects Http mcpServers when caps.mcp_http=true and Stdio fallback when caps.mcp_http=false" {
     let target = viz.core.Target { project: .None, thread: viz.core.Thread { value: 19 } }
+    let key = McpTokenKey.from_bytes([0x42u8; 32])
+    let expected_tok = key.mint_thread_token(target.thread)
+    assert(key.verify_thread_token(expected_tok.expose().to_owned()) == .Some(target.thread))
+    assert(key.verify_thread_token("v1.20.${expected_tok.expose().to_owned()[6u64..70u64]}").is_none())
+    assert(key.verify_thread_token("v1.19.${std.text.repeat("0", 64u64)}").is_none())
+    assert(key.verify_thread_token("bad-token").is_none())
     let mcp_cfg = McpAttachConfig {
-        http_url: "http://127.0.0.1:41234/mcp",
-        http_token: .Some(std.Redacted.new("tok-256bit")),
-        viz_bin_path: "/nix/store/demo/bin/viz",
-        state_dir: "/tmp/viz-state",
-        config_path: "/tmp/viz-config.toml",
+        http_url: .Some("http://127.0.0.1:41234/mcp"),
+        http_key: .Some(key.clone()),
+        viz_bin_path: .Some("/nix/store/demo/bin/viz"),
+        state_dir: .Some("/tmp/viz-state"),
+        config_path: .Some("/tmp/viz-config.toml"),
     }
     let job = Finished {
         machine: viz.core.Machine { value: 1 },
@@ -469,7 +484,7 @@ test "AcpSession selects Http mcpServers when caps.mcp_http=true and Stdio fallb
         id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 },
     }
 
-    // 1. caps.mcp_http == true -> Http McpServer with Authorization + X-Viz-Thread headers
+    // 1. caps.mcp_http == true -> Http McpServer with per-thread BLAKE3 Authorization + X-Viz-Thread headers
     let s_http = AcpSession.new(AcpSessionConfig {
         target,
         cwd: "/work",
@@ -492,7 +507,7 @@ test "AcpSession selects Http mcpServers when caps.mcp_http=true and Stdio fallb
     assert(srv_http.field("name")?.as_str()? == "viz")
     assert(srv_http.field("url")?.as_str()? == "http://127.0.0.1:41234/mcp")
     assert(srv_http.field("headers")?.index(0)?.field("name")?.as_str()? == "Authorization")
-    assert(srv_http.field("headers")?.index(0)?.field("value")?.as_str()? == "Bearer tok-256bit")
+    assert(srv_http.field("headers")?.index(0)?.field("value")?.as_str()? == "Bearer ${expected_tok.expose()}")
     assert(srv_http.field("headers")?.index(1)?.field("name")?.as_str()? == "X-Viz-Thread")
     assert(srv_http.field("headers")?.index(1)?.field("value")?.as_str()? == "19")
 

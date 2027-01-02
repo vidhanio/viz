@@ -137,7 +137,7 @@ priv fn probe_query(
             let matches = count_named_projects(tmp, pname)
             if matches == 0u64 { return .Online(.NoProject) }
             if matches > 1u64 { return .Online(.AmbiguousProject(pname)) }
-            let .Ok(pid) = try tmp.locate_project(pname) else { return .Online(.NoProject) }
+            let .Ok(pid) = try tmp.locate_project_name(pname) else { return .Online(.NoProject) }
             .Project(pid)
         }
     }
@@ -469,23 +469,11 @@ priv fn write_federated_list(
         } else {
             false
         }
-        rows.push(ThreadRowView {
-            machine_prefix: t.machine.clone(),
-            machine_id: t.machine_id,
-            project_name: fed.peer_project_name(viz.core.Machine { value: mid }, conv.target.project),
-            thread: conv.target.thread.value,
-            parent: if conv.parent is .Some(p) { .Some(p.value) } else { .None },
-            title: conv.title.clone(),
-            kind: conv.kind,
-            status_text: conv.status_text.clone(),
+        rows.push(ThreadRowView.from_thread(
+            t,
+            fed.peer_project_name(viz.core.Machine { value: mid }, conv.target.project),
             needs_attention,
-            platforms: conv.platforms.clone(),
-            paused: conv.paused,
-            archived: conv.archived,
-            cwd: conv.cwd.clone() ?? "",
-            next: conv.next_selection.clone(),
-            active: conv.active_selection.clone(),
-        })
+        ))
     }
     write_thread_rows(rows, ThreadListViewOptions { tree: args.tree, include_archived: args.include_archived })?
     warn_missed(missed.view_of())
@@ -545,15 +533,7 @@ priv fn write_federated_search(
             entry: h.entry.clone(),
         })
     }
-    let missed: Vec<str> = []
-    for m in merged.missed_machines {
-        if batch.fed.peer(m) is .Some(peer) {
-            let mname: str = peer.name.value
-            missed.push(mname.clone())
-        } else {
-            missed.push("machine-${m.value}")
-        }
-    }
+    let missed = batch.fed.missed_names()
     if json {
         write_json_line(FederatedSearchJson { hits, missed_machines: missed })?
         return if any_online { EXIT_OK } else { EXIT_CONNECTION }
@@ -656,7 +636,7 @@ fn run_on_machine(
     json: bool,
     state_dir: str,
     config_path: str,
-) -> u8 needs { http.Tls, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
+) -> u8 needs { http.Tls, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
     let targets = match load_machine_targets(state_dir, config_path) { .Ok(t) => t, .Err(code) => return code }
     let lower_target = std.text.ascii_lower_str(machine_name.value)
     for t in targets {

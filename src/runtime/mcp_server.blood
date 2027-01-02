@@ -1,7 +1,9 @@
 /// Canonical MCP Streamable HTTP server (`mcp` + `mcp.http`) mounted at `/mcp` on `VizExchange`.
 ///
 /// Hosts `McpHostState`, dual-era HTTP routing (`2025-06-18` / `2025-11-25` + `2026-07-28`),
-/// `PullPipe` async flights, reactor completion drain, and off-reactor worker supervision.
+/// `PullPipe` async flights (including `GET /mcp` listen streams and `closed_streams` cancellation),
+/// pending-attachment GC pinning, reactor completion drain, and off-reactor worker supervision
+/// with strict `UnadmittedWorktree` rollback on every non-admitted path.
 namespace viz.runtime
 
 pub const ROUTE_MCP_POST: u32 = 14u32
@@ -25,7 +27,8 @@ struct DelegateCommitSpec {
     selection: Option<viz.core.AgentSelection>, prompt: str, attachments: Vec<viz.core.AttachmentSlot>,
 }
 
-linear enum McpAsyncJob {
+/// Non-linear tool job dispatched from `handle_mcp_http_route` to off-reactor workers.
+enum McpToolAsyncJob {
     PlatformAction { flight_id: u64, is_captain: bool, stream_id: u64, caller: Option<viz.core.Thread>, op: McpPlatformOp }
     CaptainExternalSend {
         flight_id: u64, is_captain: bool, stream_id: u64, caller: viz.core.Thread,
@@ -36,13 +39,11 @@ linear enum McpAsyncJob {
         flight_id: u64, is_captain: bool, stream_id: u64, repo_source: str,
         state_dir: str, branch: Option<BranchName>, spec: DelegateCommitSpec,
     }
-    RollbackWorktree { token: UnadmittedWorktree }
 }
 
-fn McpAsyncJob.discard(move job: McpAsyncJob) {
-    match move job {
-        .PlatformAction { .. } | .CaptainExternalSend { .. } | .DelegateWorktree { .. } => {}
-        .RollbackWorktree { token } => { let _ = UnadmittedWorktree.commit(move token) }
+fn rollback_unadmitted_worktree(move token: UnadmittedWorktree, git_env: [str]) needs { std.Log, std.sys.Fs, std.sys.Process } {
+    if (try UnadmittedWorktree.rollback_with_env(move token, git_env)) is .Err(rb_err) {
+        std.Log.warn("failed to roll back unadmitted MCP worktree: ${rb_err.message}", [])
     }
 }
 
@@ -50,9 +51,9 @@ linear enum McpAsyncCompletion {
     WorktreeCreated { flight_id: u64, is_captain: bool, stream_id: u64, token: UnadmittedWorktree, spec: DelegateCommitSpec }
 }
 
-fn McpAsyncCompletion.discard(move comp: McpAsyncCompletion) {
+fn McpAsyncCompletion.rollback_and_drop(move comp: McpAsyncCompletion, git_env: [str]) needs { std.Log, std.sys.Fs, std.sys.Process } {
     let .WorktreeCreated { token, .. } = move comp
-    let _ = UnadmittedWorktree.commit(move token)
+    rollback_unadmitted_worktree(move token, git_env)
 }
 
 priv linear struct McpPullFlight {
@@ -71,8 +72,9 @@ linear struct McpHostState {
     priv next_op_seq: u64 = 1u64
     priv next_flight: u64 = 1u64
     priv flights: Vec<McpPullFlight>
-    priv completions: Vec<McpAsyncCompletion>
-    priv job_tx: Vec<std.sync.Sink<McpAsyncJob>>
+    priv pinned_blobs: Map<u64, Vec<viz.core.BlobDigest>>
+    priv job_tx: Vec<std.sync.Sink<McpToolAsyncJob>>
+    priv rollback_tx: Vec<std.sync.Sink<UnadmittedWorktree>>
     priv wake: Vec<http.ServerHandle>
     state_dir: str
 }
@@ -96,8 +98,9 @@ fn McpHostState.new(state_dir: str = "") -> McpHostState needs { std.sys.Random 
         session_is_captain: Map.new<str, McpSessionEntry>(),
         op_session: viz.core.SessionId { value: op_seed },
         flights: Vec.new_linear<McpPullFlight>(),
-        completions: Vec.new_linear<McpAsyncCompletion>(),
-        job_tx: Vec.new_linear<std.sync.Sink<McpAsyncJob>>(),
+        pinned_blobs: Map.new<u64, Vec<viz.core.BlobDigest>>(),
+        job_tx: Vec.new_linear<std.sync.Sink<McpToolAsyncJob>>(),
+        rollback_tx: Vec.new_linear<std.sync.Sink<UnadmittedWorktree>>(),
         wake: Vec.new_linear<http.ServerHandle>(),
         state_dir: state_dir.clone(),
     }
@@ -109,7 +112,11 @@ fn McpHostState.next_op(mut m: McpHostState) -> viz.core.Operation {
     viz.core.Operation { session: m.op_session, sequence: seq }
 }
 
-priv fn drain_job_sinks(move sinks: Vec<std.sync.Sink<McpAsyncJob>>, close_first: bool) {
+priv fn drain_tool_sinks(move sinks: Vec<std.sync.Sink<McpToolAsyncJob>>, close_first: bool) {
+    std.Vec.drain_with(move sinks) { move s => if close_first { std.sync.Sink.close(s) }; std.sync.Sink.release(move s) }
+}
+
+priv fn drain_rollback_sinks(move sinks: Vec<std.sync.Sink<UnadmittedWorktree>>, close_first: bool) {
     std.Vec.drain_with(move sinks) { move s => if close_first { std.sync.Sink.close(s) }; std.sync.Sink.release(move s) }
 }
 
@@ -117,38 +124,69 @@ priv fn drain_flights_cancel(move flights: Vec<McpPullFlight>) -> Vec<(bool, u64
     let streams: Vec<(bool, u64)> = []
     std.Vec.drain_with(move flights) { move f =>
         let McpPullFlight { pipe, is_captain, stream_id, .. } = move f
-        pipe.inner.with_mutex { mut p => p.cancelled = true }
+        pipe.inner.with_mutex { mut p => p.cancelled = true; p.eof = true }
         pipe.release()
         streams.push((is_captain, stream_id))
     }
     streams
 }
 
-fn McpHostState.attach_async(mut m: McpHostState, move job_tx: std.sync.Sink<McpAsyncJob>, move wake: http.ServerHandle) {
-    drain_job_sinks(std.mem.replace<Vec<std.sync.Sink<McpAsyncJob>>>(mut m.job_tx, Vec.new_linear()), false)
+fn McpHostState.attach_async(
+    mut m: McpHostState,
+    move job_tx: std.sync.Sink<McpToolAsyncJob>,
+    move rollback_tx: std.sync.Sink<UnadmittedWorktree>,
+    move wake: http.ServerHandle,
+) {
+    drain_tool_sinks(std.mem.replace<Vec<std.sync.Sink<McpToolAsyncJob>>>(mut m.job_tx, Vec.new_linear()), false)
     m.job_tx.push_linear(move job_tx)
+    drain_rollback_sinks(std.mem.replace<Vec<std.sync.Sink<UnadmittedWorktree>>>(mut m.rollback_tx, Vec.new_linear()), false)
+    m.rollback_tx.push_linear(move rollback_tx)
     std.Vec.drain_with(std.mem.replace<Vec<http.ServerHandle>>(mut m.wake, Vec.new_linear())) { move h => h.release() }
     m.wake.push_linear(move wake)
 }
 
 fn McpHostState.detach_async(mut m: McpHostState) {
-    drain_job_sinks(std.mem.replace<Vec<std.sync.Sink<McpAsyncJob>>>(mut m.job_tx, Vec.new_linear()), true)
+    drain_tool_sinks(std.mem.replace<Vec<std.sync.Sink<McpToolAsyncJob>>>(mut m.job_tx, Vec.new_linear()), true)
+    drain_rollback_sinks(std.mem.replace<Vec<std.sync.Sink<UnadmittedWorktree>>>(mut m.rollback_tx, Vec.new_linear()), true)
     std.Vec.drain_with(std.mem.replace<Vec<http.ServerHandle>>(mut m.wake, Vec.new_linear())) { move h => h.release() }
+    m.pinned_blobs.clear()
     for (is_cap, sid) in drain_flights_cancel(std.mem.replace<Vec<McpPullFlight>>(mut m.flights, Vec.new_linear())) {
         m.disconnect_stream(is_cap, sid)
     }
-    std.Vec.drain_with(std.mem.replace<Vec<McpAsyncCompletion>>(mut m.completions, Vec.new_linear())) { move c => McpAsyncCompletion.discard(move c) }
 }
 
 fn McpHostState.release(move m: McpHostState) {
-    let McpHostState { flights, completions, job_tx, wake, .. } = move m
+    let McpHostState { flights, job_tx, rollback_tx, wake, .. } = move m
     let _ = drain_flights_cancel(move flights)
-    std.Vec.drain_with(move completions) { move c => McpAsyncCompletion.discard(move c) }
-    drain_job_sinks(move job_tx, false)
+    drain_tool_sinks(move job_tx, false)
+    drain_rollback_sinks(move rollback_tx, false)
     std.Vec.drain_with(move wake) { move h => h.release() }
 }
 
 fn McpHostState.has_async(m: McpHostState) -> bool { !m.job_tx.is_empty_linear() }
+
+fn McpHostState.pin_blobs(mut m: McpHostState, flight_id: u64, move digests: Vec<viz.core.BlobDigest>) {
+    if digests.is_empty() { return }
+    m.pinned_blobs.insert(flight_id, move digests)
+}
+
+fn McpHostState.unpin_blobs(mut m: McpHostState, flight_id: u64) {
+    let _ = m.pinned_blobs.remove(flight_id)
+}
+
+/// Returns the set of all blob digests currently pinned by in-flight async MCP jobs
+/// (e.g. pending `delegate(worktree=true)` attachments or external platform uploads).
+fn McpHostState.pinned_blob_digests(m: McpHostState) -> Set<viz.core.BlobDigest> {
+    let pinned = Set.new<viz.core.BlobDigest>()
+    for fid in m.pinned_blobs.keys_view() {
+        if m.pinned_blobs.get_view(fid) is .Some(list) {
+            for d in list {
+                let _ = pinned.insert(d.clone())
+            }
+        }
+    }
+    pinned
+}
 
 priv fn McpHostState.take_server(mut m: McpHostState, is_captain: bool) -> Option<mcp.http.Server> {
     if is_captain { std.mem.take(mut m.captain_server) } else { std.mem.take(mut m.worker_server) }
@@ -206,15 +244,26 @@ fn McpHostState.finish_flight_bytes(m: McpHostState, flight_id: u64, bytes: [u8]
     }
 }
 
-priv fn McpHostState.send_async_job(m: McpHostState, move job: McpAsyncJob) -> bool {
-    if m.job_tx.is_empty_linear() { McpAsyncJob.discard(move job); return false }
+priv fn McpHostState.send_tool_job(m: McpHostState, move job: McpToolAsyncJob) -> bool {
+    if m.job_tx.is_empty_linear() { return false }
     let sink = std.sync.Sink.share(m.job_tx[0])
     let ok = match sink.try_send(move job) {
         .Ok(_) => true
-        .Err(.Full { item }) | .Err(.Closed { item }) => { McpAsyncJob.discard(move item); false }
+        .Err(.Full { .. }) | .Err(.Closed { .. }) => false
     }
     std.sync.Sink.release(move sink)
     ok
+}
+
+priv fn McpHostState.send_rollback_job(m: McpHostState, move token: UnadmittedWorktree) -> Result<(), UnadmittedWorktree> {
+    if m.rollback_tx.is_empty_linear() { return .Err(move token) }
+    let sink = std.sync.Sink.share(m.rollback_tx[0])
+    let res: Result<(), UnadmittedWorktree> = match sink.try_send(move token) {
+        .Ok(_) => .Ok(())
+        .Err(.Full { item }) | .Err(.Closed { item }) => .Err(move item)
+    }
+    std.sync.Sink.release(move sink)
+    move res
 }
 
 priv fn McpHostState.disconnect_stream(mut m: McpHostState, is_captain: bool, stream_id: u64) {
@@ -227,6 +276,7 @@ priv fn McpHostState.disconnect_stream(mut m: McpHostState, is_captain: bool, st
 priv fn McpHostState.resolve_flight_with_result(
     mut m: McpHostState, flight_id: u64, is_captain: bool, stream_id: u64, move result: mcp.Tool.Result,
 ) {
+    m.unpin_blobs(flight_id)
     let frames = match m.take_server(is_captain) {
         .Some(srv) => {
             let _ = srv.reply_tool(stream_id, move result)
@@ -245,16 +295,7 @@ priv fn McpHostState.wake_reactor(m: McpHostState) {
 
 fn McpHostState.drain_flight(mut m: McpHostState, flight_id: u64, mut out: std.bytes.Bytes) -> http.PullStep {
     let .Some(idx) = m.find_flight(flight_id) else { return .Abort }
-    let step: http.PullStep = m.flights[idx].pipe.inner.with_mutex { mut inner =>
-        if !inner.buf.is_empty() {
-            out.push_bytes(inner.buf.view_of())
-            inner.buf.clear()
-            return .More
-        }
-        if inner.err { return .Abort }
-        if inner.eof { return .Done }
-        .Wait
-    }
+    let step = m.flights[idx].pipe.drain(mut out)
     if step is .Done | .Abort {
         if (try m.flights.swap_remove(idx)) is .Ok(entry) {
             let McpPullFlight { pipe, .. } = move entry
@@ -264,13 +305,35 @@ fn McpHostState.drain_flight(mut m: McpHostState, flight_id: u64, mut out: std.b
     step
 }
 
+/// Cancels any registered pull flight matching `(is_captain, stream_id)` when `mcp.http`
+/// reports `closed_streams` (e.g. from `DELETE /mcp` or lazy session expiration).
+fn McpHostState.cancel_stream(mut m: McpHostState, is_captain: bool, stream_id: u64) {
+    let cancelled_any = false
+    let i: u64 = 0u64
+    while i < m.flights.len_linear() {
+        if m.flights[i].is_captain == is_captain && m.flights[i].stream_id == stream_id {
+            if (try m.flights.swap_remove(i)) is .Ok(entry) {
+                let McpPullFlight { pipe, .. } = move entry
+                pipe.inner.with_mutex { mut p => p.cancelled = true; p.eof = true }
+                pipe.release()
+                cancelled_any = true
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    if cancelled_any {
+        m.wake_reactor()
+    }
+}
+
 fn McpHostState.cancel_conn(mut m: McpHostState, conn_raw: u64) {
     let i: u64 = 0u64
     while i < m.flights.len_linear() {
         if m.flights[i].conn_raw == conn_raw {
             if (try m.flights.swap_remove(i)) is .Ok(entry) {
                 let McpPullFlight { pipe, is_captain, stream_id, .. } = move entry
-                pipe.inner.with_mutex { mut p => p.cancelled = true }
+                pipe.inner.with_mutex { mut p => p.cancelled = true; p.eof = true }
                 pipe.release()
                 m.disconnect_stream(is_captain, stream_id)
             }
@@ -294,14 +357,14 @@ priv fn resolve_mcp_caller(rt: Runtime, raw_header: Option<str>) -> Option<McpCa
         .Some(n) if n > 0u64 => n
         _ => fail tool_err("invalid X-Viz-Thread header '$trimmed'")
     }
-    let cat = rt.catalog() catch { _ => fail tool_err("failed to validate X-Viz-Thread against store") }
-    for conv in cat.threads {
-        if conv.target.thread.value == tid {
-            return .Some(McpCaller { target: conv.target, is_captain: conv.kind.is_captain() })
-        }
+    let found = rt.resolve_mcp_caller(viz.core.Thread { value: tid }) catch {
+        _ => fail tool_err("failed to validate X-Viz-Thread against store")
     }
-    // Deleted or unknown thread: treat as non-captain outside caller so DELETE /mcp still works cleanly.
-    .None
+    match found {
+        .Some((target, is_captain)) => .Some(McpCaller { target, is_captain })
+        // Deleted or unknown thread: treat as non-captain outside caller so DELETE /mcp still works cleanly.
+        .None => .None
+    }
 }
 
 /// Handles `POST|GET|DELETE /mcp` inside `VizExchange.handle`.
@@ -337,20 +400,23 @@ fn handle_mcp_http_route(
             st.mcp.record_session(sid, use_captain, now_mono)
         }
 
-        let mcp.http.Outcome { response, event, stream_id, .. } = move outcome
+        let mcp.http.Outcome { response, event, stream_id, closed_streams, .. } = move outcome
+        for closed_sid in closed_streams {
+            st.mcp.cancel_stream(use_captain, closed_sid)
+        }
+
         if move event is .Some(.CallTool { call }) {
             if stream_id is .Some(sid) {
                 let next_fid = st.mcp.next_flight
                 match dispatch_tool_call(mut st, caller, call, next_fid, use_captain, sid, now) {
-                    .Done(result) => {
-                        sync_platforms_after_mutation(mut st)
+                    .Done { result, mutated } => {
+                        if mutated { sync_platforms_after_mutation(mut st) }
                         let _ = srv.reply_tool(sid, move result)
                         return .Reply(srv.finish_http_response(move response))
                     }
-                    .Async(job) => {
-                        sync_platforms_after_mutation(mut st)
+                    .Async { job, mutated, pinned_digests } => {
+                        if mutated { sync_platforms_after_mutation(mut st) }
                         if meta.conn_id.raw() == 0u64 {
-                            McpAsyncJob.discard(move job)
                             let err_res = mcp.Tool.Result.error("async MCP tool requires a live connection")
                             let _ = srv.reply_tool(sid, move err_res)
                             return .Reply(srv.finish_http_response(move response))
@@ -359,7 +425,9 @@ fn handle_mcp_http_route(
                         let initial_bytes: Vec<u8> = match move response.body { .Sse { initial, .. } => move initial, _ => [] }
                         let (fid, pipe) = st.mcp.register_pull_flight(meta.conn_id.raw(), use_captain, sid, initial_bytes.view_of())
                         pipe.release()
-                        if !st.mcp.send_async_job(move job) {
+                        st.mcp.pin_blobs(fid, move pinned_digests)
+                        if !st.mcp.send_tool_job(move job) {
+                            st.mcp.unpin_blobs(fid)
                             let err_res = mcp.Tool.Result.error("server async MCP queue shutting down")
                             let _ = srv.reply_tool(sid, move err_res)
                             let frames = srv.take_stream_frames(sid)
@@ -370,6 +438,23 @@ fn handle_mcp_http_route(
                 }
             }
         }
+
+        // Legacy `GET /mcp` SSE listen stream: keep open via Outcome.Pull and clean up on on_close / closed_streams.
+        if method == .Get && (response.body is .Sse { .. }) {
+            let head = (try mcp.http.to_http_response_head(response)).ok() ?? http.ResponseHead.sse()
+            let (get_sid, initial_bytes): (u64, Vec<u8>) = match response.body {
+                .Sse { stream_id: gsid, initial } => (gsid, initial.clone())
+                _ => (0u64, [])
+            }
+            if meta.conn_id.raw() == 0u64 {
+                let _ = srv.disconnect(get_sid)
+                return .Reply(api_err_response(405u16, "method_not_allowed", "GET /mcp SSE stream requires a live connection"))
+            }
+            let (fid, pipe) = st.mcp.register_pull_flight(meta.conn_id.raw(), use_captain, get_sid, initial_bytes.view_of())
+            pipe.release()
+            return .Pull { head: move head, flight: http.FlightId.new(fid) }
+        }
+
         .Reply(srv.finish_http_response(move response))
     }
 }
@@ -406,13 +491,25 @@ priv fn create_delegate_worktree(
 
 /// Drains completed off-reactor worktree creations on the main reactor (`VizTicker.on_tick`)
 /// under `sql.Db` so SQLite transactions never run off-reactor and git never blocks the reactor.
-fn drain_mcp_completions(mut st: VizServerInner, wall_now: viz.core.Timestamp) needs { sql.Db, std.sys.Fs } {
-    if st.mcp.completions.is_empty_linear() { return }
-    let items = std.mem.replace<Vec<McpAsyncCompletion>>(mut st.mcp.completions, Vec.new_linear())
-    std.Vec.drain_with(move items) { move comp =>
+/// Any `UnadmittedWorktree` that cannot be queued for async rollback (e.g. during shutdown) is
+/// returned in `fallback_rollbacks` to be rolled back strictly outside the shared mutex.
+fn drain_mcp_completions(
+    mut st: VizServerInner,
+    comp_rx: std.sync.Channel<McpAsyncCompletion>,
+    mut fallback_rollbacks: Vec<UnadmittedWorktree>,
+    wall_now: viz.core.Timestamp,
+) needs { sql.Db, std.sys.Fs } {
+    loop {
+        let comp = match comp_rx.try_recv() {
+            .Ok(c) => move c
+            .Err(.Empty) | .Err(.Closed) => break
+        }
         let .WorktreeCreated { flight_id, is_captain, stream_id, token, spec } = move comp
         if st.mcp.find_flight(flight_id).is_none() {
-            let _ = st.mcp.send_async_job(.RollbackWorktree { token: move token })
+            st.mcp.unpin_blobs(flight_id)
+            if st.mcp.send_rollback_job(move token) is .Err(unsent) {
+                fallback_rollbacks.push_linear(move unsent)
+            }
         } else {
             let wt_path = token.path().to_owned()
             let wt_branch = token.branch().to_owned()
@@ -422,9 +519,19 @@ fn drain_mcp_completions(mut st: VizServerInner, wall_now: viz.core.Timestamp) n
                 wall_now,
             )
             let result: mcp.Tool.Result = match move start_reply {
-                .Err(ToolError { message }) => { let _ = st.mcp.send_async_job(.RollbackWorktree { token: move token }); mcp.Tool.Result.error(message) }
+                .Err(ToolError { message }) => {
+                    if st.mcp.send_rollback_job(move token) is .Err(unsent) {
+                        fallback_rollbacks.push_linear(move unsent)
+                    }
+                    mcp.Tool.Result.error(message)
+                }
                 .Ok(rep) => match rep.result {
-                    .Refused(reason) => { let _ = st.mcp.send_async_job(.RollbackWorktree { token: move token }); mcp.Tool.Result.error("delegate refused: ${refusal_msg(reason)}") }
+                    .Refused(reason) => {
+                        if st.mcp.send_rollback_job(move token) is .Err(unsent) {
+                            fallback_rollbacks.push_linear(move unsent)
+                        }
+                        mcp.Tool.Result.error("delegate refused: ${refusal_msg(reason)}")
+                    }
                     .Accepted(_) => {
                         let _admitted = UnadmittedWorktree.commit(move token)
                         let out = match rep.allocated {
@@ -446,7 +553,11 @@ fn drain_mcp_completions(mut st: VizServerInner, wall_now: viz.core.Timestamp) n
 }
 
 priv fn execute_mcp_async_job(
-    state: VizServerState, hub: PlatformWorkerHub, git_env: [str], move job: McpAsyncJob,
+    state: VizServerState,
+    hub: PlatformWorkerHub,
+    comp_tx: std.sync.Sink<McpAsyncCompletion>,
+    git_env: [str],
+    move job: McpToolAsyncJob,
 ) needs { DiscordTransport, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
     match move job {
         .PlatformAction { flight_id, is_captain, stream_id, caller, op } => {
@@ -481,28 +592,42 @@ priv fn execute_mcp_async_job(
             let token = create_delegate_worktree(repo_source, state_dir, move branch, git_env) catch {
                 ToolError { message } => { resolve_async_error(state, flight_id, is_captain, stream_id, message); return }
             }
-            state.inner.with_mutex { mut st =>
-                st.mcp.completions.push_linear(.WorktreeCreated { flight_id, is_captain, stream_id, token: move token, spec })
-                st.mcp.wake_reactor()
+            match comp_tx.try_send(.WorktreeCreated { flight_id, is_captain, stream_id, token: move token, spec }) {
+                .Ok(_) => state.inner.with_mutex { st => st.mcp.wake_reactor() }
+                .Err(.Full { item }) | .Err(.Closed { item }) => {
+                    McpAsyncCompletion.rollback_and_drop(move item, git_env)
+                    resolve_async_error(state, flight_id, is_captain, stream_id, "server shutting down before worktree admission")
+                }
             }
         }
-        .RollbackWorktree { token } => {
-            if (try UnadmittedWorktree.rollback_with_env(move token, git_env)) is .Err(rb_err) {
-                std.Log.warn("failed to roll back unadmitted MCP worktree: ${rb_err.message}", [])
-            }
-        }
+    }
+}
+
+/// Drains off-reactor `UnadmittedWorktree` rollbacks until the channel closes on daemon shutdown.
+fn run_mcp_rollback_worker(
+    rx: std.sync.Channel<UnadmittedWorktree>,
+    git_env: Vec<str>,
+) needs { std.Log, std.sys.Fs, std.sys.Process } {
+    loop {
+        let token = rx.recv() catch { std.sync.ChannelClosed {} => break }
+        rollback_unadmitted_worktree(move token, git_env.view_of())
     }
 }
 
 /// Supervises off-reactor MCP jobs (Discord REST + git worktree creation) without blocking
 /// SQLite or the Unix reactor.
 fn run_mcp_async_supervisor(
-    rx: std.sync.Channel<McpAsyncJob>, move state: VizServerState, move hub: PlatformWorkerHub, git_env: Vec<str>,
+    rx: std.sync.Channel<McpToolAsyncJob>,
+    move comp_tx: std.sync.Sink<McpAsyncCompletion>,
+    move state: VizServerState,
+    move hub: PlatformWorkerHub,
+    git_env: Vec<str>,
 ) needs { DiscordTransport, std.Log, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
     defer state.release()
     defer hub.release()
-    let dispatch = std.sync.Channel.unbounded<McpAsyncJob>()
-    defer std.sync.Channel.close_drain(move dispatch) { move j => McpAsyncJob.discard(move j) }
+    defer std.sync.Sink.release(move comp_tx)
+    let dispatch = std.sync.Channel.unbounded<McpToolAsyncJob>()
+    defer std.sync.Channel.close_drain(move dispatch) { move _ => {} }
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         loop {
@@ -513,17 +638,18 @@ fn run_mcp_async_supervisor(
                 } else { i += 1u64 }
             }
             let job = rx.recv() catch { std.sync.ChannelClosed {} => break }
-            match dispatch.try_send(move job) {
-                .Ok(_) => tasks.push_linear(fork {
+            if dispatch.try_send(move job) is .Ok(_) {
+                tasks.push_linear(fork {
                     let s = state.share()
                     let h = PlatformWorkerHub { discord: hub.discord.share() }
+                    let ctx = std.sync.Sink.share(comp_tx)
                     defer s.release()
                     defer h.release()
+                    defer std.sync.Sink.release(move ctx)
                     if (try dispatch.recv()) is .Ok(j) {
-                        execute_mcp_async_job(s, h, git_env.view_of(), move j)
+                        execute_mcp_async_job(s, h, ctx, git_env.view_of(), move j)
                     }
                 })
-                .Err(.Full { item }) | .Err(.Closed { item }) => McpAsyncJob.discard(move item)
             }
         }
         std.sync.Channel.close(dispatch)

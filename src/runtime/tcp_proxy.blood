@@ -1,0 +1,769 @@
+/// Optional TCP Bearer-Auth Proxy (`[server] listen` + `token_env`) and automatic loopback
+/// per-thread BLAKE3-authenticated MCP proxy (`127.0.0.1:0` -> Unix socket).
+///
+/// Offloads all routes onto `http.WorkerPool` (zero blocking on the TCP reactor), dials the
+/// local Unix socket directly in worker handlers, and streams any upstream `text/event-stream`
+/// response (`GET /v1/events`, `GET /mcp`, async `POST /mcp`) via `Outcome.Pull` + `PullPipe`.
+namespace viz.runtime
+
+// --- Per-thread BLAKE3-keyed MCP capability tokens ---
+
+/// 256-bit daemon-lifetime secret key used to mint and verify per-thread MCP bearer tokens.
+/// Token wire format: `v1.<thread_id>.<64-hex-blake3-keyed-tag>`.
+pub struct McpTokenKey {
+    priv key: std.Redacted<[u8; 32]>
+}
+
+/// Constructs an `McpTokenKey` from 32 raw key bytes (for tests and deterministic verification).
+pub fn McpTokenKey.from_bytes(bytes: [u8; 32]) -> McpTokenKey {
+    McpTokenKey { key: std.Redacted.new(bytes) }
+}
+
+/// Draws 32 CSPRNG bytes from `std.sys.Random`. Fails closed on RNG failure so the daemon
+/// never binds an unauthenticated loopback MCP listener.
+pub fn McpTokenKey.generate() -> McpTokenKey needs { std.sys.Random } fails { Error } {
+    let raw = std.sys.Random.bytes(32u64) catch { _ => fail Error.Unavailable }
+    if raw.len() != 32u64 { fail Error.Unavailable }
+    let arr: [u8; 32] = [
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+        raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+        raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
+        raw[24], raw[25], raw[26], raw[27], raw[28], raw[29], raw[30], raw[31],
+    ]
+    McpTokenKey.from_bytes(arr)
+}
+
+priv fn McpTokenKey.tag_hex(key: McpTokenKey, thread: viz.core.Thread) -> str {
+    let msg = "viz-mcp-thread:${thread.value}"
+    let raw_key = key.key.expose().to_owned()
+    let tag = std.hash.blake3_keyed(raw_key, std.bytes.of_str(msg).view_of())
+    std.enc.hex_32(tag)
+}
+
+/// Mints a thread-bound bearer token (`v1.<tid>.<64-hex>`) for `thread`.
+pub fn McpTokenKey.mint_thread_token(key: McpTokenKey, thread: viz.core.Thread) -> std.Redacted<str> {
+    let tag = key.tag_hex(thread)
+    std.Redacted.new("v1.${thread.value}.$tag")
+}
+
+/// Verifies `presented` in constant time and returns the authenticated `viz.core.Thread`.
+pub fn McpTokenKey.verify_thread_token(key: McpTokenKey, presented: str) -> Option<viz.core.Thread> {
+    let .Ok(rest) = try std.text.strip_prefix(presented, "v1.") else { return .None }
+    let .Ok(parts) = try std.text.split_once(rest, ".") else { return .None }
+    let tid_str = parts.before
+    let tag_str = parts.after
+    if tag_str.len() != 64u64 { return .None }
+    let tid_opt: Option<u64> = try std.num.parse_u64(tid_str)
+    let .Some(tid) = tid_opt else { return .None }
+    if tid == 0u64 || tid > std.i64.MAX.to_u64() || "$tid" != tid_str { return .None }
+    let thread = viz.core.Thread { value: tid }
+    let expected = key.tag_hex(thread)
+    if !std.crypto.ct_eq(std.bytes.of_str(expected).view_of(), std.bytes.of_str(tag_str).view_of()) {
+        return .None
+    }
+    .Some(thread)
+}
+
+// --- Shared PullPipe for Outcome.Pull streaming (used by tcp_proxy.blood and mcp_server.blood) ---
+
+priv const PULL_PIPE_HIGH_WATER: u64 = 262_144u64
+priv const PULL_PIPE_BACKPRESSURE_NS: u64 = 5_000_000u64
+
+struct PullPipeInner {
+    buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    eof: bool = false
+    err: bool = false
+    cancelled: bool = false
+}
+
+struct PullPipe {
+    inner: std.sync.Shared<std.sync.Mutex<PullPipeInner>>
+}
+
+fn PullPipe.new() -> PullPipe {
+    PullPipe { inner: std.sync.Shared.new_mutex(PullPipeInner {}) }
+}
+
+fn PullPipe.share(p: PullPipe) -> PullPipe {
+    PullPipe { inner: std.sync.Shared.share(p.inner) }
+}
+
+fn PullPipe.release(move p: PullPipe) {
+    let PullPipe { inner } = move p
+    std.sync.Shared.release_mutex(move inner)
+}
+
+/// Drains buffered bytes from `p` into `out` and reports the next `http.PullStep`.
+fn PullPipe.drain(p: PullPipe, mut out: std.bytes.Bytes) -> http.PullStep {
+    p.inner.with_mutex { mut inner =>
+        if !inner.buf.is_empty() {
+            out.push_bytes(inner.buf.view_of())
+            inner.buf.clear()
+            return .More
+        }
+        if inner.err { return .Abort }
+        if inner.eof { return .Done }
+        .Wait
+    }
+}
+
+// --- TCP / Loopback Proxy State & Auth ---
+
+/// Proxy exposure and authentication policy.
+/// `McpOnly` carries a mandatory `McpTokenKey`, enforcing fail-closed auth by construction.
+enum TcpProxyAuth {
+    Full(Option<std.Redacted<str>>)
+    McpOnly(McpTokenKey)
+}
+
+priv linear struct PendingUnixFd {
+    priv request_id: u64
+    priv conn_raw: u64
+    priv fd: std.os.Fd
+}
+
+priv linear struct PullFlightEntry {
+    priv flight_raw: u64
+    priv conn_raw: u64
+    priv pipe: PullPipe
+    priv cancel: std.tasks.CancelSource
+}
+
+priv linear struct TcpProxyInner {
+    priv next_flight: u64 = 1u64
+    priv tcp_handle: http.ServerHandle
+    priv active_conns: Set<u64> = Set.new<u64>()
+    priv pending_fds: Vec<PendingUnixFd>
+    priv entries: Vec<PullFlightEntry>
+    priv relay_tx: std.sync.Sink<ProxyRelayJob>
+}
+
+priv linear struct ProxyRelayJob {
+    priv stream: http.HttpStream
+    priv pipe: PullPipe
+    priv cancel: std.tasks.CancelSource
+    priv wake: http.ServerHandle
+}
+
+priv fn ProxyRelayJob.release(move job: ProxyRelayJob) needs { http.Tls, std.sys.Net, std.sys.Poll } {
+    let ProxyRelayJob { stream, pipe, cancel, wake } = move job
+    http.HttpStream.close(move stream)
+    pipe.release()
+    cancel.close()
+    wake.release()
+}
+
+priv struct TcpProxyState {
+    priv inner: std.sync.Shared<std.sync.Mutex<TcpProxyInner>>
+}
+
+priv fn TcpProxyState.share(s: TcpProxyState) -> TcpProxyState {
+    TcpProxyState { inner: std.sync.Shared.share(s.inner) }
+}
+
+priv fn TcpProxyState.release(move s: TcpProxyState) needs { std.sys.Net } {
+    let TcpProxyState { inner } = move s
+    std.sync.Shared.release_mutex_with(move inner) { move tbl =>
+        let TcpProxyInner { tcp_handle, pending_fds, entries, relay_tx, .. } = move tbl
+        tcp_handle.release()
+        std.sync.Sink.release(move relay_tx)
+        std.Vec.drain_with(move pending_fds) { move item =>
+            let PendingUnixFd { fd, .. } = move item
+            std.sys.Net.close_quiet(move fd)
+        }
+        std.Vec.drain_with(move entries) { move entry =>
+            let PullFlightEntry { pipe, cancel, .. } = move entry
+            pipe.inner.with_mutex { mut p => p.cancelled = true }
+            cancel.cancel()
+            pipe.release()
+            cancel.close()
+        }
+    }
+}
+
+priv fn TcpProxyState.mark_conn_active(s: TcpProxyState, conn_raw: u64) {
+    s.inner.with_mutex { mut tbl =>
+        let _ = tbl.active_conns.insert(conn_raw)
+    }
+}
+
+priv fn TcpProxyState.store_pending_fd(s: TcpProxyState, request_id: u64, conn_raw: u64, move fd: std.os.Fd) {
+    s.inner.with_mutex { mut tbl =>
+        tbl.pending_fds.push_linear(PendingUnixFd { request_id, conn_raw, fd: move fd })
+    }
+}
+
+priv fn TcpProxyState.take_pending_fd(s: TcpProxyState, request_id: u64) -> Option<std.os.Fd> {
+    s.inner.with_mutex { mut tbl =>
+        let i: u64 = 0u64
+        while i < tbl.pending_fds.len_linear() {
+            if tbl.pending_fds[i].request_id == request_id {
+                if (try tbl.pending_fds.swap_remove(i)) is .Ok(item) {
+                    let PendingUnixFd { fd, .. } = move item
+                    return .Some(move fd)
+                }
+                return .None
+            }
+            i += 1u64
+        }
+        .None
+    }
+}
+
+/// Registers a pull flight ONLY if `conn_raw` has not already closed (`on_close`),
+/// preventing a race where early client disconnect leaks a relay task.
+priv fn TcpProxyState.register_flight(
+    s: TcpProxyState,
+    conn_raw: u64,
+    move pipe: PullPipe,
+    move cancel: std.tasks.CancelSource,
+) -> Option<(u64, http.ServerHandle)> {
+    let res: Result<(u64, http.ServerHandle), (PullPipe, std.tasks.CancelSource)> = s.inner.with_mutex { mut tbl =>
+        if !tbl.active_conns.contains(conn_raw) {
+            return .Err((move pipe, move cancel))
+        }
+        let fid = tbl.next_flight
+        tbl.next_flight += 1u64
+        tbl.entries.push_linear(PullFlightEntry {
+            flight_raw: fid,
+            conn_raw,
+            pipe: move pipe,
+            cancel: move cancel,
+        })
+        .Ok((fid, tbl.tcp_handle.share()))
+    }
+    match move res {
+        .Ok(pair) => .Some(move pair)
+        .Err((p, c)) => {
+            p.inner.with_mutex { mut pi => pi.cancelled = true }
+            c.cancel()
+            p.release()
+            c.close()
+            .None
+        }
+    }
+}
+
+priv fn TcpProxyState.remove_flight(s: TcpProxyState, flight_raw: u64) {
+    let removed: Option<(PullPipe, std.tasks.CancelSource)> = s.inner.with_mutex { mut tbl =>
+        let i: u64 = 0u64
+        while i < tbl.entries.len_linear() {
+            if tbl.entries[i].flight_raw == flight_raw {
+                if (try tbl.entries.swap_remove(i)) is .Ok(entry) {
+                    let PullFlightEntry { pipe, cancel, .. } = move entry
+                    return .Some((move pipe, move cancel))
+                }
+                return .None
+            }
+            i += 1u64
+        }
+        .None
+    }
+    if move removed is .Some((pipe, cancel)) {
+        pipe.inner.with_mutex { mut p => p.cancelled = true }
+        cancel.cancel()
+        pipe.release()
+        cancel.close()
+    }
+}
+
+priv fn TcpProxyState.cancel_conn(s: TcpProxyState, conn_raw: u64) needs { std.sys.Net } {
+    let (removed, dropped_fds) = s.inner.with_mutex { mut tbl =>
+        let _ = tbl.active_conns.remove(conn_raw)
+        let fds = Vec.new_linear<PendingUnixFd>()
+        let j: u64 = 0u64
+        while j < tbl.pending_fds.len_linear() {
+            if tbl.pending_fds[j].conn_raw == conn_raw {
+                if (try tbl.pending_fds.swap_remove(j)) is .Ok(item) {
+                    fds.push_linear(move item)
+                }
+            } else {
+                j += 1u64
+            }
+        }
+        let dropped = Vec.new_linear<PullFlightEntry>()
+        let i: u64 = 0u64
+        while i < tbl.entries.len_linear() {
+            if tbl.entries[i].conn_raw == conn_raw {
+                if (try tbl.entries.swap_remove(i)) is .Ok(entry) {
+                    dropped.push_linear(move entry)
+                }
+            } else {
+                i += 1u64
+            }
+        }
+        (move dropped, move fds)
+    }
+    std.Vec.drain_with(move dropped_fds) { move item =>
+        let PendingUnixFd { fd, .. } = move item
+        std.sys.Net.close_quiet(move fd)
+    }
+    std.Vec.drain_with(move removed) { move entry =>
+        let PullFlightEntry { pipe, cancel, .. } = move entry
+        pipe.inner.with_mutex { mut p => p.cancelled = true }
+        cancel.cancel()
+        pipe.release()
+        cancel.close()
+    }
+}
+
+priv fn TcpProxyState.cancel_all(s: TcpProxyState) needs { std.sys.Net } {
+    let (drained, drained_fds) = s.inner.with_mutex { mut tbl =>
+        tbl.active_conns.clear()
+        std.sync.Sink.close(tbl.relay_tx)
+        let fds = std.mem.replace<Vec<PendingUnixFd>>(mut tbl.pending_fds, Vec.new_linear<PendingUnixFd>())
+        let ents = std.mem.replace<Vec<PullFlightEntry>>(mut tbl.entries, Vec.new_linear<PullFlightEntry>())
+        (move ents, move fds)
+    }
+    std.Vec.drain_with(move drained_fds) { move item =>
+        let PendingUnixFd { fd, .. } = move item
+        std.sys.Net.close_quiet(move fd)
+    }
+    std.Vec.drain_with(move drained) { move entry =>
+        let PullFlightEntry { pipe, cancel, .. } = move entry
+        pipe.inner.with_mutex { mut p => p.cancelled = true }
+        cancel.cancel()
+        pipe.release()
+        cancel.close()
+    }
+}
+
+priv fn TcpProxyState.drain_flight(s: TcpProxyState, flight_raw: u64, mut out: std.bytes.Bytes) -> http.PullStep {
+    let pipe_opt: Option<PullPipe> = s.inner.with_mutex { tbl =>
+        let i: u64 = 0u64
+        while i < tbl.entries.len_linear() {
+            if tbl.entries[i].flight_raw == flight_raw {
+                return .Some(tbl.entries[i].pipe.share())
+            }
+            i += 1u64
+        }
+        .None
+    }
+    let .Some(pipe) = move pipe_opt else { return .Abort }
+    let step = pipe.drain(mut out)
+    pipe.release()
+    if step is .Done | .Abort {
+        s.remove_flight(flight_raw)
+    }
+    step
+}
+
+// --- Unified Unix Forwarding (Buffers Normal Responses, Streams Any text/event-stream) ---
+
+priv fn build_unix_forward_req(
+    req: http.Request,
+    path_str: str,
+    query_str: str,
+    forced_thread: Option<viz.core.Thread>,
+) -> http.ClientRequest {
+    let url = if query_str.is_empty() {
+        "http://localhost$path_str"
+    } else {
+        "http://localhost$path_str?$query_str"
+    }
+    let out = http.ClientRequest.new(req.method(), url)
+        .with_max_response_bytes(std.u64.MAX)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 5_000u64,
+            headers_ms: 0u64,
+            total_ms: 0u64,
+            idle_ms: 0u64,
+        })
+    for hname in [
+        "Accept", "Content-Type", "X-Viz-Filename", "X-Viz-Mime", "Last-Event-ID", "Idempotency-Key",
+        "Mcp-Session-Id", "MCP-Protocol-Version", "Mcp-Method", "Mcp-Name", "Origin",
+    ] {
+        if req.header(hname) is .Some(val) {
+            let next = out.clone()
+            if (try next.with_header(hname, val)) is .Ok(updated) {
+                out = updated
+            }
+        }
+    }
+    match forced_thread {
+        .Some(tid) => {
+            // McpOnly: STRIP any client-supplied X-Viz-Thread and INJECT the server-authenticated thread ID.
+            let next = out.clone()
+            if (try next.with_header("X-Viz-Thread", "${tid.value}")) is .Ok(updated) {
+                out = updated
+            }
+        }
+        .None => {
+            if req.header("X-Viz-Thread") is .Some(val) {
+                let next = out.clone()
+                if (try next.with_header("X-Viz-Thread", val)) is .Ok(updated) {
+                    out = updated
+                }
+            }
+        }
+    }
+    if !req.body_bytes().is_empty() {
+        out = out.with_bytes_body(req.body_bytes().to_vec())
+    }
+    out
+}
+
+priv fn collect_forwarded_response_headers(stream: http.HttpStream) -> Vec<(str, str)> {
+    let headers: Vec<(str, str)> = []
+    for hname in [
+        "X-Viz-Digest", "X-Viz-Filename", "X-Viz-Size",
+        "Mcp-Session-Id", "MCP-Protocol-Version", "Cache-Control", "X-Accel-Buffering", "Allow",
+    ] {
+        if stream.header(hname) is .Some(v) {
+            headers.push((hname.clone(), v))
+        }
+    }
+    headers
+}
+
+priv fn proxy_unix_request(
+    state: TcpProxyState,
+    auth: TcpProxyAuth,
+    meta: http.RequestMeta,
+    req: http.Request,
+    path_str: str,
+    query_str: str,
+) -> http.Outcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let forced_thread: Option<viz.core.Thread> = match auth {
+        .McpOnly(key) => match req.bearer() {
+            .Some(presented) => match key.verify_thread_token(presented) {
+                .Some(tid) => .Some(tid)
+                .None => return .Reply(api_err_response(401u16, "unauthorized", "missing or invalid bearer token"))
+            }
+            .None => return .Reply(api_err_response(401u16, "unauthorized", "missing or invalid bearer token"))
+        }
+        .Full(_) => .None
+    }
+
+    provide { http.TlsNone } {
+        let .Some(fd) = state.take_pending_fd(meta.request_id) else {
+            return .Reply(api_err_response(502u16, "bad_gateway", "local viz daemon unavailable"))
+        }
+        let fwd = build_unix_forward_req(req, path_str, query_str, forced_thread)
+        let cfg = http.StreamConfig {
+            allow_http: true,
+            allow_private_ips: true,
+            max_body_bytes: .None,
+        }
+        let stream = match (try http.HttpStream.open_fd(move fd, fwd, cfg)) {
+            .Ok(s) => move s
+            .Err(_) => return .Reply(api_err_response(502u16, "bad_gateway", "upstream request failed"))
+        }
+
+        let status = stream.status()
+        let ct_opt = stream.header("Content-Type")
+        let extra_headers = collect_forwarded_response_headers(stream)
+        let is_sse = status == 200u16
+            && (match ct_opt {
+                .Some(ct) => std.text.ascii_lower_str(ct).contains("text/event-stream")
+                .None => false
+            })
+
+        if is_sse {
+            if meta.conn_id.raw() == 0u64 {
+                http.HttpStream.close(move stream)
+                return .Reply(api_err_response(400u16, "bad_request", "SSE requires live connection"))
+            }
+            let pipe = PullPipe.new()
+            let cancel = std.tasks.CancelSource.new()
+            let .Some((flight_raw, wake)) = state.register_flight(meta.conn_id.raw(), pipe.share(), cancel.share()) else {
+                http.HttpStream.close(move stream)
+                pipe.release()
+                cancel.close()
+                return .Reply(api_err_response(503u16, "unavailable", "client connection closed"))
+            }
+            let job = ProxyRelayJob {
+                stream: move stream,
+                pipe: move pipe,
+                cancel: move cancel,
+                wake: move wake,
+            }
+            let relay_sink = state.inner.with_mutex { tbl => std.sync.Sink.share(tbl.relay_tx) }
+            let sent = match relay_sink.try_send(move job) {
+                .Ok(_) => true
+                .Err(.Full { item }) | .Err(.Closed { item }) => {
+                    ProxyRelayJob.release(move item)
+                    false
+                }
+            }
+            std.sync.Sink.release(move relay_sink)
+            if !sent {
+                state.remove_flight(flight_raw)
+                return .Reply(api_err_response(503u16, "unavailable", "SSE relay shutting down"))
+            }
+            let head = http.ResponseHead.sse()
+            for (k, v) in extra_headers {
+                let next_head = head.clone()
+                if (try next_head.with_header(k, v)) is .Ok(updated) {
+                    head = move updated
+                }
+            }
+            return .Pull {
+                head: move head,
+                flight: http.FlightId.new(flight_raw),
+            }
+        }
+
+        defer http.HttpStream.close(move stream)
+        let body = match (try stream.read_all_bytes()) {
+            .Ok(b) => move b
+            .Err(_) => return .Reply(api_err_response(502u16, "bad_gateway", "upstream body read failed"))
+        }
+        let resp = if body.is_empty() && ct_opt.is_none() {
+            http.Response.empty(status)
+        } else {
+            http.Response.bytes(status, move body).with_content_type(ct_opt ?? "application/octet-stream")
+        }
+        for (k, v) in extra_headers {
+            resp = resp.with_header(k, v)
+        }
+        .Reply(move resp)
+    }
+}
+
+priv layer TcpProxyWorkerHandler(
+    state: TcpProxyState,
+    auth: TcpProxyAuth,
+): http.WorkerHandler needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.match_status == 404u16 {
+            return .Reply(api_err_response(404u16, "not_found", "route not found"))
+        }
+        if meta.match_status == 405u16 {
+            return .Reply(http.Response.wrong_method_json(req.allow))
+        }
+        let path_str = match (try std.text.from_utf8_slice(req.path())) {
+            .Ok(s) => s
+            .Err(_) => return .Reply(api_err_response(400u16, "bad_request", "invalid UTF-8 in request path"))
+        }
+        let query_str = match (try std.text.from_utf8_slice(req.query())) {
+            .Ok(s) => s
+            .Err(_) => return .Reply(api_err_response(400u16, "bad_request", "invalid UTF-8 in request query"))
+        }
+        proxy_unix_request(state, auth, meta, req, path_str, query_str)
+    }
+}
+
+priv layer TcpProxyExchange(state: TcpProxyState, sock_path: str, auth: TcpProxyAuth): http.Exchange needs { std.sys.Unix, std.sys.Net } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        if auth is .Full(_) {
+            b.add_with_plan(.Get, "/v1/health", ROUTE_HEALTH, .Worker { max_bytes: .None })?
+            b.add_with_plan(.Get, "/v1/snapshot", ROUTE_SNAPSHOT, .Worker { max_bytes: .None })?
+            b.add_with_plan(.Get, "/v1/events", ROUTE_EVENTS, .Worker { max_bytes: .None })?
+            b.add_with_plan(.Post, "/v1/commands", ROUTE_COMMANDS, .Worker { max_bytes: .None })?
+            b.add_with_plan(.Post, "/v1/history", ROUTE_HISTORY, .Worker { max_bytes: .None })?
+            b.add_with_plan(.Get, "/v1/usage", ROUTE_USAGE, .Worker { max_bytes: .None })?
+            b.add_with_plan(.Post, "/v1/blobs", ROUTE_BLOBS_PUT, .Worker { max_bytes: .None })?
+            b.add_with_plan(.Get, "/v1/blobs/{digest}", ROUTE_BLOBS_GET, .Worker { max_bytes: .None })?
+            b.add_with_plan(.Post, "/v1/blobs/gc", ROUTE_BLOBS_GC, .Worker { max_bytes: .None })?
+            b.add_with_plan(.Get, "/v1/platforms", ROUTE_PLATFORMS, .Worker { max_bytes: .None })?
+        }
+        b.add_with_plan(.Post, "/mcp", ROUTE_MCP_POST, .Worker { max_bytes: .None })?
+        b.add_with_plan(.Get, "/mcp", ROUTE_MCP_GET, .Worker { max_bytes: .None })?
+        b.add_with_plan(.Delete, "/mcp", ROUTE_MCP_DELETE, .Worker { max_bytes: .None })?
+    }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        match auth {
+            .Full(.Some(expected)) => {
+                let ok = match req.bearer() {
+                    .Some(presented) => expected.eq_str(presented)
+                    .None => false
+                }
+                if !ok {
+                    return .Reply(api_err_response(401u16, "unauthorized", "missing or invalid bearer token"))
+                }
+            }
+            .Full(.None) => {}
+            .McpOnly(key) => {
+                let ok = match req.bearer() {
+                    .Some(presented) => key.verify_thread_token(presented).is_some()
+                    .None => false
+                }
+                if !ok {
+                    return .Reply(api_err_response(401u16, "unauthorized", "missing or invalid bearer token"))
+                }
+            }
+        }
+        if meta.conn_id.raw() != 0u64 {
+            state.mark_conn_active(meta.conn_id.raw())
+        }
+        if meta.match_status == 200u16 {
+            let fd = std.sys.Unix.connect(sock_path) catch {
+                std.sys.IoError { .. } => return .Reply(api_err_response(502u16, "bad_gateway", "local viz daemon unavailable"))
+            }
+            state.store_pending_fd(meta.request_id, meta.conn_id.raw(), move fd)
+        }
+        .Proceed
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.match_status == 404u16 {
+            return .Reply(api_err_response(404u16, "not_found", "route not found"))
+        }
+        if meta.match_status == 405u16 {
+            return .Reply(http.Response.wrong_method_json(req.allow))
+        }
+        .Reply(api_err_response(503u16, "unavailable", "proxy worker pool unavailable"))
+    }
+
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        state.drain_flight(flight.raw(), mut out)
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        if meta.conn_id.raw() == 0u64 { return }
+        state.cancel_conn(meta.conn_id.raw())
+    }
+}
+
+priv fn proxy_pull_relay_task(
+    ch: std.sync.Channel<ProxyRelayJob>,
+) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let job = ch.recv() catch {
+        std.sync.ChannelClosed {} => return
+    }
+    let ProxyRelayJob { stream, pipe, cancel, wake } = move job
+    defer wake.release()
+    defer cancel.close()
+    defer pipe.release()
+    defer http.HttpStream.close(move stream)
+    let tok = cancel.token()
+    loop {
+        if std.tasks.scope_cancelled() || cancel.is_cancelled() || (pipe.inner.with_mutex { inner => inner.cancelled }) {
+            break
+        }
+        // Apply natural backpressure when the TCP consumer falls behind without inventing a rejection cap.
+        while !std.tasks.scope_cancelled() && !cancel.is_cancelled() {
+            let over_hwm = pipe.inner.with_mutex { inner => !inner.cancelled && inner.buf.len() >= PULL_PIPE_HIGH_WATER }
+            if !over_hwm { break }
+            wake.wake()
+            let _ = tok.wait_timeout(PULL_PIPE_BACKPRESSURE_NS)
+        }
+        if std.tasks.scope_cancelled() || cancel.is_cancelled() || (pipe.inner.with_mutex { inner => inner.cancelled }) {
+            break
+        }
+        match (try stream.next_chunk_with_cancel(tok)) {
+            .Ok(.Some(bytes)) => {
+                if !bytes.is_empty() {
+                    pipe.inner.with_mutex { mut inner =>
+                        inner.buf.push_bytes(bytes.view_of())
+                    }
+                    wake.wake()
+                }
+            }
+            .Ok(.None) => {
+                pipe.inner.with_mutex { mut inner => inner.eof = true }
+                wake.wake()
+                break
+            }
+            .Err(http.ClientError.Request { kind: .Cancelled, .. }) => break
+            .Err(http.ClientError.Request { kind: .Timeout { phase: .Idle }, .. }) => continue
+            .Err(_) => {
+                pipe.inner.with_mutex { mut inner => inner.err = true }
+                wake.wake()
+                break
+            }
+        }
+    }
+}
+
+priv fn proxy_pull_supervisor(
+    rx: std.sync.Channel<ProxyRelayJob>,
+) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let dispatch = std.sync.Channel.unbounded<ProxyRelayJob>()
+    defer std.sync.Channel.close_drain(move dispatch) { move j => ProxyRelayJob.release(move j) }
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        loop {
+            let i: u64 = 0u64
+            while i < tasks.len_linear() {
+                if std.tasks.Task.is_finished(tasks[i]) {
+                    if (try tasks.swap_remove(i)) is .Ok(done) { std.tasks.Task.join_ok(move done) }
+                } else {
+                    i += 1u64
+                }
+            }
+            let job = rx.recv() catch {
+                std.sync.ChannelClosed {} => break
+            }
+            match dispatch.try_send(move job) {
+                .Ok(_) => tasks.push_linear(fork { proxy_pull_relay_task(dispatch) })
+                .Err(.Full { item }) | .Err(.Closed { item }) => ProxyRelayJob.release(move item)
+            }
+        }
+        std.sync.Channel.close(dispatch)
+        std.Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+/// Runs the bound TCP or loopback MCP proxy server until `handle.shutdown()` is called.
+fn run_tcp_proxy(
+    bound_ch: std.sync.Channel<http.BoundServer>,
+    sock_path: str,
+    auth: TcpProxyAuth,
+) needs { std.Log, std.tasks.Tasks, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let bound = bound_ch.recv() catch {
+        std.sync.ChannelClosed {} => return
+    }
+    let tcp_handle = bound.handle()
+    defer tcp_handle.release()
+    provide { http.TlsNone, http.SseHub.None } {
+        let relay_rx = std.sync.Channel.unbounded<ProxyRelayJob>()
+        defer std.sync.Channel.close_drain(move relay_rx) { move j => ProxyRelayJob.release(move j) }
+        let relay_tx = relay_rx.sink()
+        let proxy_state = TcpProxyState {
+            inner: std.sync.Shared.new_mutex(TcpProxyInner {
+                tcp_handle: tcp_handle.share(),
+                pending_fds: Vec.new_linear<PendingUnixFd>(),
+                entries: Vec.new_linear<PullFlightEntry>(),
+                relay_tx,
+            }),
+        }
+        defer proxy_state.release()
+        let worker_state = proxy_state.share()
+        defer worker_state.release()
+        let ex_state = proxy_state.share()
+        defer ex_state.release()
+        let worker_pool = match (try http.WorkerPool.new(http.WorkerConfig {
+            offload: http.OffloadOptions { max_in_flight: 64u64 },
+            workers: 0u64,
+            max_response_bytes: std.u64.MAX,
+        })) {
+            .Ok(p) => p
+            .Err(_) => {
+                bound.close()
+                std.Log.warn("tcp proxy failed to create worker pool", [])
+                return
+            }
+        }
+        defer worker_pool.release()
+        provide { TcpProxyWorkerHandler(worker_state, auth.clone()) } {
+            scope {
+                let pool_task = fork { worker_pool.run() }
+                let relay_task = fork { proxy_pull_supervisor(relay_rx) }
+                provide { http.WorkerLane.FromPool(worker_pool), http.PipeLane.None, http.Ticker.None, TcpProxyExchange(ex_state, sock_path, auth) } {
+                    try {
+                        bound.run()?
+                    } catch {
+                        std.sys.IoError { kind, path } => {
+                            std.Log.warn("tcp proxy exited with io error: ${std.text.show(kind)} ($path)", [])
+                        }
+                        http.RouteConflict.Duplicate { .. }
+                        | http.RouteConflict.AmbiguousParam { .. }
+                        | http.RouteConflict.AmbiguousAffix { .. }
+                        | http.RouteConflict.DuplicateRouteId { .. }
+                        | http.RouteConflict.InvalidPattern { .. }
+                        | http.RouteConflict.BacktrackLimitExceeded { .. } => {
+                            std.Log.warn("tcp proxy exited with route conflict", [])
+                        }
+                    }
+                }
+                proxy_state.cancel_all()
+                worker_pool.close()
+                std.tasks.Task.join_ok(move pool_task)
+                std.tasks.Task.join_ok(move relay_task)
+            }
+        }
+    }
+}

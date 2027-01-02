@@ -916,6 +916,50 @@ priv fn load_discord_uploads(
     files
 }
 
+/// Non-blocking pre-flight validation of a Discord send target (profile existence, bot readiness,
+/// channel policy, attachment count and total size <= 25 MiB) without network I/O so callers can
+/// reject invalid external targets before committing local state.
+pub fn DiscordRestHub.precheck_send(
+    h: DiscordRestHub,
+    profile: Option<viz.core.PlatformProfile>,
+    caller: Option<viz.core.Thread>,
+    channel: viz.core.DiscordChannelId,
+    content: str,
+    upload_count: u64,
+    total_upload_bytes: u64,
+) fails { PlatformRpcError } {
+    let bot_idx = h.resolve_bot(profile, caller)?
+    let ch = discord.ChannelId.new(channel.value)
+    let check: Result<(), str> = h.bots[bot_idx].with_mutex { sb =>
+        if sb.check_rest_ready() is .Err(msg) {
+            return .Err(msg)
+        }
+        let dm_recipient = sb.dm_channels.lookup(ch)
+        match sb.policy.allows_outbound_channel(ch, dm_recipient) {
+            .Allowed => .Ok(())
+            .Denied(denial) => {
+                if dm_recipient.is_none() && sb.policy.could_allow_dm() {
+                    .Ok(())
+                } else {
+                    .Err("channel policy refused outbound action: $denial")
+                }
+            }
+        }
+    }
+    if check is .Err(message) {
+        fail PlatformRpcError { kind: .Refused, message }
+    }
+    if content.trim().is_empty() && upload_count == 0u64 {
+        fail PlatformRpcError { kind: .Refused, message: "Discord message must contain text or at least one attachment" }
+    }
+    if upload_count > discord.MAX_FILES_PER_MESSAGE {
+        fail PlatformRpcError { kind: .Refused, message: "too many Discord attachments (maximum is ${discord.MAX_FILES_PER_MESSAGE})" }
+    }
+    if total_upload_bytes > discord.MAX_FILE_BYTES {
+        fail PlatformRpcError { kind: .Refused, message: "total attachment size exceeds ${discord.MAX_FILE_BYTES} bytes (25 MiB) Discord limit" }
+    }
+}
+
 /// Straight-line `POST /v1/platforms/discord/send` handler (2000-char chunking + attachments + DM lookup + 429 retry).
 pub fn DiscordRestHub.send(
     h: DiscordRestHub,

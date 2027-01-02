@@ -152,6 +152,13 @@ fn resolve_thread_tx(mut tx: sql.Tx, thread: viz.core.Thread) -> Option<viz.core
     .Some(target_from_cols(row.project_id, row.id))
 }
 
+@derive(sql.Row)
+priv struct McpCallerRow {
+    priv project_id: Option<u64>
+    priv id: u64
+    priv kind: str
+}
+
 fn resolve_thread_db(thread: viz.core.Thread) -> Option<viz.core.Target> needs { sql.Db } fails { sql.Error } {
     if !valid_sql_id(thread.value) { return .None }
     let tid = thread.value
@@ -159,6 +166,17 @@ fn resolve_thread_db(thread: viz.core.Thread) -> Option<viz.core.Target> needs {
         return .None
     }
     .Some(target_from_cols(row.project_id, row.id))
+}
+
+/// Targeted O(1) lookup for `X-Viz-Thread` resolution without loading the full catalog.
+pub fn Store.resolve_mcp_caller(s: Store, thread: viz.core.Thread) -> Option<(viz.core.Target, bool)> needs { sql.Db } fails { sql.Error } {
+    let _ = s.machine
+    if !valid_sql_id(thread.value) { return .None }
+    let tid = thread.value
+    let .Some(row) = sql"SELECT project_id, id, kind FROM threads WHERE id=$tid".query_opt<McpCallerRow>()? else {
+        return .None
+    }
+    .Some((target_from_cols(row.project_id, row.id), row.kind == "captain"))
 }
 
 fn thread_exists(target: viz.core.Target) -> bool needs { sql.Db } fails { sql.Error } {

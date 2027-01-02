@@ -151,6 +151,18 @@ pub fn PlatformHub.platform_infos(h: PlatformHub, catalog: view viz.core.Catalog
     h.discord.platform_infos(catalog)
 }
 
+pub fn PlatformHub.precheck_discord_send(
+    h: PlatformHub,
+    profile: Option<viz.core.PlatformProfile>,
+    caller: Option<viz.core.Thread>,
+    channel: viz.core.DiscordChannelId,
+    content: str,
+    upload_count: u64,
+    total_upload_bytes: u64,
+) fails { PlatformRpcError } {
+    h.discord.rest.precheck_send(profile, caller, channel, content, upload_count, total_upload_bytes)?
+}
+
 pub fn PlatformHub.step(
     mut h: PlatformHub,
     mut r: Runtime,

@@ -386,6 +386,76 @@ priv fn HttpClient.request_json<T: std.Json>(
     decode_json_response<T>(status, bytes)?
 }
 
+priv fn HttpClient.open_stream_with_cancel(
+    mut c: HttpClient,
+    method: http.Method,
+    path_and_query: str,
+    headers: [(str, str)],
+    move body: Option<Vec<u8>>,
+    timeout: http.ClientTimeout,
+    max_body_bytes: Option<u64>,
+    cancel: std.tasks.CancelToken,
+) -> http.HttpStream needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } fails { HttpClientError } {
+    let url = match c.kind {
+        .Http { base_url, .. } => "$base_url$path_and_query"
+        .Unix { .. } | .Ssh { .. } => "http://localhost$path_and_query"
+    }
+    let req = http.ClientRequest.new(method, url)
+        .with_timeout(timeout)
+        .with_max_response_bytes(max_body_bytes ?? std.u64.MAX)
+    for (k, v) in headers {
+        req = req.with_header(k, v) catch {
+            _ => fail HttpClientError.Protocol("invalid request header '$k'")
+        }
+    }
+    if c.kind is .Http { bearer: .Some(secret), .. } {
+        req = req.with_bearer(secret.expose().to_owned()) catch {
+            _ => fail HttpClientError.Protocol("invalid bearer token header")
+        }
+    }
+    if move body is .Some(raw) {
+        req = req.with_bytes_body(move raw)
+    }
+    let cfg = http.StreamConfig {
+        allow_http: true,
+        allow_private_ips: true,
+        max_body_bytes,
+    }
+    match c.kind {
+        .Unix { socket } => {
+            let fd = std.sys.Unix.connect(socket) catch {
+                std.sys.IoError { kind, .. } => fail HttpClientError.Connect(kind.message())
+            }
+            provide { http.TlsNone } {
+                http.HttpStream.open_fd_with_cancel(move fd, req, cfg, cancel) catch {
+                    err => fail map_http_client_err(err, "")
+                }
+            }
+        }
+        .Ssh { local_sock } => {
+            c.drain_ssh_stderr()
+            let fd = std.sys.Unix.connect(local_sock) catch {
+                std.sys.IoError { kind, .. } => {
+                    let diag = c.recent_stderr()
+                    fail HttpClientError.Connect(if diag.is_empty() { kind.message() } else { diag })
+                }
+            }
+            provide { http.TlsNone } {
+                http.HttpStream.open_fd_with_cancel(move fd, req, cfg, cancel) catch {
+                    err => fail map_http_client_err(err, c.recent_stderr())
+                }
+            }
+        }
+        .Http { .. } => {
+            provide { http.DnsLookup } {
+                http.HttpStream.open_with_cancel(req, cfg, cancel) catch {
+                    err => fail map_http_client_err(err, "")
+                }
+            }
+        }
+    }
+}
+
 /// Opens a raw Streamable HTTP `/mcp` request (`POST`, `GET`, or `DELETE`) over this client.
 pub fn HttpClient.open_mcp_request(
     mut c: HttpClient,
@@ -403,6 +473,26 @@ pub fn HttpClient.open_mcp_request(
         idle_ms: 0u64,
     }
     c.open_stream(method, "/mcp", headers, move body, timeout, .Some(std.u64.MAX))?
+}
+
+/// Opens a cancellable raw Streamable HTTP `/mcp` request (`POST`, `GET`, or `DELETE`) over this client.
+pub fn HttpClient.open_mcp_request_with_cancel(
+    mut c: HttpClient,
+    method: http.Method,
+    headers: [(str, str)],
+    move body: Option<Vec<u8>>,
+    cancel: std.tasks.CancelToken,
+    timeout_ns: u64 = 0u64,
+) -> http.HttpStream needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } fails { HttpClientError } {
+    let conn_ms = ns_to_ms_ceil(HTTP_COMMAND_TIMEOUT_NS)
+    let total_ms = if timeout_ns == 0u64 { 0u64 } else { ns_to_ms_ceil(timeout_ns) }
+    let timeout = http.ClientTimeout {
+        connect_ms: conn_ms,
+        headers_ms: 0u64,
+        total_ms,
+        idle_ms: 0u64,
+    }
+    c.open_stream_with_cancel(method, "/mcp", headers, move body, timeout, .Some(std.u64.MAX), cancel)?
 }
 
 /// Calls `GET /v1/health`.
@@ -514,7 +604,8 @@ pub fn HttpClient.upload_blob(
     decode_json_response<viz.core.BlobRef>(status, body)?
 }
 
-/// Downloads raw binary bytes via `GET /v1/blobs/{digest}`.
+/// Downloads raw binary bytes via `GET /v1/blobs/{digest}`, verifying `X-Viz-Digest`,
+/// `X-Viz-Size`, and the payload SHA-256 against `digest`.
 pub fn HttpClient.download_blob(
     mut c: HttpClient,
     digest: viz.core.BlobDigest,
@@ -524,7 +615,26 @@ pub fn HttpClient.download_blob(
     if status < 200u16 || status >= 300u16 {
         fail parse_api_error_failure(status, bytes.view_of())
     }
+    if headers.get("X-Viz-Digest") is .Some(hdr_digest) {
+        let parsed = viz.core.BlobDigest.parse(hdr_digest.trim()) catch {
+            _ => fail ClientFailure.Blob(.DigestMismatch)
+        }
+        if parsed != digest {
+            fail .Blob(.DigestMismatch)
+        }
+    }
     let size_bytes = bytes.len()
+    if headers.get("X-Viz-Size") is .Some(hdr_size) {
+        let expected_size = std.num.parse_u64(hdr_size.trim()) catch {
+            _ => fail ClientFailure.Transport(.Protocol("invalid X-Viz-Size header"))
+        }
+        if expected_size != size_bytes {
+            fail .Blob(.DigestMismatch)
+        }
+    }
+    if viz.core.BlobDigest.from_bytes(bytes.view_of()) != digest {
+        fail .Blob(.DigestMismatch)
+    }
     let mime = headers.get("Content-Type") ?? "application/octet-stream"
     let filename = headers.get("X-Viz-Filename") ?? "blob"
     BlobPayload {
@@ -657,6 +767,7 @@ pub fn apply_sse_frame(
 pub linear struct EventStream {
     priv stream: http.HttpStream
     priv parser: http.SseParser
+    priv suppress_next_resync: bool = false
 }
 
 /// Opens a live SSE subscription (`GET /v1/events[?since=<seq>[&incarnation=<inc>]]`) with per-read `idle_ms` timeout.
@@ -716,7 +827,32 @@ pub fn EventStream.next_event(
     }
 }
 
-/// Pulls one SSE event from `es` and applies it to `client` (re-fetching `/v1/snapshot` on `resync` or gap).
+priv fn EventStream.apply_raw_into(
+    mut es: EventStream,
+    raw: http.SseEvent,
+    mut http: HttpClient,
+    mut client: viz.core.client.Client,
+    resync_timeout_ns: u64,
+) -> bool needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
+    if raw.event == "resync" && es.suppress_next_resync {
+        es.suppress_next_resync = false
+        return true
+    }
+    let is_hello = raw.event == "hello"
+    es.suppress_next_resync = false
+    match apply_sse_frame(mut client, raw)? {
+        .NeedsResync => {
+            http.sync_snapshot(mut client, resync_timeout_ns)?
+            if is_hello {
+                es.suppress_next_resync = true
+            }
+            true
+        }
+        .Applied | .Ignored => true
+    }
+}
+
+/// Pulls one SSE event from `es` and applies it to `client` (re-fetching `/v1/snapshot` once on `hello` mismatch or `resync`).
 /// Drains SSH tunnel stderr on idle ticks so long-lived SSH streams never deadlock on full stderr pipes.
 /// Returns `true` if an event was processed, or `false` on idle timeout.
 pub fn EventStream.pump_into(
@@ -729,13 +865,29 @@ pub fn EventStream.pump_into(
         http.drain_ssh_stderr()
         return false
     }
-    match apply_sse_frame(mut client, raw)? {
-        .NeedsResync => {
-            http.sync_snapshot(mut client, resync_timeout_ns)?
-            true
-        }
-        .Applied | .Ignored => true
+    es.apply_raw_into(raw, mut http, mut client, resync_timeout_ns)?
+}
+
+/// Cancellable variant of `EventStream.pump_into` that returns `false` immediately when `cancel`
+/// fires (avoiding idle-timeout overshoot on bounded `viz wait --timeout` deadlines).
+pub fn EventStream.pump_into_with_cancel(
+    mut es: EventStream,
+    mut http: HttpClient,
+    mut client: viz.core.client.Client,
+    cancel: std.tasks.CancelToken,
+    resync_timeout_ns: u64 = HTTP_COMMAND_TIMEOUT_NS,
+) -> bool needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } fails { ClientFailure } {
+    let raw_opt: Option<http.SseEvent> = match (try es.stream.next_sse_with_cancel(mut es.parser, cancel)) {
+        .Ok(.Some(ev)) => .Some(ev)
+        .Ok(.None) => fail ClientFailure.Transport(.Closed("event stream ended"))
+        .Err(http.ClientError.Request { kind: .Timeout { phase: .Idle } | .Cancelled, .. }) => .None
+        .Err(err) => fail ClientFailure.Transport(map_http_client_err(err, ""))
     }
+    let .Some(raw) = raw_opt else {
+        http.drain_ssh_stderr()
+        return false
+    }
+    es.apply_raw_into(raw, mut http, mut client, resync_timeout_ns)?
 }
 
 pub fn EventStream.close(move es: EventStream) needs { http.Tls, std.sys.Net, std.sys.Poll } {

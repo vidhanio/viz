@@ -429,8 +429,19 @@ priv fn script_run_http_mcp_e2e(mcp_servers_json: str) -> Result<str, str> needs
     let .Ok(token) = try std.text.strip_prefix(auth, "Bearer ") else {
         return .Err("missing Bearer prefix in Authorization header")
     }
-    if !script_is_hex64(token) { return .Err("bearer token is not 64 hex chars (len=${token.len()})") }
     if tid.is_empty() { return .Err("missing X-Viz-Thread header") }
+    let .Ok(tok_rest) = try std.text.strip_prefix(token, "v1.") else {
+        return .Err("bearer token missing v1. prefix: $token")
+    }
+    let .Ok(tok_parts) = try std.text.split_once(tok_rest, ".") else {
+        return .Err("bearer token missing thread/tag separator: $token")
+    }
+    if tok_parts.before != tid {
+        return .Err("bearer token thread '${tok_parts.before}' != X-Viz-Thread '$tid'")
+    }
+    if !script_is_hex64(tok_parts.after) {
+        return .Err("bearer token tag is not 64 hex chars (len=${tok_parts.after.len()})")
+    }
 
     // 1. Calling loopback /mcp WITHOUT bearer token MUST fail with HTTP 401!
     let init_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"scripted-http","version":"1"}}}"#
@@ -441,18 +452,30 @@ priv fn script_run_http_mcp_e2e(mcp_servers_json: str) -> Result<str, str> needs
     ], .Some(init_body.clone()))?
     if no_auth_st != 401u16 { return .Err("expected 401 without bearer token, got $no_auth_st") }
 
+    // 1b. Tampering with the thread ID in the bearer token MUST fail with HTTP 401!
+    let tampered_auth = "Bearer v1.999999.${tok_parts.after}"
+    let (tamper_st, _, _) = script_http_call(.Post, url, [
+        ("Authorization", tampered_auth),
+        ("Content-Type", "application/json"),
+        ("Accept", "application/json, text/event-stream"),
+        ("X-Viz-Thread", "999999"),
+    ], .Some(init_body.clone()))?
+    if tamper_st != 401u16 { return .Err("expected 401 on tampered token thread ID, got $tamper_st") }
+
     // 2. Calling /v1/snapshot on loopback MCP-only port WITH valid bearer token MUST fail with HTTP 404!
     let base_url = std.text.strip_suffix(url, "/mcp") catch { NotFound {} => return .Err("bad url suffix") }
     let (snap_st, _, _) = script_http_call(.Get, "$base_url/v1/snapshot", [("Authorization", auth.clone())])?
     if snap_st != 404u16 { return .Err("expected 404 on /v1/snapshot over McpOnly proxy, got $snap_st") }
 
-    // 3. Full live MCP over HTTP: initialize -> notifications/initialized -> tools/list -> set_status -> message_user -> DELETE
-    let (init_st, sid_opt, init_txt) = script_http_call(.Post, url, script_mcp_headers(auth, tid).view_of(), .Some(init_body))?
+    // 3. Full live MCP over HTTP with SPOOFED X-Viz-Thread: McpOnly proxy MUST strip the spoofed
+    //    header and inject the server-authenticated Captain thread ID from the BLAKE3 token!
+    let spoofed_tid = "999999"
+    let (init_st, sid_opt, init_txt) = script_http_call(.Post, url, script_mcp_headers(auth, spoofed_tid).view_of(), .Some(init_body))?
     if init_st != 200u16 || !init_txt.contains("2025-11-25") {
         return .Err("MCP initialize failed: status=$init_st body=$init_txt")
     }
     let .Some(sid) = sid_opt else { return .Err("missing Mcp-Session-Id from HTTP MCP initialize") }
-    let sess_hdrs = script_mcp_headers(auth, tid, .Some(sid.clone()))
+    let sess_hdrs = script_mcp_headers(auth, spoofed_tid, .Some(sid.clone()))
 
     let (ack_st, _, _) = script_http_call(.Post, url, sess_hdrs.view_of(), .Some(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#))?
     if ack_st != 202u16 { return .Err("notifications/initialized returned $ack_st") }
@@ -460,7 +483,7 @@ priv fn script_run_http_mcp_e2e(mcp_servers_json: str) -> Result<str, str> needs
     let (list_st, _, list_txt) = script_http_call(.Post, url, sess_hdrs.view_of(), .Some(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#))?
     if list_st != 200u16 || !list_txt.contains("\"message_user\"") || !list_txt.contains("\"set_status\"")
         || !list_txt.contains("\"readOnlyHint\":true") || !list_txt.contains("\"anthropic/alwaysLoad\":true") {
-        return .Err("HTTP MCP tools/list mismatch: status=$list_st body=$list_txt")
+        return .Err("HTTP MCP tools/list mismatch (spoofed X-Viz-Thread was not overridden?): status=$list_st body=$list_txt")
     }
 
     let (st_code, _, st_txt) = script_http_call(.Post, url, sess_hdrs.view_of(), .Some(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"set_status","arguments":{"status":"HTTP MCP active"}}}"#))?
@@ -473,7 +496,7 @@ priv fn script_run_http_mcp_e2e(mcp_servers_json: str) -> Result<str, str> needs
         return .Err("HTTP MCP message_user failed: status=$msg_code body=$msg_txt")
     }
 
-    let (del_code, _, _) = script_http_call(.Delete, url, script_mcp_headers(auth, tid, .Some(sid), false).view_of())?
+    let (del_code, _, _) = script_http_call(.Delete, url, script_mcp_headers(auth, spoofed_tid, .Some(sid), false).view_of())?
     if del_code != 204u16 { return .Err("DELETE /mcp returned $del_code") }
     .Ok("internal-http-mcp-ok")
 }

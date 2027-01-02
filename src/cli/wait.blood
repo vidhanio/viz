@@ -1,0 +1,355 @@
+namespace viz
+
+@derive(std.Json)
+priv struct WaitThreadJson {
+    priv project: Option<u64>
+    priv thread: u64
+    priv title: str
+    priv status: str
+    priv ready: bool
+    priv output: str
+    priv diagnostic: str
+}
+
+@derive(std.Json)
+priv struct WaitResultJson {
+    priv mode: str
+    priv timed_out: bool
+    priv threads: Vec<WaitThreadJson>
+}
+
+@derive(Copy, Eq)
+struct WaitOutputOptions {
+    brief: bool
+    json: bool
+    timed_out: bool
+}
+
+priv struct WaitRowEntry {
+    priv row: WaitThreadJson
+    priv captain_turn: Option<(viz.core.Thread, u64)> = .None
+}
+
+priv fn wait_state_row(c: viz.core.client.Client, target: viz.core.Target) -> WaitRowEntry {
+    let snap = c.snapshot()
+    let exists = false
+    let is_captain = false
+    let title = "${target.thread.value}"
+    for conv in snap.catalog.threads {
+        if conv.target == target {
+            title = conv.title.clone()
+            is_captain = conv.kind.is_captain()
+            exists = true
+            break
+        }
+    }
+    if !exists {
+        return WaitRowEntry {
+            row: WaitThreadJson {
+                project: target.project_u64(),
+                thread: target.thread.value,
+                title,
+                status: "deleted",
+                ready: true,
+                output: "",
+                diagnostic: "thread was deleted",
+            },
+        }
+    }
+    for q in snap.questions {
+        if q.target == target && q.blocking {
+            let prompt = match q.kind {
+                .Permission { title: qtitle, .. } => qtitle.clone()
+                .Form { message, .. } => message.clone()
+                .Url { message, .. } => message.clone()
+                .CaptainAsk { text, .. } => text.clone()
+            }
+            return WaitRowEntry {
+                row: WaitThreadJson {
+                    project: target.project_u64(),
+                    thread: target.thread.value,
+                    title,
+                    status: "question",
+                    ready: true,
+                    output: prompt,
+                    diagnostic: "",
+                },
+            }
+        }
+    }
+    let has_active_turn = false
+    let latest_rev: u64 = 0
+    let latest_status = "idle"
+    let latest_output = ""
+    let latest_diag = ""
+    for turn in snap.turns {
+        if turn.target != target { continue }
+        if turn.status is .Accepted | .Running | .Stopping {
+            has_active_turn = true
+        }
+        if turn.revision.value >= latest_rev {
+            latest_rev = turn.revision.value
+            latest_status = turn.status.as_str()
+            // Never leak raw `.Assistant` output on Captain threads; public `.CaptainMessage`
+            // output is resolved via `resolve_wait_outputs` when emitting results.
+            latest_output = if is_captain { "" } else { turn.output.clone() }
+            latest_diag = turn.diagnostic.clone()
+        }
+    }
+    let has_pending_queue = for item in snap.queue {
+        if item.target == target {
+            if item.state is .Waiting | .Steering {
+                break true
+            }
+        }
+    } else {
+        false
+    }
+    let ready = !has_active_turn && !has_pending_queue
+    let captain_turn: Option<(viz.core.Thread, u64)> = if is_captain && latest_rev > 0u64 {
+        .Some((target.thread, latest_rev))
+    } else {
+        .None
+    }
+    WaitRowEntry {
+        row: WaitThreadJson {
+            project: target.project_u64(),
+            thread: target.thread.value,
+            title,
+            status: latest_status,
+            ready,
+            output: latest_output,
+            diagnostic: latest_diag,
+        },
+        captain_turn,
+    }
+}
+
+priv fn wait_has_deleted(entries: [WaitRowEntry]) -> bool {
+    for e in entries {
+        if e.row.status == "deleted" { return true }
+    }
+    false
+}
+
+priv fn wait_satisfied(mode: WaitMode, entries: [WaitRowEntry]) -> bool {
+    if entries.is_empty() { return true }
+    match mode {
+        .All => {
+            for e in entries {
+                if !e.row.ready { return false }
+            }
+            true
+        }
+        .Any => {
+            for e in entries {
+                if e.row.ready { return true }
+            }
+            false
+        }
+    }
+}
+
+priv fn collect_wait_entries(c: viz.core.client.Client, resolved: [viz.core.Target]) -> Vec<WaitRowEntry> {
+    let entries: Vec<WaitRowEntry> = Vec.with_capacity(resolved.len)
+    for t in resolved {
+        entries.push(wait_state_row(c, t))
+    }
+    entries
+}
+
+/// Hydrates public `.CaptainMessage` output for Captain rows using the unified public-output
+/// projection (`include_activity=false`) so Captain private `.Assistant` reasoning never leaks.
+priv fn finalize_wait_rows(
+    move entries: Vec<WaitRowEntry>,
+    need_output: bool,
+    mut link: viz.runtime.HttpClient,
+    timeout_ns: u64,
+) -> Vec<WaitThreadJson> needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns } {
+    let out: Vec<WaitThreadJson> = Vec.with_capacity(entries.len())
+    for entry in move entries {
+        let row = entry.row
+        if need_output {
+            if entry.captain_turn is .Some((tid, rev)) {
+                let q = viz.core.client.page(tid, .Turn, rev, std.i64.MAX.to_u64(), false)
+                if (try link.history(q, timeout_ns)) is .Ok(page) {
+                    row.output = public_turn_output(page, true)
+                }
+            }
+        }
+        out.push(move row)
+    }
+    out
+}
+
+fn write_wait_output(
+    mode: WaitMode,
+    options: WaitOutputOptions,
+    move states: Vec<WaitThreadJson>,
+) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let mode_str = match mode { .All => "all", .Any => "any" }
+    if options.json {
+        write_json_line(WaitResultJson { mode: mode_str, timed_out: options.timed_out, threads: states })?
+        return
+    }
+    if options.timed_out {
+        std.sys.Stdio.eprintln("wait timed out; work left running")
+        return
+    }
+    let out = std.io.StdoutWriter.new()
+    for s in states {
+        out.write_str("thread ${s.thread} (${s.title}): ${s.status}\n")?
+        if !options.brief && !s.output.is_empty() {
+            out.write_str("${s.output}\n")?
+        }
+    }
+    out.finish()?
+    if !options.brief {
+        for s in states {
+            if !s.diagnostic.is_empty() && s.status != "deleted" {
+                std.sys.Stdio.eprintln("thread ${s.thread} (${s.title}) diagnostic: ${s.diagnostic}")
+            }
+        }
+    }
+}
+
+priv const WAIT_SSE_IDLE_MS: u64 = 5_000u64
+
+priv fn finish_wait_satisfied(
+    move entries: Vec<WaitRowEntry>,
+    mode: WaitMode,
+    options: WaitOutputOptions,
+    has_deleted: bool,
+    mut link: viz.runtime.HttpClient,
+    deadline: Option<u64>,
+) -> u8 needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { std.sys.IoError } {
+    for e in entries {
+        if e.row.status == "deleted" {
+            std.sys.Stdio.eprintln("watched thread ${e.row.thread} was deleted")
+        }
+    }
+    let timeout_ns: u64 = match deadline {
+        .Some(end_ns) => std.num.max(1u64, std.num.min(viz.runtime.HTTP_COMMAND_TIMEOUT_NS, end_ns.saturating_sub(std.sys.Clock.now())))
+        .None => viz.runtime.HTTP_COMMAND_TIMEOUT_NS
+    }
+    let rows = finalize_wait_rows(move entries, !options.brief || options.json, mut link, timeout_ns)
+    write_wait_output(mode, options, move rows)?
+    if has_deleted { EXIT_FAILURE } else { EXIT_OK }
+}
+
+priv fn finish_wait_timed_out(
+    move entries: Vec<WaitRowEntry>,
+    mode: WaitMode,
+    options: WaitOutputOptions,
+) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let rows: Vec<WaitThreadJson> = [e.row.clone() for e in entries]
+    write_wait_output(mode, options, move rows)?
+    EXIT_TIMEOUT
+}
+
+fn wait_command(
+    targets: Vec<TargetRef>,
+    mode: WaitMode,
+    brief: bool,
+    format: OutputFormat,
+    deadline: Option<u64>,
+    mut link: viz.runtime.HttpClient,
+    mut c: viz.core.client.Client,
+) -> u8 needs { http.Tls, std.tasks.Tasks, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
+    let json = format == .Json
+    let ok_opts = WaitOutputOptions { brief, json, timed_out: false }
+    let to_opts = WaitOutputOptions { brief, json, timed_out: true }
+    let resolved: Vec<viz.core.Target> = []
+    for key in targets {
+        let t = key.resolve_thread(c)?
+        if !resolved.contains(t) { resolved.push(t) }
+    }
+    // Check satisfaction BEFORE expiry and BEFORE opening SSE!
+    let init_entries = collect_wait_entries(c, resolved.view_of())
+    let init_deleted = wait_has_deleted(init_entries.view_of())
+    if init_deleted || wait_satisfied(mode, init_entries.view_of()) {
+        return finish_wait_satisfied(move init_entries, mode, ok_opts, init_deleted, mut link, deadline)?
+    }
+    let connect_timeout_ns: u64 = match deadline {
+        .Some(end_ns) => {
+            let rem_ns = end_ns.saturating_sub(std.sys.Clock.now())
+            if rem_ns == 0u64 {
+                return finish_wait_timed_out(move init_entries, mode, to_opts)?
+            }
+            std.num.min(viz.runtime.HTTP_COMMAND_TIMEOUT_NS, rem_ns)
+        }
+        .None => viz.runtime.HTTP_COMMAND_TIMEOUT_NS
+    }
+    let events = try {
+        link.open_events(.Some(c.snapshot().sync_seq), WAIT_SSE_IDLE_MS, connect_timeout_ns, c.snapshot().incarnation)?
+    } catch {
+        viz.runtime.ClientFailure.Transport(.TimedOut) => {
+            if deadline is .Some(end_ns) && std.sys.Clock.now() >= end_ns {
+                let timed = collect_wait_entries(c, resolved.view_of())
+                return finish_wait_timed_out(move timed, mode, to_opts)?
+            }
+            fail .Transport(.TimedOut)
+        }
+        viz.runtime.ClientFailure.Transport(e) => fail .Transport(e.clone())
+        viz.runtime.ClientFailure.Denied(r) => fail .Denied(r)
+        viz.runtime.ClientFailure.Blob(b) => fail .Blob(b)
+        viz.runtime.ClientFailure.Platform { kind, message } => fail .Platform { kind, message: message.clone() }
+    }
+    defer events.close()
+
+    // Exact deadline cancellation so `viz wait --timeout` wakes up immediately at `end_ns`
+    // without any 500ms polling overshoot.
+    let cancel = std.tasks.CancelSource.new()
+    defer cancel.close()
+    let cancel_tok = cancel.token()
+    scope {
+        let timer_tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if deadline is .Some(end_ns) {
+            timer_tasks.push_linear(fork {
+                let c_timer = cancel.share()
+                defer c_timer.close()
+                let rem = end_ns.saturating_sub(std.sys.Clock.now())
+                if rem > 0u64 {
+                    let _ = c_timer.token().wait_timeout(rem)
+                }
+                c_timer.cancel()
+            })
+        }
+        defer {
+            cancel.cancel()
+            std.Vec.drain_with(move timer_tasks) { move t => std.tasks.Task.join_ok(move t) }
+        }
+        loop {
+            let entries = collect_wait_entries(c, resolved.view_of())
+            let has_deleted = wait_has_deleted(entries.view_of())
+            if has_deleted || wait_satisfied(mode, entries.view_of()) {
+                return finish_wait_satisfied(move entries, mode, ok_opts, has_deleted, mut link, deadline)?
+            }
+            let resync_timeout_ns: u64 = match deadline {
+                .Some(end_ns) => {
+                    let rem_ns = end_ns.saturating_sub(std.sys.Clock.now())
+                    if rem_ns == 0u64 {
+                        return finish_wait_timed_out(move entries, mode, to_opts)?
+                    }
+                    std.num.min(viz.runtime.HTTP_COMMAND_TIMEOUT_NS, rem_ns)
+                }
+                .None => viz.runtime.HTTP_COMMAND_TIMEOUT_NS
+            }
+            try {
+                let _ = events.pump_into_with_cancel(mut link, mut c, cancel_tok, resync_timeout_ns)?
+            } catch {
+                viz.runtime.ClientFailure.Transport(.TimedOut) => {
+                    if deadline is .Some(end_ns) && std.sys.Clock.now() >= end_ns {
+                        let timed = collect_wait_entries(c, resolved.view_of())
+                        return finish_wait_timed_out(move timed, mode, to_opts)?
+                    }
+                    fail .Transport(.TimedOut)
+                }
+                viz.runtime.ClientFailure.Transport(e) => fail .Transport(e.clone())
+                viz.runtime.ClientFailure.Denied(r) => fail .Denied(r)
+                viz.runtime.ClientFailure.Blob(b) => fail .Blob(b)
+                viz.runtime.ClientFailure.Platform { kind, message } => fail .Platform { kind, message: message.clone() }
+            }
+        }
+    }
+}
