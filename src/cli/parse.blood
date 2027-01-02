@@ -1,5 +1,60 @@
 namespace viz
 
+/// Optional harness/model/effort/preset selection flags.
+@derive(Eq)
+pub struct SelectionArgs {
+    pub harness: Option<NonBlankArg> = .None
+    pub model: Option<NonBlankArg> = .None
+    pub effort: Option<NonBlankArg> = .None
+    pub preset: Option<NonBlankArg> = .None
+}
+
+pub fn SelectionArgs.is_empty(s: SelectionArgs) -> bool {
+    s.harness.is_none() && s.model.is_none() && s.effort.is_none() && s.preset.is_none()
+}
+
+/// Validated thread list request (shared by local and federated list).
+@derive(Eq)
+pub struct ListArgs {
+    pub project: Option<TargetRef>
+    pub tree: bool
+    pub include_archived: bool
+}
+
+/// Validated run request (shared by `viz run` and `viz run --worktree`).
+@derive(Eq)
+pub struct RunArgs {
+    pub prompt: PromptSource
+    pub project: Option<TargetRef>
+    pub title: Option<str>
+    pub parent: Option<TargetRef>
+    pub cwd: Option<AbsPathArg> = .None
+    pub selection: SelectionArgs = SelectionArgs {}
+    pub attachments: Vec<PathArg> = []
+    pub detach: bool
+}
+
+/// Validated multi-machine federated CLI command.
+@derive(Eq)
+pub enum FederatedCommand {
+    Machines
+    List(ListArgs)
+    Search { term: str, project: Option<TargetRef>, limit: Option<PageLimit> }
+    ProjectList
+}
+
+/// Outcome of parsing a command line (dispatches directly off `Action`).
+pub enum Parsed {
+    Serve
+    ServerStdio
+    ServerLogs { thread: Option<PositiveId>, limit: u64, json: bool }
+    ServerValidate { config: Option<PathArg>, json: bool }
+    Client { machine: Option<viz.core.MachineName>, action: Action, caller: Option<PositiveId> = .None, json: bool }
+    Federated { command: FederatedCommand, json: bool }
+    RunWorktree { repo: PathArg, branch: Option<viz.runtime.BranchName>, run: RunArgs, json: bool }
+    Output { code: u8, stdout: str, stderr: str }
+}
+
 /// Build the canonical CLI specification.
 fn spec() -> cli.Spec {
     cli.describe<Cli>("viz")
@@ -7,12 +62,12 @@ fn spec() -> cli.Spec {
 
 /// Render a shell completion script from the single command definition.
 fn completion_script(shell: Shell) -> str {
-    let target = match shell {
-        .Bash => cli.Shell.Bash
-        .Zsh => cli.Shell.Zsh
-        .Fish => cli.Shell.Fish
-    }
+    let target = match shell { .Bash => cli.Shell.Bash, .Zsh => cli.Shell.Zsh, .Fish => cli.Shell.Fish }
     cli.complete(spec(), target)
+}
+
+fn resolve_prompt(move prompt: str) -> PromptSource {
+    if prompt == "-" { .Stdin } else { .Text(prompt) }
 }
 
 priv const DEFAULT_SERVER_LOG_LINES: u64 = 100u64
@@ -20,23 +75,19 @@ priv const DEFAULT_SERVER_LOG_LINES: u64 = 100u64
 priv struct ParseError { priv output: Parsed }
 
 priv fn usage_output(move u: cli.Usage) -> Parsed {
-    if u.code == EXIT_OK {
-        Parsed.Output { code: EXIT_OK, stdout: u.message, stderr: "" }
-    } else {
-        Parsed.Output { code: u.code, stdout: "", stderr: u.message }
-    }
+    if u.code == EXIT_OK { Parsed.Output { code: EXIT_OK, stdout: u.message, stderr: "" } }
+    else { Parsed.Output { code: u.code, stdout: "", stderr: u.message } }
 }
 
 priv fn refuse(s: cli.Spec, cmd: cli.CmdId, move message: str) fails { ParseError } {
-    let stderr = cli.render_error(s, .Custom { cmd, message }, .Clap)
-    fail ParseError { output: Parsed.Output { code: EXIT_USAGE, stdout: "", stderr } }
+    fail ParseError { output: Parsed.Output { code: EXIT_USAGE, stdout: "", stderr: cli.render_error(s, .Custom { cmd, message }, .Clap) } }
 }
 
-priv fn check_local_only(s: cli.Spec, cmd: cli.CmdId, machine: Option<MachineArg>) fails { ParseError } {
+priv fn check_local_only(s: cli.Spec, cmd: cli.CmdId, machine: Option<viz.core.MachineName>) fails { ParseError } {
     if machine.is_some() { refuse(s, cmd, "--machine cannot be used with this local-only command")? }
 }
 
-priv fn check_all_machines(s: cli.Spec, cmd: cli.CmdId, machine: Option<MachineArg>, project: Option<TargetRef>) fails { ParseError } {
+priv fn check_all_machines(s: cli.Spec, cmd: cli.CmdId, machine: Option<viz.core.MachineName>, project: Option<TargetRef>) fails { ParseError } {
     if machine.is_some() { refuse(s, cmd, "cannot combine --machine with --all-machines")? }
     if project is .Some(.Id(_)) {
         refuse(s, cmd, "numeric --project ID cannot be used with --all-machines (use a project name or --machine NAME)")?
@@ -44,20 +95,7 @@ priv fn check_all_machines(s: cli.Spec, cmd: cli.CmdId, machine: Option<MachineA
 }
 
 priv fn fail_caller(text: str, reason: str) fails { ParseError } {
-    fail ParseError {
-        output: Parsed.Output { code: EXIT_USAGE, stdout: "", stderr: "invalid VIZ_THREAD '$text': expected $reason\n" },
-    }
-}
-
-fn resolve_prompt(move prompt: str) -> PromptSource {
-    if prompt == "-" { .Stdin } else { .Text(prompt) }
-}
-
-priv fn resolve_local_dir(cwd: Option<str>) -> PathArg {
-    match cwd {
-        .Some(path) if !path.is_empty() => PathArg { value: path.clone() }
-        _ => PathArg { value: "." }
-    }
+    fail ParseError { output: Parsed.Output { code: EXIT_USAGE, stdout: "", stderr: "invalid VIZ_THREAD '$text': expected $reason\n" } }
 }
 
 priv fn resolve_default_cwd(move dir: Option<AbsPathArg>, inherit_local_cwd: bool, cwd: Option<str>) -> Option<AbsPathArg> {
@@ -76,13 +114,7 @@ priv fn resolve_caller_id(caller: CallerEnv) -> Option<PositiveId> fails { Parse
     }
 }
 
-priv fn resolve_required_thread(
-    s: cli.Spec,
-    cmd: cli.CmdId,
-    move thread: Option<TargetRef>,
-    caller: CallerEnv,
-    missing_msg: str,
-) -> TargetRef fails { ParseError } {
+priv fn resolve_required_thread(s: cli.Spec, cmd: cli.CmdId, move thread: Option<TargetRef>, caller: CallerEnv, missing_msg: str) -> TargetRef fails { ParseError } {
     if thread is .Some(t) { return t }
     match caller {
         .Valid(id) => .Id(id.value)
@@ -91,12 +123,7 @@ priv fn resolve_required_thread(
     }
 }
 
-priv fn resolve_caller_parent(
-    project: Option<TargetRef>,
-    move parent: Option<TargetRef>,
-    root: bool,
-    caller: CallerEnv,
-) -> Option<TargetRef> fails { ParseError } {
+priv fn resolve_caller_parent(project: Option<TargetRef>, move parent: Option<TargetRef>, root: bool, caller: CallerEnv) -> Option<TargetRef> fails { ParseError } {
     if parent.is_none() && project.is_none() && !root {
         return match caller {
             .Valid(id) => .Some(.Id(id.value))
@@ -107,83 +134,10 @@ priv fn resolve_caller_parent(
     parent
 }
 
-priv fn resolve_scope(move thread: Option<TargetRef>, move project: Option<TargetRef>) -> TargetScope {
-    if thread is .Some(key) { .Thread(key) }
-    else if project is .Some(key) { .Project(key) }
-    else { .All }
-}
-
-priv fn is_remote_machine(machine: Option<MachineArg>) -> bool {
+priv fn is_remote_machine(machine: Option<viz.core.MachineName>) -> bool {
     match machine {
-        .Some(m) => std.text.ascii_lower_str(m.inner.value) != "local"
+        .Some(m) => std.text.ascii_lower_str(m.value) != "local"
         .None => false
-    }
-}
-
-priv fn validate_project(
-    s: cli.Spec,
-    cmd: cli.CmdId,
-    move action: ProjectAction,
-    move machine: Option<MachineArg>,
-    json: bool,
-    cwd: Option<str>,
-) -> Parsed fails { ParseError } {
-    match move action {
-        .List { all_machines: true } => {
-            check_all_machines(s, cmd, machine, .None)?
-            .Federated { command: .ProjectList, json }
-        }
-        .Create { dir, name } => {
-            let resolved_dir: AbsPathArg = match dir {
-                .Some(d) => d
-                .None => {
-                    if is_remote_machine(machine) { refuse(s, cmd, "missing --dir PATH (required when targeting a remote --machine)")? }
-                    let .Some(path) = cwd else {
-                        refuse(s, cmd, "missing --dir PATH (current directory is unavailable)")?
-                        return .Serve
-                    }
-                    match (try AbsPathArg.parse(path)) {
-                        .Ok(d) => d
-                        .Err(_) => {
-                            refuse(s, cmd, "missing --dir PATH (current directory is unavailable)")?
-                            return .Serve
-                        }
-                    }
-                }
-            }
-            .Client { machine, command: .Project(.Create { dir: .Some(resolved_dir), name }), json }
-        }
-        other => .Client { machine, command: .Project(move other), json }
-    }
-}
-
-priv fn validate_thread(
-    s: cli.Spec,
-    cmd: cli.CmdId,
-    move action: ThreadAction,
-    is_remote: bool,
-    cwd: Option<str>,
-    caller: CallerEnv,
-) -> ThreadAction fails { ParseError } {
-    match move action {
-        .Move { dir, inherit, thread } => {
-            if dir.is_none() && !inherit { refuse(s, cmd, "expected either --dir PATH or --inherit")? }
-            .Move { dir, inherit, thread }
-        }
-        .Set { harness: .None, model: .None, effort: .None, preset: .None, thread } => {
-            refuse(s, cmd, "expected at least one of --harness, --model, --effort, or --as")?
-            .Set { harness: .None, model: .None, effort: .None, preset: .None, thread }
-        }
-        .Create { project, dir, parent, root, harness, model, effort, preset, title } => {
-            let effective_parent = resolve_caller_parent(project.clone(), move parent, root, caller)?
-            let resolved_dir = resolve_default_cwd(move dir, !is_remote && project.is_none() && effective_parent.is_none(), cwd)
-            .Create { project, dir: resolved_dir, parent: effective_parent, root, harness, model, effort, preset, title }
-        }
-        .Show { thread } => {
-            let resolved = resolve_required_thread(s, cmd, move thread, caller, "missing THREAD (or set VIZ_THREAD)")?
-            .Show { thread: .Some(resolved) }
-        }
-        other => other
     }
 }
 
@@ -191,21 +145,17 @@ priv fn validate_cli(s: cli.Spec, cmd: cli.CmdId, move decoded: Cli, caller: Cal
     let json = decoded.json
     let machine = decoded.machine
     let is_remote = is_remote_machine(machine)
-    let effective_caller: CallerEnv = if is_remote { .Absent } else { caller }
-    match decoded.action {
+    let eff_caller: CallerEnv = if is_remote { .Absent } else { caller }
+    match move decoded.action {
         .Server { action } => match move action {
             .Run => { check_local_only(s, cmd, machine)?; .Serve }
             .Stdio => { check_local_only(s, cmd, machine)?; .ServerStdio }
             .Logs { limit, thread } => {
                 check_local_only(s, cmd, machine)?
-                let effective_limit = if limit is .Some(n) { n.value } else { DEFAULT_SERVER_LOG_LINES }
-                .ServerLogs { thread, limit: effective_limit, json }
+                .ServerLogs { thread, limit: if limit is .Some(n) { n.value } else { DEFAULT_SERVER_LOG_LINES }, json }
             }
-            .Validate { config } => {
-                check_local_only(s, cmd, machine)?
-                .ServerValidate { config, json }
-            }
-            .Connectors => .Client { machine, command: .Connectors, json }
+            .Validate { config } => { check_local_only(s, cmd, machine)?; .ServerValidate { config, json } }
+            .Connectors => .Client { machine, action: .Server { action: .Connectors }, json }
         }
         .Machines => { check_local_only(s, cmd, machine)?; .Federated { command: .Machines, json } }
         .Completions { shell } => {
@@ -215,73 +165,49 @@ priv fn validate_cli(s: cli.Spec, cmd: cli.CmdId, move decoded: Cli, caller: Cal
         .Run { project, dir, title, parent, root, harness, model, effort, preset, worktree, branch, attach, detach, prompt } => {
             if worktree && machine.is_some() { refuse(s, cmd, "--machine cannot be used with --worktree")? }
             if prompt.trim().is_empty() { refuse(s, cmd, "PROMPT must be non-empty")? }
-            let effective_parent = resolve_caller_parent(project.clone(), move parent, root, effective_caller)?
-            let resolved_cwd = resolve_default_cwd(move dir, !worktree && !is_remote && project.is_none() && effective_parent.is_none(), cwd)
-            let run_args = RunArgs {
-                prompt: resolve_prompt(move prompt), project, title: title.map { move t => t.value }, parent: effective_parent, cwd: resolved_cwd,
-                selection: SelectionArgs { harness, model, effort, preset }, attachments: attach, detach,
+            let eff_parent = resolve_caller_parent(project.clone(), move parent, root, eff_caller)?
+            let resolved_dir = resolve_default_cwd(move dir, !worktree && !is_remote && project.is_none() && eff_parent.is_none(), cwd)
+            if worktree {
+                let repo = match cwd { .Some(p) if !p.is_empty() => PathArg { value: p.clone() }, _ => PathArg { value: "." } }
+                let run = RunArgs {
+                    prompt: resolve_prompt(move prompt), project, title: title.map { move t => t.value }, parent: eff_parent,
+                    cwd: resolved_dir, selection: SelectionArgs { harness, model, effort, preset }, attachments: attach, detach,
+                }
+                return .RunWorktree { repo, branch, run, json }
             }
-            if worktree { .RunWorktree { repo: resolve_local_dir(cwd), branch, run: run_args, json } }
-            else { .Client { machine, command: .Run(run_args), json } }
+            .Client {
+                machine,
+                action: .Run { project, dir: resolved_dir, title, parent: eff_parent, root, harness, model, effort, preset, worktree: false, branch, attach, detach, prompt },
+                json,
+            }
         }
         .Send { queue, attach, detach, thread, prompt } => {
             if prompt.trim().is_empty() { refuse(s, cmd, "PROMPT must be non-empty")? }
-            .Client { machine, command: .Send { thread, prompt: resolve_prompt(move prompt), attachments: attach, queue, detach }, json }
+            .Client { machine, action: .Send { queue, attach, detach, thread, prompt }, json }
         }
-        .Discord { action } => match move action {
-            .Send { reply, attach, profile, channel, text } => {
-                if text.trim().is_empty() && attach.is_empty() { refuse(s, cmd, "TEXT must be non-empty (or supply --attach)")? }
-                let caller_id: Option<PositiveId> = if profile.is_some() { .None } else { resolve_caller_id(effective_caller)? }
-                .Client { machine, command: .DiscordSend { channel, profile, caller: caller_id, reply, prompt: resolve_prompt(move text), attachments: attach }, json }
-            }
-            .Read { limit, before, profile, channel } => {
-                let caller_id: Option<PositiveId> = if profile.is_some() { .None } else { resolve_caller_id(effective_caller)? }
-                let effective_limit = match limit {
-                    .Some(n) => n.inner
-                    .None => viz.core.DiscordReadLimit.default_page()
+        .Discord { action } => {
+            let caller_id: Option<PositiveId> = match action {
+                .Send { profile, text, attach, .. } => {
+                    if text.trim().is_empty() && attach.is_empty() { refuse(s, cmd, "TEXT must be non-empty (or supply --attach)")? }
+                    if profile.is_some() { .None } else { resolve_caller_id(eff_caller)? }
                 }
-                .Client { machine, command: .DiscordRead { channel, profile, caller: caller_id, limit: effective_limit, before }, json }
+                .Read { profile, .. } | .React { profile, .. } => if profile.is_some() { .None } else { resolve_caller_id(eff_caller)? }
             }
-            .React { profile, channel, message, emoji } => {
-                let caller_id: Option<PositiveId> = if profile.is_some() { .None } else { resolve_caller_id(effective_caller)? }
-                .Client { machine, command: .DiscordReact { channel, profile, caller: caller_id, message, emoji }, json }
-            }
+            .Client { machine, action: .Discord { action }, caller: caller_id, json }
         }
         .Queue { action } => {
-            if action is .Edit { attach, text, .. } && text.trim().is_empty() && attach.is_empty() {
-                refuse(s, cmd, "TEXT must be non-empty")?
-            }
-            .Client { machine, command: .Queue(move action), json }
+            if action is .Edit { attach, text, .. } && text.trim().is_empty() && attach.is_empty() { refuse(s, cmd, "TEXT must be non-empty")? }
+            .Client { machine, action: .Queue { action }, json }
         }
-        .Questions { next, thread } => .Client { machine, command: .Questions { thread, next }, json }
         .Answer { choose, field, accept, decline, thread, question } => {
-            let choice: AnswerChoice = if choose is .Some(opt) {
-                .Choose(opt.value)
-            } else if !field.is_empty() {
-                .Fields([(f.key.clone(), f.value.clone()) for f in field])
-            } else if accept {
-                .Accept
-            } else if decline {
-                .Decline
-            } else {
+            if choose.is_none() && field.is_empty() && !accept && !decline {
                 refuse(s, cmd, "expected one of --choose OPTION, --field K=V, --accept, or --decline")?
-                .Decline
             }
-            .Client { machine, command: .Answer { thread, question, choice }, json }
+            .Client { machine, action: .Answer { choose, field, accept, decline, thread, question }, json }
         }
-        .Tasks { cancel, thread } => {
-            .Client { machine, command: .Tasks { thread, cancel }, json }
-        }
-        .Stop { tree, thread } => .Client { machine, command: .Stop { thread, tree }, json }
-        .Show { before, after, at, turn, limit, thread } => {
-            let resolved = resolve_required_thread(s, cmd, move thread, effective_caller, "missing THREAD (or set VIZ_THREAD)")?
-            let mode: ShowMode = if before is .Some(e) { .Before(e) }
-                else if after is .Some(e) { .After(e) }
-                else if at is .Some(e) { .At(e) }
-                else if turn is .Some(r) { .Turn(r) }
-                else if limit.is_some() { .Latest }
-                else { .Full }
-            .Client { machine, command: .Show { thread: resolved, mode, limit }, json }
+        .Show { mode, limit, thread } => {
+            let resolved = resolve_required_thread(s, cmd, move thread, eff_caller, "missing THREAD (or set VIZ_THREAD)")?
+            .Client { machine, action: .Show { mode, limit, thread: .Some(resolved) }, json }
         }
         .Search { thread, project, before, limit, all_machines, term } => {
             if term.is_empty() { refuse(s, cmd, "TERM must be non-empty")? }
@@ -289,42 +215,74 @@ priv fn validate_cli(s: cli.Spec, cmd: cli.CmdId, move decoded: Cli, caller: Cal
                 check_all_machines(s, cmd, machine, project)?
                 if before.is_some() { refuse(s, cmd, "--before cannot be used with --all-machines (search cursors are per-machine)")? }
                 if thread.is_some() { refuse(s, cmd, "--thread cannot be used with --all-machines (use --machine NAME to target one machine)")? }
-                return .Federated { command: .Search(FederatedSearchArgs { term, project, limit }), json }
+                return .Federated { command: .Search { term, project, limit }, json }
             }
-            let search_args = SearchArgs { term, scope: resolve_scope(move thread, move project), before, limit }
-            .Client { machine, command: .Search(search_args), json }
+            .Client { machine, action: .Search { thread, project, before, limit, all_machines: false, term }, json }
         }
         .List { project, tree, archived, all_machines } => {
             if all_machines {
                 check_all_machines(s, cmd, machine, project)?
                 .Federated { command: .List(ListArgs { project, tree, include_archived: archived }), json }
             } else {
-                .Client { machine, command: .List(ListArgs { project, tree, include_archived: archived }), json }
+                .Client { machine, action: .List { project, tree, archived, all_machines: false }, json }
             }
         }
-        .Models { harness } => .Client { machine, command: .Models { harness }, json }
-        .Usage { thread, project } => .Client { machine, command: .Usage { scope: resolve_scope(move thread, move project) }, json }
-        .Project { action } => validate_project(s, cmd, move action, move machine, json, cwd)?
-        .Thread { action } => .Client { machine, command: .Thread(validate_thread(s, cmd, move action, is_remote, cwd, effective_caller)?), json }
+        .Project { action } => match move action {
+            .List { all_machines: true } => {
+                check_all_machines(s, cmd, machine, .None)?
+                .Federated { command: .ProjectList, json }
+            }
+            .Create { dir, name } => {
+                let resolved_dir: AbsPathArg = match dir {
+                    .Some(d) => d
+                    .None => {
+                        if is_remote { refuse(s, cmd, "missing --dir PATH (required when targeting a remote --machine)")? }
+                        let .Some(path) = cwd else { refuse(s, cmd, "missing --dir PATH (current directory is unavailable)")?; return .Serve }
+                        match (try AbsPathArg.parse(path)) {
+                            .Ok(d) => d
+                            .Err(_) => { refuse(s, cmd, "missing --dir PATH (current directory is unavailable)")?; return .Serve }
+                        }
+                    }
+                }
+                .Client { machine, action: .Project { action: .Create { dir: .Some(resolved_dir), name } }, json }
+            }
+            other => .Client { machine, action: .Project { action: other }, json }
+        }
+        .Thread { action } => {
+            let checked: ThreadAction = match move action {
+                .Move { target, thread } => {
+                    if target.is_none() { refuse(s, cmd, "expected either --dir PATH or --inherit")? }
+                    ThreadAction.Move { target, thread }
+                }
+                .Set { harness: .None, model: .None, effort: .None, preset: .None, thread } => {
+                    refuse(s, cmd, "expected at least one of --harness, --model, --effort, or --as")?
+                    ThreadAction.Set { harness: .None, model: .None, effort: .None, preset: .None, thread }
+                }
+                .Create { project, dir, parent, root, harness, model, effort, preset, title } => {
+                    let eff_parent = resolve_caller_parent(project.clone(), move parent, root, eff_caller)?
+                    let resolved_dir = resolve_default_cwd(move dir, !is_remote && project.is_none() && eff_parent.is_none(), cwd)
+                    ThreadAction.Create { project, dir: resolved_dir, parent: eff_parent, root, harness, model, effort, preset, title }
+                }
+                .Show { thread } => ThreadAction.Show { thread: .Some(resolve_required_thread(s, cmd, move thread, eff_caller, "missing THREAD (or set VIZ_THREAD)")?) }
+                other => other
+            }
+            .Client { machine, action: .Thread { action: checked }, json }
+        }
         .Timer { action } => {
             match action {
-                .Add { at, after, prompt, .. } => {
+                .Add { when, prompt, .. } => {
                     if prompt.trim().is_empty() { refuse(s, cmd, "PROMPT must be non-empty")? }
-                    if at.is_none() && after.is_none() { refuse(s, cmd, "expected either --at WHEN or --in DURATION")? }
+                    if when.is_none() { refuse(s, cmd, "expected either --at WHEN or --in DURATION")? }
                 }
                 .Set { prompt, .. } => if prompt.trim().is_empty() { refuse(s, cmd, "PROMPT must be non-empty")? }
-                .Cancel { id, name, .. } => {
-                    if id.is_none() && name.is_none() { refuse(s, cmd, "expected either --id ID or --name NAME")? }
-                }
+                .Cancel { target, .. } => if target.is_none() { refuse(s, cmd, "expected either --id ID or --name NAME")? }
                 .List { .. } => {}
             }
-            .Client { machine, command: .Timer(move action), json }
+            .Client { machine, action: .Timer { action }, json }
         }
         .Bot { action } => {
             match action {
-                .Create { instructions, .. } => {
-                    if instructions is .Some(i) && i.contains("\0") { refuse(s, cmd, "--instructions must not contain NUL bytes")? }
-                }
+                .Create { instructions, .. } => if instructions is .Some(i) && i.contains("\0") { refuse(s, cmd, "--instructions must not contain NUL bytes")? }
                 .Set { instructions, connector, no_connector, .. } => {
                     if instructions.is_none() && connector.is_none() && no_connector.is_none() {
                         refuse(s, cmd, "expected at least one of --instructions, --connector, or --no-connector")?
@@ -333,27 +291,26 @@ priv fn validate_cli(s: cli.Spec, cmd: cli.CmdId, move decoded: Cli, caller: Cal
                 }
                 .Pause { .. } | .Resume { .. } | .Wipe { .. } => {}
             }
-            .Client { machine, command: .Bot(move action), json }
+            .Client { machine, action: .Bot { action }, json }
         }
         .Watch { action } => match move action {
-            .Add { all, any, from, targets } => {
+            .Add { mode, from, targets } => {
                 if targets.is_empty() { refuse(s, cmd, "expected at least one THREAD to watch")? }
-                let resolved_from = resolve_required_thread(s, cmd, move from, effective_caller, "missing --from THREAD (or set VIZ_THREAD)")?
-                .Client { machine, command: .Watch(.Add { all, any, from: .Some(resolved_from), targets }), json }
+                let resolved_from = resolve_required_thread(s, cmd, move from, eff_caller, "missing --from THREAD (or set VIZ_THREAD)")?
+                .Client { machine, action: .Watch { action: .Add { mode, from: .Some(resolved_from), targets } }, json }
             }
-            other => .Client { machine, command: .Watch(move other), json }
+            other => .Client { machine, action: .Watch { action: other }, json }
         }
-        .Wait { any, brief, timeout, targets, .. } => {
+        .Wait { mode, brief, timeout, targets } => {
             if targets.is_empty() { refuse(s, cmd, "expected at least one THREAD to wait for")? }
-            let mode: WaitMode = if any { .Any } else { .All }
-            .Client { machine, command: .Wait { targets, mode, brief, timeout_ns: timeout.map { move d => d.nanos } }, json }
+            .Client { machine, action: .Wait { mode, brief, timeout, targets }, json }
         }
         .Message { from, to, text } => {
             if text.trim().is_empty() { refuse(s, cmd, "TEXT must be non-empty")? }
-            let resolved_from = resolve_required_thread(s, cmd, move from, effective_caller, "missing --from THREAD (or set VIZ_THREAD)")?
-            .Client { machine, command: .Message { from: resolved_from, to, text }, json }
+            let resolved_from = resolve_required_thread(s, cmd, move from, eff_caller, "missing --from THREAD (or set VIZ_THREAD)")?
+            .Client { machine, action: .Message { from: .Some(resolved_from), to, text }, json }
         }
-        .Blob { action } => .Client { machine, command: .Blob(move action), json }
+        other => .Client { machine, action: other, json }
     }
 }
 
@@ -368,8 +325,7 @@ fn parse(args: Vec<str>, caller: CallerEnv = .Absent, cwd: Option<str> = .None) 
         .Ok(c) => c
         .Err(u) => return usage_output(move u)
     }
-    let active_cmd = cli.chosen(matched, cli.ROOT_CMD)
-    validate_cli(matched.spec, active_cmd, move decoded, caller, cwd) catch {
+    validate_cli(matched.spec, cli.chosen(matched, cli.ROOT_CMD), move decoded, caller, cwd) catch {
         ParseError { output } => output
     }
 }

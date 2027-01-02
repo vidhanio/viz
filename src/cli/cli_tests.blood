@@ -22,14 +22,14 @@ test "cli.Value parsers validate domain constraints and reject NUL/overflow/empt
     assert((try PathArg.parse("/tmp/\0bad")).is_err() && (try PathArg.parse("   ")).is_err())
     assert((try ConfirmKey.parse("")).is_err())
 
-    assert(MachineArg.parse("gpu-01.prod_box")?.inner.value == "gpu-01.prod_box")
+    assert(viz.core.MachineName.parse("gpu-01.prod_box")?.value == "gpu-01.prod_box")
     for bad_m in ["", "   ", "-bad", "bad slug!", "a/b"] {
-        assert((try MachineArg.parse(bad_m)).is_err())
+        assert((try viz.core.MachineName.parse(bad_m)).is_err())
     }
 
     // timer add --at accepts both RFC3339 and epoch seconds and converts identically to ns.
-    let .Client { command: .Timer(.Add { at: .Some(at_rfc), .. }), .. } = parse(["timer", "add", "1", "ping", "--at", "2027-01-01T00:00:00Z"]) else { assert(false); return }
-    let .Client { command: .Timer(.Add { at: .Some(at_epoch), .. }), .. } = parse(["timer", "add", "1", "ping", "--at", "1798761600"]) else { assert(false); return }
+    let .Client { action: .Timer { action: .Add { when: .Some(.At(at_rfc)), .. } }, .. } = parse(["timer", "add", "1", "ping", "--at", "2027-01-01T00:00:00Z"]) else { assert(false); return }
+    let .Client { action: .Timer { action: .Add { when: .Some(.At(at_epoch)), .. } }, .. } = parse(["timer", "add", "1", "ping", "--at", "1798761600"]) else { assert(false); return }
     assert(at_rfc.nanos == 1_798_761_600_000_000_000u64 && at_rfc.nanos == at_epoch.nanos)
     assert_usage_error(["timer", "add", "1", "ping", "--at", "not-a-timestamp"])
 
@@ -38,9 +38,9 @@ test "cli.Value parsers validate domain constraints and reject NUL/overflow/empt
 
 test "semantic flag conflicts, worktree/discord target rules, and relative dir refusals" {
     // Positional hyphenated prompt & '-' stdin
-    assert(parse(["run", "-leading-dash"]) is .Client { command: .Run(RunArgs { prompt: .Text("-leading-dash"), .. }), .. })
-    assert(parse(["run", "-", "--detach"]) is .Client { command: .Run(RunArgs { prompt: .Stdin, detach: true, .. }), .. })
-    assert(parse(["run", "work", "--worktree", "--branch", "feat/x"], .Absent, .Some("/work/repo")) is .RunWorktree { branch: .Some(BranchNameArg { .. }), .. })
+    assert(parse(["run", "-leading-dash"]) is .Client { action: .Run { prompt: "-leading-dash", .. }, .. })
+    assert(parse(["run", "-", "--detach"]) is .Client { action: .Run { prompt: "-", detach: true, .. }, .. })
+    assert(parse(["run", "work", "--worktree", "--branch", "feat/x"], .Absent, .Some("/work/repo")) is .RunWorktree { branch: .Some(_), .. })
 
     let bad_args: Vec<Vec<str>> = [
         ["run", "hi", "--parent", "1", "--root"],
@@ -81,17 +81,17 @@ test "semantic flag conflicts, worktree/discord target rules, and relative dir r
         assert_usage_error(bad)
     }
     // `viz send` is strictly thread-only; thread titles with colons parse directly as .Thread.
-    assert(parse(["send", "fix: auth", "hi"]) is .Client { command: .Send { thread: .Name("fix: auth"), .. }, .. })
-    assert(parse(["discord", "read", "123", "--limit", "100"]) is .Client { command: .DiscordRead { .. }, .. })
+    assert(parse(["send", "fix: auth", "hi"]) is .Client { action: .Send { thread: .Name("fix: auth"), .. }, .. })
+    assert(parse(["discord", "read", "123", "--limit", "100"]) is .Client { action: .Discord { action: .Read { .. } }, .. })
 }
 
 test "VIZ_THREAD defaults read/spawn commands, rejects mutations without target, and isolates remote --machine" {
     let caller = CallerEnv.Valid(PositiveId { value: 42 })
-    assert(parse(["run", "child"], caller) is .Client { command: .Run(RunArgs { parent: .Some(.Id(42)), .. }), .. })
-    assert(parse(["run", "root", "--root"], caller) is .Client { command: .Run(RunArgs { parent: .None, .. }), .. })
-    assert(parse(["show"], caller) is .Client { command: .Show { thread: .Id(42), .. }, .. })
-    assert(parse(["watch", "3", "4"], caller) is .Client { command: .Watch(.Add { from: .Some(.Id(42)), .. }), .. })
-    assert(parse(["message", "2", "hi"], caller) is .Client { command: .Message { from: .Id(42), to: .Id(2), text: "hi" }, .. })
+    assert(parse(["run", "child"], caller) is .Client { action: .Run { parent: .Some(.Id(42)), .. }, .. })
+    assert(parse(["run", "root", "--root"], caller) is .Client { action: .Run { parent: .None, .. }, .. })
+    assert(parse(["show"], caller) is .Client { action: .Show { thread: .Some(.Id(42)), .. }, .. })
+    assert(parse(["watch", "3", "4"], caller) is .Client { action: .Watch { action: .Add { from: .Some(.Id(42)), .. } }, .. })
+    assert(parse(["message", "2", "hi"], caller) is .Client { action: .Message { from: .Some(.Id(42)), to: .Id(2), text: "hi" }, .. })
 
     let need_explicits: Vec<Vec<str>> = [["send", "-"], ["stop"], ["stop", "--tree"], ["queue", "take"], ["thread", "delete"], ["timer", "cancel", "--id", "4"]]
     for need_explicit in need_explicits {
@@ -101,10 +101,10 @@ test "VIZ_THREAD defaults read/spawn commands, rejects mutations without target,
     // Invalid VIZ_THREAD fails exit 2 ONLY when consulted.
     let bad = CallerEnv.from_raw(.Some("invalid"))
     assert(CallerEnv.from_raw(.None) == .Absent && CallerEnv.from_raw(.Some("")) == .Absent)
-    assert(parse(["show", "6"], bad) is .Client { command: .Show { thread: .Id(6), .. }, .. })
-    assert(parse(["discord", "send", "--profile", "ops", "123", "hi"], bad) is .Client { command: .DiscordSend { caller: .None, .. }, .. })
-    assert(parse(["discord", "read", "--profile", "ops", "123"], bad) is .Client { command: .DiscordRead { caller: .None, .. }, .. })
-    assert(parse(["discord", "react", "--profile", "ops", "123", "456", "ok"], bad) is .Client { command: .DiscordReact { caller: .None, .. }, .. })
+    assert(parse(["show", "6"], bad) is .Client { action: .Show { thread: .Some(.Id(6)), .. }, .. })
+    assert(parse(["discord", "send", "--profile", "ops", "123", "hi"], bad) is .Client { action: .Discord { action: .Send { .. } }, caller: .None, .. })
+    assert(parse(["discord", "read", "--profile", "ops", "123"], bad) is .Client { action: .Discord { action: .Read { .. } }, caller: .None, .. })
+    assert(parse(["discord", "react", "--profile", "ops", "123", "456", "ok"], bad) is .Client { action: .Discord { action: .React { .. } }, caller: .None, .. })
     let consulted_cmds: Vec<Vec<str>> = [["show"], ["run", "hi"], ["run", "hi", "--worktree"], ["watch", "3"], ["message", "2", "hi"], ["discord", "send", "123", "hi"], ["discord", "read", "123"], ["discord", "react", "123", "456", "ok"]]
     for consulted in consulted_cmds {
         let .Output { code, stdout, stderr } = parse(consulted, bad) else { assert(false); return }
@@ -112,8 +112,8 @@ test "VIZ_THREAD defaults read/spawn commands, rejects mutations without target,
     }
 
     // Remote --machine NEVER inherits local VIZ_THREAD or local cwd; --machine local still does.
-    assert(parse(["--machine", "remote", "run", "child"], caller) is .Client { machine: .Some(_), command: .Run(RunArgs { parent: .None, .. }), .. })
-    assert(parse(["--machine", "local", "run", "child"], caller) is .Client { machine: .Some(_), command: .Run(RunArgs { parent: .Some(.Id(42)), .. }), .. })
+    assert(parse(["--machine", "remote", "run", "child"], caller) is .Client { machine: .Some(_), action: .Run { parent: .None, .. }, .. })
+    assert(parse(["--machine", "local", "run", "child"], caller) is .Client { machine: .Some(_), action: .Run { parent: .Some(.Id(42)), .. }, .. })
     assert_usage_error(["--machine", "remote", "show"], caller)
     assert_usage_error(["--machine", "remote", "project", "create", "P"], .Absent, .Some("/local/cwd"))
     assert(parse(["--machine", "remote", "project", "create", "P", "--dir", "/remote/work"], .Absent, .Some("/local/cwd")) is .Client { machine: .Some(_), .. })
@@ -219,7 +219,7 @@ test "uncertain worktree admission preserves worktree when server drops after St
 
         let srv_sock = sock.clone()
         let cli_sock = sock.clone()
-        let branch_arg = BranchNameArg { inner: viz.runtime.BranchName.parse("feat/uncertain-drop")? }
+        let branch_arg = viz.runtime.BranchName.parse("feat/uncertain-drop")?
         let run_args = RunArgs {
             prompt: .Text("do work"),
             project: .None,

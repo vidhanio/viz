@@ -68,8 +68,66 @@ pub struct Cli {
     @cli.Command(help: "Emit structured JSON output")
     pub json: bool
     @cli.Command(value_name: "NAME", help: "Target a configured remote machine (or \"local\")")
-    pub machine: Option<MachineArg>
+    pub machine: Option<viz.core.MachineName>
     pub action: Action
+}
+
+/// Mutually exclusive paging modes for `viz show`.
+@derive(Copy, Eq, cli.Command)
+pub enum ShowPage {
+    @cli.Command(flag: true, value_name: "ENTRY", help: "Read entries strictly before ENTRY")
+    Before(PositiveId)
+    @cli.Command(flag: true, value_name: "ENTRY", help: "Read entries strictly after ENTRY")
+    After(PositiveId)
+    @cli.Command(flag: true, value_name: "ENTRY", help: "Read entries starting at ENTRY")
+    At(PositiveId)
+    @cli.Command(flag: true, value_name: "TURN", help: "Read entries for acceptance revision TURN")
+    Turn(PositiveId)
+}
+
+/// Mutually exclusive condition modes for `viz wait`.
+@derive(Copy, Eq, cli.Command)
+pub enum WaitMode {
+    @cli.Command(flag: true, help: "Wait until all threads finish or ask a question (default)")
+    All
+    @cli.Command(flag: true, help: "Return as soon as any thread finishes or asks a question")
+    Any
+}
+
+/// Mutually exclusive condition modes for `viz watch`.
+@derive(Copy, Eq, cli.Command)
+pub enum WatchWhen {
+    @cli.Command(flag: true, help: "Fire once all watched threads finish or ask a question (default)")
+    All
+    @cli.Command(flag: true, help: "Fire as soon as any watched thread finishes or asks a question")
+    Any
+}
+
+/// Mutually exclusive directory update targets for `viz thread move`.
+@derive(Eq, cli.Command)
+pub enum ThreadMoveDir {
+    @cli.Command(flag: true, long: "dir", value_name: "PATH", help: "Existing absolute directory")
+    Dir(AbsPathArg)
+    @cli.Command(flag: true, help: "Inherit the project or server working directory")
+    Inherit
+}
+
+/// Mutually exclusive schedule times for `viz timer add`.
+@derive(Copy, Eq, cli.Command)
+pub enum TimerWhen {
+    @cli.Command(flag: true, value_name: "WHEN", help: "Fire at Unix epoch seconds or RFC 3339 timestamp")
+    At(TimestampArg)
+    @cli.Command(flag: true, long: "in", value_name: "DURATION", help: "Fire after a relative duration (e.g. 30s, 5m, 2h, 1d)")
+    After(DurationArg)
+}
+
+/// Mutually exclusive cancellation targets for `viz timer cancel`.
+@derive(Eq, cli.Command)
+pub enum TimerCancelTarget {
+    @cli.Command(flag: true, value_name: "ID", help: "Cancel a timer by numeric ID")
+    Id(PositiveId)
+    @cli.Command(flag: true, value_name: "NAME", help: "Cancel a repeating schedule by name")
+    Name(viz.core.ScheduleName)
 }
 
 /// Top-level viz commands.
@@ -100,7 +158,7 @@ pub enum Action {
         @cli.Command(help: "Create a fresh linked Git worktree for this thread and run inside it")
         worktree: bool
         @cli.Command(value_name: "NAME", require: "worktree", help: "Branch name for --worktree (auto-generated if omitted)")
-        branch: Option<BranchNameArg>
+        branch: Option<viz.runtime.BranchName>
         @cli.Command(value_name: "PATH", help: "Attach a local file to this prompt (repeatable, preserves order)")
         attach: Vec<PathArg>
         @cli.Command(help: "Print the new thread ID and exit after durable acceptance")
@@ -150,7 +208,7 @@ pub enum Action {
     /// Inspect background tasks, notices, and agent commands, or cancel a running task.
     Tasks {
         @cli.Command(value_name: "ID", require: "thread", help: "Cancel a running task by ID, tool/ID, or terminal/ID")
-        cancel: Option<TaskSelectorArg>
+        cancel: Option<viz.core.TaskSelector>
         @cli.Command(positional: true, value_name: "THREAD", help: "Optional thread ID or unique exact title")
         thread: Option<TargetRef>
     }
@@ -163,14 +221,8 @@ pub enum Action {
     }
     /// Read a thread's transcript or a bounded page of entries.
     Show {
-        @cli.Command(value_name: "ENTRY", conflicts: "after at turn", help: "Read entries strictly before ENTRY")
-        before: Option<PositiveId>
-        @cli.Command(value_name: "ENTRY", conflicts: "before at turn", help: "Read entries strictly after ENTRY")
-        after: Option<PositiveId>
-        @cli.Command(value_name: "ENTRY", conflicts: "before after turn", help: "Read entries starting at ENTRY")
-        at: Option<PositiveId>
-        @cli.Command(value_name: "TURN", conflicts: "before after at", help: "Read entries for acceptance revision TURN")
-        turn: Option<PositiveId>
+        @cli.Command(exclusive: true)
+        mode: Option<ShowPage>
         @cli.Command(value_name: "N", help: "Maximum number of entries to read (1-200)")
         limit: Option<PageLimit>
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title (defaults to VIZ_THREAD)")
@@ -228,10 +280,8 @@ pub enum Action {
     Watch { action: WatchAction }
     /// Block until one (--any) or all (--all, default) threads settle or ask a question.
     Wait {
-        @cli.Command(conflicts: "any", help: "Wait until all threads finish or ask a question (default)")
-        all: bool
-        @cli.Command(conflicts: "all", help: "Return as soon as any thread finishes or asks a question")
-        any: bool
+        @cli.Command(exclusive: true)
+        mode: Option<WaitMode>
         @cli.Command(help: "Print a concise one-line status summary per thread")
         brief: bool
         @cli.Command(value_name: "DURATION", help: "Maximum wait duration before exiting 124 (e.g. 30s, 5m)")
@@ -263,37 +313,37 @@ pub enum DiscordCliAction {
     /// Post a message to a Discord channel.
     Send {
         @cli.Command(value_name: "MESSAGE_ID", help: "Reply to a Discord message ID")
-        reply: Option<DiscordMessageArg>
+        reply: Option<viz.core.DiscordMessageId>
         @cli.Command(value_name: "PATH", help: "Attach a local file to this message (repeatable, preserves order)")
         attach: Vec<PathArg>
         @cli.Command(value_name: "NAME", help: "Discord connector profile slug (auto-resolved for bound threads or single profile)")
-        profile: Option<ConnectorProfileArg>
+        profile: Option<viz.core.ConnectorProfile>
         @cli.Command(positional: true, value_name: "CHANNEL_ID", help: "Discord channel ID (positive snowflake)")
-        channel: DiscordChannelArg
+        channel: viz.core.DiscordChannelId
         @cli.Command(positional: true, value_name: "TEXT", allow_hyphen_values: true, help: "Message text, or - to read from standard input")
         text: str
     }
     /// Read recent messages from a Discord channel.
     Read {
         @cli.Command(value_name: "N", help: "Maximum number of messages to read (1-100, default 20)")
-        limit: Option<DiscordReadLimitArg>
+        limit: Option<viz.core.DiscordReadLimit>
         @cli.Command(value_name: "MESSAGE_ID", help: "Read messages strictly before MESSAGE_ID")
-        before: Option<DiscordMessageArg>
+        before: Option<viz.core.DiscordMessageId>
         @cli.Command(value_name: "NAME", help: "Discord connector profile slug (auto-resolved for bound threads or single profile)")
-        profile: Option<ConnectorProfileArg>
+        profile: Option<viz.core.ConnectorProfile>
         @cli.Command(positional: true, value_name: "CHANNEL_ID", help: "Discord channel ID (positive snowflake)")
-        channel: DiscordChannelArg
+        channel: viz.core.DiscordChannelId
     }
     /// Add an emoji reaction to a Discord message.
     React {
         @cli.Command(value_name: "NAME", help: "Discord connector profile slug (auto-resolved for bound threads or single profile)")
-        profile: Option<ConnectorProfileArg>
+        profile: Option<viz.core.ConnectorProfile>
         @cli.Command(positional: true, value_name: "CHANNEL_ID", help: "Discord channel ID (positive snowflake)")
-        channel: DiscordChannelArg
+        channel: viz.core.DiscordChannelId
         @cli.Command(positional: true, value_name: "MESSAGE_ID", help: "Target Discord message ID (positive snowflake)")
-        message: DiscordMessageArg
+        message: viz.core.DiscordMessageId
         @cli.Command(positional: true, value_name: "EMOJI", help: "Unicode emoji or custom name:id")
-        emoji: ReactionEmojiArg
+        emoji: viz.core.ReactionEmoji
     }
 }
 
@@ -436,10 +486,8 @@ pub enum ThreadAction {
     }
     /// Override a thread's working directory or return to the project or server directory.
     Move {
-        @cli.Command(long: "dir", value_name: "PATH", conflicts: "inherit", help: "Existing absolute directory")
-        dir: Option<AbsPathArg>
-        @cli.Command(conflicts: "dir", help: "Inherit the project or server working directory")
-        inherit: bool
+        @cli.Command(exclusive: true)
+        target: Option<ThreadMoveDir>
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
         thread: TargetRef
     }
@@ -480,10 +528,8 @@ pub enum ThreadAction {
 pub enum TimerAction {
     /// Schedule a one-shot reminder on a thread.
     Add {
-        @cli.Command(value_name: "WHEN", conflicts: "after", help: "Fire at Unix epoch seconds or RFC 3339 timestamp")
-        at: Option<TimestampArg>
-        @cli.Command(long: "in", value_name: "DURATION", conflicts: "at", help: "Fire after a relative duration (e.g. 30s, 5m, 2h, 1d)")
-        after: Option<DurationArg>
+        @cli.Command(exclusive: true)
+        when: Option<TimerWhen>
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
         thread: TargetRef
         @cli.Command(positional: true, value_name: "PROMPT", allow_hyphen_values: true, help: "Prompt text to enqueue when due")
@@ -498,7 +544,7 @@ pub enum TimerAction {
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
         thread: TargetRef
         @cli.Command(positional: true, value_name: "NAME", help: "Schedule name (replaces an existing schedule of the same name on this thread)")
-        name: TimerNameArg
+        name: viz.core.ScheduleName
         @cli.Command(positional: true, value_name: "PROMPT", allow_hyphen_values: true, help: "Prompt text to enqueue on each firing")
         prompt: str
     }
@@ -509,10 +555,8 @@ pub enum TimerAction {
     }
     /// Cancel a timer by numeric ID or a repeating schedule by name.
     Cancel {
-        @cli.Command(value_name: "ID", conflicts: "name", help: "Cancel a timer by numeric ID")
-        id: Option<PositiveId>
-        @cli.Command(value_name: "NAME", conflicts: "id", help: "Cancel a repeating schedule by name")
-        name: Option<TimerNameArg>
+        @cli.Command(exclusive: true)
+        target: Option<TimerCancelTarget>
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
         thread: TargetRef
     }
@@ -526,7 +570,7 @@ pub enum BlobAction {
         @cli.Command(value_name: "PATH", help: "Write raw blob bytes to PATH instead of stdout")
         out: Option<PathArg>
         @cli.Command(positional: true, value_name: "DIGEST", help: "64-character lowercase SHA-256 hex digest")
-        digest: BlobDigestArg
+        digest: viz.core.BlobDigest
     }
     /// Delete expired unreferenced blobs while retaining all referenced blobs.
     Gc {
@@ -545,7 +589,7 @@ pub enum BotAction {
         @cli.Command(value_name: "TEXT", help: "Persistent role instructions for this bot")
         instructions: Option<str>
         @cli.Command(value_name: "KIND:PROFILE", help: "Optional configured connector binding (e.g. discord:ops; repeatable)")
-        connector: Vec<ConnectorRefArg>
+        connector: Vec<viz.core.ConnectorRef>
         @cli.Command(value_name: "ID", help: "Optional project ID or unique exact name (omit for projectless bot)")
         project: Option<TargetRef>
         @cli.Command(positional: true, value_name: "TITLE", help: "Bot title")
@@ -556,7 +600,7 @@ pub enum BotAction {
         @cli.Command(value_name: "TEXT", help: "Update persistent role instructions")
         instructions: Option<str>
         @cli.Command(value_name: "KIND:PROFILE", conflicts: "no_connector", help: "Bind this bot or lead 1:1 to a configured connector (e.g. discord:ops)")
-        connector: Option<ConnectorRefArg>
+        connector: Option<viz.core.ConnectorRef>
         @cli.Command(long: "no-connector", value_name: "KIND|all", conflicts: "connector", help: "Unbind a connector kind (e.g. discord) or 'all' from this bot or lead")
         no_connector: Option<UnbindConnectorArg>
         @cli.Command(positional: true, value_name: "THREAD", help: "Bot or project lead thread ID or unique exact title")
@@ -585,10 +629,8 @@ pub enum WatchAction {
     /// Register a durable reactive watch on one or more threads.
     @cli.Command(root: true)
     Add {
-        @cli.Command(conflicts: "any", help: "Fire once all watched threads finish or ask a question (default)")
-        all: bool
-        @cli.Command(conflicts: "all", help: "Fire as soon as any watched thread finishes or asks a question")
-        any: bool
+        @cli.Command(exclusive: true)
+        mode: Option<WatchWhen>
         @cli.Command(value_name: "THREAD", help: "Subscriber thread ID or title (defaults to VIZ_THREAD)")
         from: Option<TargetRef>
         @cli.Command(positional: true, value_name: "THREAD", help: "One or more thread IDs or unique exact titles to watch")

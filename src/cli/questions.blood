@@ -177,11 +177,22 @@ fn questions_command(thread: Option<TargetRef>, next: bool, format: OutputFormat
     write_questions_human(items.view_of())?
 }
 
-fn answer_command(thread: TargetRef, question: PositiveId, choice: AnswerChoice, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
+@derive(Eq)
+enum AnswerInput { Choose(NonBlankArg), Fields(Vec<FieldArg>), Accept, Decline }
+
+fn answer_command(
+    thread: TargetRef,
+    question: PositiveId,
+    input: AnswerInput,
+    json: bool,
+    mut link: viz.runtime.wire.PeerLink,
+    mut c: viz.core.client.Client,
+) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
     let t = c.locate(thread.as_key())?
-    let (answer_val, kind): (viz.core.AnswerValue, str) = match choice {
-        .Choose(opt) => (.AllowOption(opt.clone()), "choose")
-        .Fields(pairs) => {
+    let (answer_val, kind): (viz.core.AnswerValue, str) = match input {
+        .Choose(opt) => (.AllowOption(opt.value.clone()), "choose")
+        .Fields(field) => {
+            let pairs: Vec<(str, str)> = [(f.key.clone(), f.value.clone()) for f in field]
             let schema = for q in c.pending_questions(.Some(t)) {
                 if q.id.value == question.value {
                     if q.kind is .Form { schema_summary, .. } { break schema_summary.clone() }
@@ -257,11 +268,11 @@ priv fn write_tasks_human(data: TasksOutputJson) needs { std.sys.Stdio } fails {
     out.finish()?
 }
 
-fn tasks_command(thread: Option<TargetRef>, cancel: Option<TaskSelectorArg>, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
+fn tasks_command(thread: Option<TargetRef>, cancel: Option<viz.core.TaskSelector>, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
     if cancel is .Some(selector) {
         let .Some(thread_ref) = thread else { fail NotFound {} }
         let t = c.locate(thread_ref.as_key())?
-        let cmd = c.issue(.CancelTask { thread: t.thread, task: selector.inner.clone() })
+        let cmd = c.issue(.CancelTask { thread: t.thread, task: selector.clone() })
         link.perform(mut c, cmd)?
         refresh_after_perform(mut link, mut c, cmd.id)?
         if json {

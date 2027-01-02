@@ -17,6 +17,14 @@ pub fn ScheduleName.parse(raw: str) -> ScheduleName fails { std.Malformed } {
     ScheduleName { value: LabelStr(raw.clone()) }
 }
 
+impl cli.Value for ScheduleName {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        parse_cli_value(move texts, "a valid schedule name (non-empty printable bytes, no leading/trailing spaces)") { t => (try ScheduleName.parse(t)).ok() }?
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
 /// Kind of scheduled timer: one-shot reminder or named repeating cron schedule.
 @derive(Eq, bind.Pack, std.Json)
 @std.Json(tag: "kind", rename_all: "snake_case")

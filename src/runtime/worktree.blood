@@ -16,6 +16,14 @@ pub struct BranchName {
     pub value: str
 }
 
+impl cli.Value for BranchName {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        viz.core.parse_cli_value(move texts, "a valid Git branch name (e.g. feat/worktree)") { t => (try BranchName.parse(t)).ok() }?
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
 @derive(Eq, Show)
 pub struct WorktreeRollbackError {
     pub message: str

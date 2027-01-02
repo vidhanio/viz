@@ -54,34 +54,16 @@ priv fn run_main() -> u8 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.s
                 viz.runtime.serve(state, config)?
                 EXIT_OK
             } catch {
-                viz.runtime.ConfigError.ReadFailed { source, detail } => {
+                viz.runtime.ConfigError.ReadFailed { source, detail }
+                | viz.runtime.ConfigError.InvalidToml { source, detail } => {
                     std.sys.Stdio.eprintln("invalid config in $source: $detail")
                     EXIT_CONFIG
                 }
-                viz.runtime.ConfigError.InvalidToml { source, detail } => {
-                    std.sys.Stdio.eprintln("invalid config in $source: $detail")
-                    EXIT_CONFIG
-                }
-                viz.runtime.ConfigError.UnknownKey { section, field } => {
-                    std.sys.Stdio.eprintln("invalid config in $config: ${std.text.show(viz.runtime.ConfigError.UnknownKey { section, field })}")
-                    EXIT_CONFIG
-                }
-                viz.runtime.ConfigError.MissingField { section, field } => {
-                    std.sys.Stdio.eprintln("invalid config in $config: ${std.text.show(viz.runtime.ConfigError.MissingField { section, field })}")
-                    EXIT_CONFIG
-                }
-                viz.runtime.ConfigError.InvalidField { section, field, detail } => {
-                    std.sys.Stdio.eprintln("invalid config in $config: ${std.text.show(viz.runtime.ConfigError.InvalidField { section, field, detail })}")
-                    EXIT_CONFIG
-                }
-                viz.runtime.ConfigError.RawTokenForbidden { section, field } => {
-                    std.sys.Stdio.eprintln("invalid config in $config: ${std.text.show(viz.runtime.ConfigError.RawTokenForbidden { section, field })}")
-                    EXIT_CONFIG
-                }
-                viz.runtime.ConfigError.InvalidSsh { section, error } => {
-                    std.sys.Stdio.eprintln("invalid config in $config: ${std.text.show(viz.runtime.ConfigError.InvalidSsh { section, error })}")
-                    EXIT_CONFIG
-                }
+                viz.runtime.ConfigError.UnknownKey { section, field } => { std.sys.Stdio.eprintln("invalid config in $config: ${std.text.show(viz.runtime.ConfigError.UnknownKey { section, field })}"); EXIT_CONFIG }
+                viz.runtime.ConfigError.MissingField { section, field } => { std.sys.Stdio.eprintln("invalid config in $config: ${std.text.show(viz.runtime.ConfigError.MissingField { section, field })}"); EXIT_CONFIG }
+                viz.runtime.ConfigError.InvalidField { section, field, detail } => { std.sys.Stdio.eprintln("invalid config in $config: ${std.text.show(viz.runtime.ConfigError.InvalidField { section, field, detail })}"); EXIT_CONFIG }
+                viz.runtime.ConfigError.RawTokenForbidden { section, field } => { std.sys.Stdio.eprintln("invalid config in $config: ${std.text.show(viz.runtime.ConfigError.RawTokenForbidden { section, field })}"); EXIT_CONFIG }
+                viz.runtime.ConfigError.InvalidSsh { section, error } => { std.sys.Stdio.eprintln("invalid config in $config: ${std.text.show(viz.runtime.ConfigError.InvalidSsh { section, error })}"); EXIT_CONFIG }
                 viz.runtime.SystemdStartupError.Protocol(msg) => {
                     std.sys.Stdio.eprintln("invalid systemd environment: $msg")
                     EXIT_CONFIG
@@ -111,11 +93,11 @@ priv fn run_main() -> u8 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.s
             let default_cfg = if config.is_some() { "" } else { resolve_path(.Config)? }
             run_server_validate(config, json, default_cfg)?
         }
-        .Client { machine: .None, command, json } => {
+        .Client { machine: .None, action, caller, json } => {
             let state = resolve_path(.State)?
-            run_action(command, std.path.join(state, "viz.sock"), json, .None)?
+            run_action(action, std.path.join(state, "viz.sock"), json, .None, caller)?
         }
-        .Client { machine: .Some(machine), command, json } => run_on_machine(command, machine, json, resolve_path(.State)?, resolve_path(.Config)?)?
+        .Client { machine: .Some(machine), action, caller, json } => run_on_machine(action, machine, json, resolve_path(.State)?, resolve_path(.Config)?, caller)?
         .Federated { command, json } => run_federated_command(command, json, resolve_path(.State)?, resolve_path(.Config)?)?
         .RunWorktree { repo, branch, run, json } => {
             let state = resolve_path(.State)?

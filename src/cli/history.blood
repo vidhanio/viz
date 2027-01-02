@@ -43,20 +43,20 @@ priv fn write_transcript(page: view viz.core.Page, mut out: std.io.StdoutWriter)
     last
 }
 
-fn show_command(thread: TargetRef, mode: ShowMode, limit_opt: Option<PageLimit>, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
+fn show_command(thread: TargetRef, mode: Option<ShowPage>, limit_opt: Option<PageLimit>, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
     let key = thread.as_key()
-    if mode is .Full {
+    if mode.is_none() && limit_opt.is_none() {
         history(key, json, mut link, mut c)?
         return
     }
     let t = c.locate(key)?
     let limit = if limit_opt is .Some(parsed) { parsed.value } else { 24u64 }
     let query = match mode {
-        .Full | .Latest => viz.core.client.page(t.thread, .Before, 0, limit)
-        .Before(entry) => viz.core.client.page(t.thread, .Before, entry.value, limit)
-        .After(entry) => viz.core.client.page(t.thread, .After, entry.value, limit)
-        .At(entry) => viz.core.client.page(t.thread, .At, entry.value, limit)
-        .Turn(rev) => viz.core.client.page(t.thread, .Turn, rev.value, limit)
+        .None => viz.core.client.page(t.thread, .Before, 0, limit)
+        .Some(.Before(entry)) => viz.core.client.page(t.thread, .Before, entry.value, limit)
+        .Some(.After(entry)) => viz.core.client.page(t.thread, .After, entry.value, limit)
+        .Some(.At(entry)) => viz.core.client.page(t.thread, .At, entry.value, limit)
+        .Some(.Turn(rev)) => viz.core.client.page(t.thread, .Turn, rev.value, limit)
     }
     let page = link.read(mut c, query)?
     if json {
@@ -68,15 +68,23 @@ fn show_command(thread: TargetRef, mode: ShowMode, limit_opt: Option<PageLimit>,
     out.finish()?
 }
 
-fn search_command(args: SearchArgs, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
-    let scope: viz.core.Scope = match args.scope {
+fn search_command(
+    term: str,
+    scope: TargetScope,
+    before: Option<u64>,
+    limit_opt: Option<PageLimit>,
+    json: bool,
+    mut link: viz.runtime.wire.PeerLink,
+    mut c: viz.core.client.Client,
+) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
+    let wire_scope: viz.core.Scope = match scope {
         .All => .All
         .Thread(key) => .Thread(c.locate(key.as_key())?.thread)
         .Project(key) => .Project(c.locate_project(key.as_key())?)
     }
-    let cursor: u64 = args.before ?? 0u64
-    let limit: u64 = if args.limit is .Some(parsed) { parsed.value } else { 24 }
-    let query = viz.core.client.search(scope, args.term, cursor, limit)?
+    let cursor: u64 = before ?? 0u64
+    let limit: u64 = if limit_opt is .Some(parsed) { parsed.value } else { 24 }
+    let query = viz.core.client.search(wire_scope, term, cursor, limit)?
     let page = link.read(mut c, query)?
     if json {
         write_json_line(page.entries)?
@@ -100,33 +108,23 @@ fn history(key: str, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz
         return
     }
     let last = tail_page.entries[0].entry.value
-    if json {
-        let all: Vec<viz.core.Entry> = []
-        let cursor: u64 = 0
-        while cursor < last {
-            let page = link.read(mut c, viz.core.client.page(t.thread, .After, cursor, last - cursor))?
-            if page.entries.is_empty() { fail .Transport(.Closed("")) }
-            let next_cursor = cursor
-            for e in page.entries {
-                next_cursor = e.entry.value
-                all.push(e.clone())
-            }
-            if next_cursor <= cursor { fail .Transport(.Closed("")) }
-            cursor = next_cursor
-        }
-        write_json_line(all)?
-        return
-    }
+    let all: Vec<viz.core.Entry> = []
     let out = std.io.StdoutWriter.new()
     let cursor: u64 = 0
     while cursor < last {
         let page = link.read(mut c, viz.core.client.page(t.thread, .After, cursor, last - cursor))?
         if page.entries.is_empty() { fail .Transport(.Closed("")) }
-        let next_cursor = write_transcript(page, mut out)?
+        let next_cursor = if json {
+            let cur = cursor
+            for e in page.entries { cur = e.entry.value; all.push(e.clone()) }
+            cur
+        } else {
+            write_transcript(page, mut out)?
+        }
         if next_cursor <= cursor { fail .Transport(.Closed("")) }
         cursor = next_cursor
     }
-    out.finish()?
+    if json { write_json_line(all)? } else { out.finish()? }
 }
 
 priv struct TurnState {

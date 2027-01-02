@@ -39,31 +39,23 @@ priv struct DeletedRef {
     priv thread: u64
 }
 
-fn build_project_record(
-    ws: viz.core.Workspace,
-    lead: Option<u64>,
-    machine_meta: Option<(str, u64, bool)> = .None,
-) -> Project {
-    let (machine, machine_id, is_local): (Option<str>, Option<u64>, Option<bool>) = match machine_meta {
+priv fn unpack_machine_meta(meta: Option<(str, u64, bool)>) -> (Option<str>, Option<u64>, Option<bool>) {
+    match meta {
         .Some((m, id, local)) => (.Some(m.clone()), .Some(id), .Some(local))
         .None => (.None, .None, .None)
     }
+}
+
+fn build_project_record(ws: viz.core.Workspace, lead: Option<u64>, machine_meta: Option<(str, u64, bool)> = .None) -> Project {
+    let (machine, machine_id, is_local) = unpack_machine_meta(machine_meta)
     Project { machine, machine_id, is_local, lead, workspace: ws.clone() }
 }
 
-fn build_thread_record(
-    t: viz.core.Conversation,
-    cwd: str,
-    machine_meta: Option<(str, u64, bool)> = .None,
-) -> Thread {
-    let (machine, machine_id, is_local): (Option<str>, Option<u64>, Option<bool>) = match machine_meta {
-        .Some((m, id, local)) => (.Some(m.clone()), .Some(id), .Some(local))
-        .None => (.None, .None, .None)
-    }
-    let inherits = t.inherits_directory()
+fn build_thread_record(t: viz.core.Conversation, cwd: str, machine_meta: Option<(str, u64, bool)> = .None) -> Thread {
+    let (machine, machine_id, is_local) = unpack_machine_meta(machine_meta)
     let conv = t.clone()
     conv.cwd = .Some(cwd.clone())
-    Thread { machine, machine_id, is_local, inherits, conversation: move conv }
+    Thread { machine, machine_id, is_local, inherits: t.inherits_directory(), conversation: move conv }
 }
 
 priv fn project_records(c: viz.core.client.Client, project: Option<viz.core.Project>) -> Vec<Project> {
@@ -394,6 +386,27 @@ priv fn project_cwd_of(c: viz.core.client.Client, project: viz.core.Project) -> 
     .None
 }
 
+priv fn resolve_thread_cwd(dir: Option<AbsPathArg>, planned: PlannedThread) -> Option<str> {
+    if dir is .Some(d) { .Some(d.value.clone()) }
+    else if planned.project_id.is_none() { planned.parent_cwd.clone() }
+    else { .None }
+}
+
+priv fn perform_thread_update(
+    thread: viz.core.Thread,
+    move intent: viz.core.Intent,
+    json: bool,
+    mut link: viz.runtime.wire.PeerLink,
+    mut c: viz.core.client.Client,
+) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { viz.runtime.wire.Failure, std.sys.IoError } {
+    let cmd = c.issue(move intent)
+    link.perform(mut c, cmd)?
+    if json {
+        refresh_after_perform(mut link, mut c, cmd.id)?
+        write_thread_json(c, thread)?
+    }
+}
+
 fn run_command(args: RunArgs, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client, machine: Option<viz.core.MachineName> = .None) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, Exit, viz.runtime.wire.Failure, std.sys.IoError } {
     // Prompt was already read and validated by `prevalidate_run_args`.
     let prompt = match args.prompt {
@@ -403,13 +416,7 @@ fn run_command(args: RunArgs, json: bool, mut link: viz.runtime.wire.PeerLink, m
     let planned = plan_thread_target(c, args.project, args.title, args.parent)?
     let selection = resolve_selection_arg(c, args.selection)?
     let attachments = ingest_attachments(args.attachments.view_of(), mut link)?
-    let effective_cwd: Option<str> = if args.cwd is .Some(dir) {
-        .Some(dir.value.clone())
-    } else if planned.project_id.is_none() {
-        planned.parent_cwd.clone()
-    } else {
-        .None
-    }
+    let effective_cwd = resolve_thread_cwd(args.cwd, planned)
     let target = commit_thread_target(planned, effective_cwd, selection, mut link, mut c)?
     let cmd = c.issue(.Send { thread: target.thread, prompt, attachments })
     link.perform(mut c, cmd)?
@@ -490,70 +497,34 @@ fn thread_command(action: ThreadAction, json: bool, mut link: viz.runtime.wire.P
             let planned = plan_thread_target(c, project, opt_arg_val(title), parent)?
             let sel_args = SelectionArgs { harness: harness.clone(), model: model.clone(), effort: effort.clone(), preset: preset.clone() }
             let selection = resolve_selection_arg(c, sel_args)?
-            let effective_cwd: Option<str> = if dir is .Some(d) {
-                .Some(d.value.clone())
-            } else if planned.project_id.is_none() {
-                planned.parent_cwd.clone()
-            } else {
-                .None
-            }
+            let effective_cwd = resolve_thread_cwd(dir, planned)
             let target = commit_thread_target(planned, effective_cwd, selection, mut link, mut c)?
-            if json {
-                write_thread_json(c, target.thread)?
-            } else {
-                std.sys.Stdio.write_out("${target.thread.value}\n")?
-            }
+            if json { write_thread_json(c, target.thread)? } else { std.sys.Stdio.write_out("${target.thread.value}\n")? }
         }
         .Set { harness, model, effort, preset, thread } => {
             let t = c.locate(thread.as_key())?
             apply_selection(t.thread.value, SelectionArgs { harness: harness.clone(), model: model.clone(), effort: effort.clone(), preset: preset.clone() }, mut link, mut c)?
-            if json {
-                write_thread_json(c, t.thread)?
-            }
+            if json { write_thread_json(c, t.thread)? }
         }
         .Rename { thread, title } => {
             let t = c.locate(thread.as_key())?
-            let cmd = c.issue(.Rename { target: .Thread(t.thread), name: title.value.clone() })
-            link.perform(mut c, cmd)?
-            if json {
-                refresh_after_perform(mut link, mut c, cmd.id)?
-                write_thread_json(c, t.thread)?
-            }
+            perform_thread_update(t.thread, .Rename { target: .Thread(t.thread), name: title.value.clone() }, json, mut link, mut c)?
         }
-        .Move { dir, inherit, thread } => {
+        .Move { target, thread } => {
             let t = c.locate(thread.as_key())?
-            let cwd: Option<str> = if inherit {
-                .None
-            } else {
-                match dir {
-                    .Some(d) => .Some(d.value.clone())
-                    .None => .None
-                }
+            let cwd: Option<str> = match target {
+                .Some(.Dir(d)) => .Some(d.value.clone())
+                .Some(.Inherit) | .None => .None
             }
-            let cmd = c.issue(.MoveThread { thread: t.thread, cwd })
-            link.perform(mut c, cmd)?
-            if json {
-                refresh_after_perform(mut link, mut c, cmd.id)?
-                write_thread_json(c, t.thread)?
-            }
+            perform_thread_update(t.thread, .MoveThread { thread: t.thread, cwd }, json, mut link, mut c)?
         }
         .Archive { thread } => {
             let t = c.locate(thread.as_key())?
-            let cmd = c.issue(.Archive(t.thread))
-            link.perform(mut c, cmd)?
-            if json {
-                refresh_after_perform(mut link, mut c, cmd.id)?
-                write_thread_json(c, t.thread)?
-            }
+            perform_thread_update(t.thread, .Archive(t.thread), json, mut link, mut c)?
         }
         .Restore { thread } => {
             let t = c.locate(thread.as_key())?
-            let cmd = c.issue(.Restore(t.thread))
-            link.perform(mut c, cmd)?
-            if json {
-                refresh_after_perform(mut link, mut c, cmd.id)?
-                write_thread_json(c, t.thread)?
-            }
+            perform_thread_update(t.thread, .Restore(t.thread), json, mut link, mut c)?
         }
         .Delete { thread, confirm } => delete_target(thread, confirm, .Thread, if json { .Json } else { .Plain }, mut link, mut c, machine)?
     }

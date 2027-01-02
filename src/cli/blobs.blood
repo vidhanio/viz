@@ -137,8 +137,8 @@ fn blob_command(
 ) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
     match action {
         .Get { digest, out } => {
-            let payload = link.get_blob(digest.inner) catch {
-                err => return report_blob_failure(err, "blob ${digest.inner.value}")
+            let payload = link.get_blob(digest) catch {
+                err => return report_blob_failure(err, "blob ${digest.value}")
             }
             match out {
                 .Some(dest) => {

@@ -42,6 +42,25 @@ priv fn find_timer(c: viz.core.client.Client, thread: viz.core.Thread, id: viz.c
     .None
 }
 
+priv fn create_timer(
+    thread: viz.core.Thread,
+    move intent: viz.core.Intent,
+    json: bool,
+    mut link: viz.runtime.wire.PeerLink,
+    mut c: viz.core.client.Client,
+) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { viz.runtime.wire.Failure, std.sys.IoError } {
+    let cmd = c.issue(move intent)
+    link.perform(mut c, cmd)?
+    let .Some(resolved) = c.take_outcome(cmd.id) else { fail .Transport(.Closed("")) }
+    refresh_to_sync(mut link, mut c, resolved.sync_seq)?
+    let .Some(.Timer(timer_id)) = resolved.allocated else { fail .Transport(.Closed("")) }
+    if find_timer(c, thread, timer_id) is .Some(found) {
+        write_single_timer(found, json)?
+    } else if json {
+        std.sys.Stdio.write_out("null\n")?
+    }
+}
+
 fn timer_command(
     action: TimerAction,
     json: bool,
@@ -49,49 +68,24 @@ fn timer_command(
     mut c: viz.core.client.Client,
 ) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
     match action {
-        .Add { at, after, thread, prompt } => {
+        .Add { when, thread, prompt } => {
             let t = c.locate(thread.as_key())?
-            let due_ns: u64 = match (at, after) {
-                (.Some(ts), .None) => ts.nanos
-                (.None, .Some(dur)) => {
+            let due_ns: u64 = match when {
+                .Some(.At(ts)) => ts.nanos
+                .Some(.After(dur)) => {
                     let now_i64 = std.sys.Clock.wall().ns
                     let now_ns: u64 = if now_i64 < 0i64 { 0u64 } else { now_i64.to_u64() }
-                    let max_ns = std.i64.MAX.to_u64()
-                    if dur.nanos > max_ns - now_ns { fail .Denied(.Invalid) }
+                    if dur.nanos > std.i64.MAX.to_u64() - now_ns { fail .Denied(.Invalid) }
                     now_ns + dur.nanos
                 }
-                _ => fail .Denied(.Invalid)
+                .None => fail .Denied(.Invalid)
             }
-            let cmd = c.issue(.AddTimerOnce { thread: t.thread, due_at: viz.core.Timestamp { value: due_ns }, prompt: prompt.clone() })
-            link.perform(mut c, cmd)?
-            let .Some(resolved) = c.take_outcome(cmd.id) else { fail .Transport(.Closed("")) }
-            refresh_to_sync(mut link, mut c, resolved.sync_seq)?
-            let .Some(.Timer(timer_id)) = resolved.allocated else { fail .Transport(.Closed("")) }
-            if find_timer(c, t.thread, timer_id) is .Some(found) {
-                write_single_timer(found, json)?
-            } else if json {
-                std.sys.Stdio.write_out("null\n")?
-            }
+            create_timer(t.thread, .AddTimerOnce { thread: t.thread, due_at: viz.core.Timestamp { value: due_ns }, prompt: prompt.clone() }, json, mut link, mut c)?
         }
         .Set { cron, tz, thread, name, prompt } => {
             let t = c.locate(thread.as_key())?
             let tz_name = if tz is .Some(z) { z.value.clone() } else { "UTC" }
-            let cmd = c.issue(.SetRepeatingTimer {
-                thread: t.thread,
-                name: name.inner.clone(),
-                cron: cron.value.clone(),
-                tz: tz_name,
-                prompt: prompt.clone(),
-            })
-            link.perform(mut c, cmd)?
-            let .Some(resolved) = c.take_outcome(cmd.id) else { fail .Transport(.Closed("")) }
-            refresh_to_sync(mut link, mut c, resolved.sync_seq)?
-            let .Some(.Timer(timer_id)) = resolved.allocated else { fail .Transport(.Closed("")) }
-            if find_timer(c, t.thread, timer_id) is .Some(found) {
-                write_single_timer(found, json)?
-            } else if json {
-                std.sys.Stdio.write_out("null\n")?
-            }
+            create_timer(t.thread, .SetRepeatingTimer { thread: t.thread, name: name.clone(), cron: cron.value.clone(), tz: tz_name, prompt: prompt.clone() }, json, mut link, mut c)?
         }
         .List { thread } => {
             let scope: viz.core.Scope = match thread {
@@ -100,12 +94,12 @@ fn timer_command(
             }
             write_timers_list(c.timers(scope).view_of(), json)?
         }
-        .Cancel { id, name, thread } => {
+        .Cancel { target, thread } => {
             let t = c.locate(thread.as_key())?
-            let cmd = match (id, name) {
-                (.Some(tid), .None) => c.issue(.CancelTimer { thread: t.thread, id: viz.core.TimerId { value: tid.value } })
-                (.None, .Some(tname)) => c.issue(.CancelNamedTimer { thread: t.thread, name: tname.inner.clone() })
-                _ => fail .Denied(.Invalid)
+            let cmd = match target {
+                .Some(.Id(tid)) => c.issue(.CancelTimer { thread: t.thread, id: viz.core.TimerId { value: tid.value } })
+                .Some(.Name(tname)) => c.issue(.CancelNamedTimer { thread: t.thread, name: tname.clone() })
+                .None => fail .Denied(.Invalid)
             }
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, cmd.id)?

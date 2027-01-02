@@ -39,10 +39,10 @@ priv fn report_connector_failure(err: viz.runtime.wire.Failure) -> u8 needs { st
 }
 
 fn discord_send_command(
-    channel: DiscordChannelArg,
-    profile_arg: Option<ConnectorProfileArg>,
+    channel: viz.core.DiscordChannelId,
+    profile: Option<viz.core.ConnectorProfile>,
     caller_arg: Option<PositiveId>,
-    reply_arg: Option<DiscordMessageArg>,
+    reply_to: Option<viz.core.DiscordMessageId>,
     prompt: PromptSource,
     attachments: [PathArg],
     json: bool,
@@ -50,11 +50,9 @@ fn discord_send_command(
 ) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { Exit, std.sys.IoError } {
     let text = read_prompt(prompt, attachments.len > 0)?
     let uploads = ingest_connector_uploads(attachments, mut link)?
-    let profile = profile_arg.clone().map { move p => p.inner }
     let caller = caller_arg.map { move c => viz.core.Thread { value: c.value } }
-    let reply_to = reply_arg.map { move r => r.inner }
     let ids = link.discord_send(
-        channel.inner,
+        channel,
         profile,
         caller,
         reply_to,
@@ -62,12 +60,12 @@ fn discord_send_command(
         uploads,
     ) catch { err => return report_connector_failure(err) }
     if json {
-        write_json_line(DiscordSentJson { channel: channel.inner, message_ids: ids })?
+        write_json_line(DiscordSentJson { channel, message_ids: ids })?
         return EXIT_OK
     }
     let out = std.io.StdoutWriter.new()
     for mid in ids {
-        out.write_str("sent discord:${channel.inner.value} message:${mid.value}\n")?
+        out.write_str("sent discord:${channel.value} message:${mid.value}\n")?
     }
     out.finish()?
     EXIT_OK
@@ -103,18 +101,16 @@ priv fn render_discord_messages_human(items: [viz.core.DiscordMessage]) -> str {
 }
 
 fn discord_read_command(
-    channel: DiscordChannelArg,
-    profile_arg: Option<ConnectorProfileArg>,
+    channel: viz.core.DiscordChannelId,
+    profile: Option<viz.core.ConnectorProfile>,
     caller_arg: Option<PositiveId>,
     limit: viz.core.DiscordReadLimit,
-    before_arg: Option<DiscordMessageArg>,
+    before: Option<viz.core.DiscordMessageId>,
     json: bool,
     mut link: viz.runtime.wire.PeerLink,
 ) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
-    let profile = profile_arg.clone().map { move p => p.inner }
     let caller = caller_arg.map { move c => viz.core.Thread { value: c.value } }
-    let before = before_arg.map { move b => b.inner }
-    let msgs = link.discord_read(channel.inner, profile, caller, limit, before) catch {
+    let msgs = link.discord_read(channel, profile, caller, limit, before) catch {
         err => return report_connector_failure(err)
     }
     if json {
@@ -126,28 +122,27 @@ fn discord_read_command(
 }
 
 fn discord_react_command(
-    channel: DiscordChannelArg,
-    profile_arg: Option<ConnectorProfileArg>,
+    channel: viz.core.DiscordChannelId,
+    profile: Option<viz.core.ConnectorProfile>,
     caller_arg: Option<PositiveId>,
-    message: DiscordMessageArg,
-    emoji: ReactionEmojiArg,
+    message: viz.core.DiscordMessageId,
+    emoji: viz.core.ReactionEmoji,
     json: bool,
     mut link: viz.runtime.wire.PeerLink,
 ) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
-    let profile = profile_arg.clone().map { move p => p.inner }
     let caller = caller_arg.map { move c => viz.core.Thread { value: c.value } }
-    link.discord_react(channel.inner, profile, caller, message.inner, emoji.inner) catch {
+    link.discord_react(channel, profile, caller, message, emoji) catch {
         err => return report_connector_failure(err)
     }
     if json {
         write_json_line(DiscordReactJson {
-            channel: channel.inner,
-            message_id: message.inner,
-            emoji: emoji.inner.clone(),
+            channel,
+            message_id: message,
+            emoji: emoji.clone(),
             reacted: true,
         })?
         return EXIT_OK
     }
-    std.sys.Stdio.write_out("reacted discord:${channel.inner.value} message:${message.inner.value} ${emoji.inner.value}\n")?
+    std.sys.Stdio.write_out("reacted discord:${channel.value} message:${message.value} ${emoji.value}\n")?
     EXIT_OK
 }

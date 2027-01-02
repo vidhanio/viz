@@ -30,11 +30,35 @@ impl std.Show for MachineNameStr {
 @std.Json(transparent)
 pub struct MachineName { pub value: MachineNameStr }
 
+/// Extracts the last CLI value text and parses it with `parse_fn`, mapping `None` to `cli.ValueError`.
+pub fn parse_cli_value<T>(
+    move texts: Vec<str>,
+    expected: str,
+    parse_fn: (str) -> Option<T>,
+) -> T fails { cli.ValueError } {
+    if texts.is_empty() {
+        fail cli.ValueError { text: "", expected: expected.clone(), detail: "" }
+    }
+    let text = texts[texts.len() - 1].clone()
+    match parse_fn(text) {
+        .Some(val) => val
+        .None => fail cli.ValueError { text, expected: expected.clone(), detail: "" }
+    }
+}
+
 /// Parses and validates a non-empty machine name slug/label (trims outer whitespace).
 pub fn MachineName.parse(raw: str) -> MachineName fails { std.Malformed } {
     let trimmed = raw.trim()
     if !is_valid_machine_name(trimmed) { fail std.Malformed { at: 0 } }
     MachineName { value: MachineNameStr(trimmed.clone()) }
+}
+
+impl cli.Value for MachineName {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        parse_cli_value(move texts, "a valid machine name (ASCII [A-Za-z0-9][A-Za-z0-9._-]*)") { t => (try MachineName.parse(t)).ok() }?
+    }
+    fn choices() -> Vec<str> { [] }
 }
 
 @derive(Copy, Eq, Ord, Hash, bind.Pack, std.Json)

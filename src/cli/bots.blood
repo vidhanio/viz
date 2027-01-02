@@ -118,7 +118,7 @@ fn bot_command(
                 .Some(d) => d.value.clone()
                 .None => ""
             }
-            let connectors: Vec<viz.core.ConnectorRef> = [item.inner.clone() for item in connector]
+            let connectors: Vec<viz.core.ConnectorRef> = connector.clone()
             let cmd = c.issue(.CreateBot {
                 project: project_opt,
                 title: title.value.clone(),
@@ -140,7 +140,7 @@ fn bot_command(
                     .All => .ClearAll
                 }
             } else if connector is .Some(cref) {
-                .Bind(cref.inner.clone())
+                .Bind(cref.clone())
             } else {
                 .Unchanged
             }
@@ -149,23 +149,15 @@ fn bot_command(
             refresh_after_perform(mut link, mut c, cmd.id)?
             write_thread_output(c, t.thread, if json { .Json } else { .Silent })?
         }
-        .Pause { thread } => {
+        .Pause { thread } | .Resume { thread } | .Wipe { thread } => {
             let t = c.locate(thread.as_key())?
-            let cmd = c.issue(.Pause(t.thread))
-            link.perform(mut c, cmd)?
-            refresh_after_perform(mut link, mut c, cmd.id)?
-            write_thread_output(c, t.thread, if json { .Json } else { .Silent })?
-        }
-        .Resume { thread } => {
-            let t = c.locate(thread.as_key())?
-            let cmd = c.issue(.Resume(t.thread))
-            link.perform(mut c, cmd)?
-            refresh_after_perform(mut link, mut c, cmd.id)?
-            write_thread_output(c, t.thread, if json { .Json } else { .Silent })?
-        }
-        .Wipe { thread } => {
-            let t = c.locate(thread.as_key())?
-            let cmd = c.issue(.Wipe(t.thread))
+            let intent: viz.core.Intent = match action {
+                .Pause { .. } => .Pause(t.thread)
+                .Resume { .. } => .Resume(t.thread)
+                .Wipe { .. } => .Wipe(t.thread)
+                _ => fail .Denied(.Invalid)
+            }
+            let cmd = c.issue(intent)
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, cmd.id)?
             write_thread_output(c, t.thread, if json { .Json } else { .Silent })?
@@ -180,14 +172,14 @@ fn watch_command(
     mut c: viz.core.client.Client,
 ) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
     match action {
-        .Add { any, from, targets, .. } => {
+        .Add { mode, from, targets } => {
             let .Some(from_ref) = from else { fail NotFound {} }
             let subscriber = c.locate(from_ref.as_key())?
             let resolved_targets: Vec<viz.core.Thread> = []
             for key in targets {
                 resolved_targets.push(c.locate(key.as_key())?.thread)
             }
-            let wire_mode: viz.core.WatchMode = if any { .Any } else { .All }
+            let wire_mode: viz.core.WatchMode = if mode == .Some(.Any) { .Any } else { .All }
             let cmd = c.issue(.AddWatch { subscriber: subscriber.thread, mode: wire_mode, targets: resolved_targets })
             link.perform(mut c, cmd)?
             let .Some(resolved) = c.take_outcome(cmd.id) else { fail .Transport(.Closed("")) }

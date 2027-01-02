@@ -1,18 +1,63 @@
 namespace viz
 
-priv fn last_text(move texts: Vec<str>, expected: str) -> str fails { cli.ValueError } {
-    if texts.is_empty() {
-        fail cli.ValueError { text: "", expected: expected.clone(), detail: "" }
+/// Canonical CLI exit codes matching `viz --help`.
+const EXIT_OK: u8 = 0u8
+const EXIT_FAILURE: u8 = 1u8
+const EXIT_USAGE: u8 = 2u8
+const EXIT_REFUSED: u8 = 3u8
+const EXIT_CONNECTION: u8 = 4u8
+const EXIT_CANCELLED: u8 = 5u8
+const EXIT_INTERRUPTED: u8 = 6u8
+const EXIT_CONFIG: u8 = 78u8
+const EXIT_TIMEOUT: u8 = 124u8
+
+/// Early exit signal carrying a canonical CLI exit code.
+@derive(Copy, Eq)
+struct Exit { code: u8 }
+
+/// Source of prompt text for run, send, and discord send.
+@derive(Eq)
+pub enum PromptSource { Text(str), Stdin }
+
+/// Optional target scope shared by `viz search` and `viz usage`.
+@derive(Eq)
+pub enum TargetScope { All, Thread(TargetRef), Project(TargetRef) }
+
+/// Pre-parsed `VIZ_THREAD` caller context supplied to the CLI parser.
+@derive(Eq)
+pub enum CallerEnv {
+    Absent
+    Valid(PositiveId)
+    Invalid { text: str, reason: str }
+}
+
+pub fn CallerEnv.from_raw(raw: Option<str>) -> CallerEnv {
+    let .Some(text) = raw else { return .Absent }
+    if text.is_empty() { return .Absent }
+    match (try PositiveId.parse(text)) {
+        .Ok(id) => .Valid(id)
+        .Err(err) => .Invalid { text: err.text, reason: if err.detail.is_empty() { err.expected } else { err.detail } }
     }
+}
+
+/// Encode a JSON value as a single newline-terminated line to stdout.
+fn write_json_line<T: std.Json>(value: T) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${std.json.encode(value)}\n")?
+}
+
+priv fn val_err(text: str, expected: str, detail: str = "") -> cli.ValueError {
+    cli.ValueError { text: text.clone(), expected: expected.clone(), detail: detail.clone() }
+}
+
+priv fn last_text(move texts: Vec<str>, expected: str) -> str fails { cli.ValueError } {
+    if texts.is_empty() { fail cli.ValueError { text: "", expected: expected.clone(), detail: "" } }
     texts[texts.len() - 1].clone()
 }
 
 priv fn parse_unsigned(text: str, expected: str) -> u64 fails { cli.ValueError } {
-    try {
-        std.num.parse_u64(text)?
-    } catch {
-        std.Malformed { .. } => fail cli.ValueError { text: text.clone(), expected: expected.clone(), detail: "" }
-        std.Overflow { .. } => fail cli.ValueError { text: text.clone(), expected: expected.clone(), detail: "number is too large" }
+    std.num.parse_u64(text) catch {
+        std.Malformed { .. } => fail val_err(text, expected)
+        std.Overflow { .. } => fail val_err(text, expected, "number is too large")
     }
 }
 
@@ -21,18 +66,15 @@ priv fn parse_unsigned(text: str, expected: str) -> u64 fails { cli.ValueError }
 pub struct PositiveId { pub value: u64 }
 
 pub fn PositiveId.parse(text: str) -> PositiveId fails { cli.ValueError } {
-    let n = parse_unsigned(text, "a positive integer (> 0)")?
-    if n == 0 {
-        fail cli.ValueError { text: text.clone(), expected: "a positive integer (> 0)", detail: "ID must be greater than 0" }
-    }
+    let expected = "a positive integer (> 0)"
+    let n = parse_unsigned(text, expected)?
+    if n == 0 { fail val_err(text, expected, "ID must be greater than 0") }
     PositiveId { value: n }
 }
 
 impl cli.Value for PositiveId {
     fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        PositiveId.parse(last_text(move texts, "a positive integer (> 0)")?)?
-    }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { PositiveId.parse(last_text(move texts, "a positive integer (> 0)")?)? }
     fn choices() -> Vec<str> { [] }
 }
 
@@ -43,60 +85,41 @@ pub struct PageLimit { pub value: u64 }
 pub fn PageLimit.parse(text: str) -> PageLimit fails { cli.ValueError } {
     let expected = "a positive integer (> 0)"
     let n = parse_unsigned(text, expected)?
-    if n == 0 || n > std.i64.MAX.to_u64() {
-        fail cli.ValueError { text: text.clone(), expected, detail: "" }
-    }
+    if n == 0 || n > std.i64.MAX.to_u64() { fail val_err(text, expected) }
     PageLimit { value: n }
 }
 
 impl cli.Value for PageLimit {
     fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        PageLimit.parse(last_text(move texts, "a positive integer (> 0)")?)?
-    }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { PageLimit.parse(last_text(move texts, "a positive integer (> 0)")?)? }
     fn choices() -> Vec<str> { [] }
 }
 
 /// Project or thread reference: either a positive numeric ID or a non-blank name.
 @derive(Eq)
-pub enum TargetRef {
-    Id(u64)
-    Name(str)
-}
+pub enum TargetRef { Id(u64), Name(str) }
 
 pub fn TargetRef.parse(text: str) -> TargetRef fails { cli.ValueError } {
-    if text.trim().is_empty() || text.contains("\0") {
-        fail cli.ValueError { text: text.clone(), expected: "a positive ID or non-empty name", detail: "" }
-    }
-    let parsed: Option<u64> = try {
-        .Some(std.num.parse_u64(text)?)
-    } catch {
-        std.Overflow { .. } => fail cli.ValueError { text: text.clone(), expected: "a positive ID or non-empty name", detail: "ID is too large" }
+    let expected = "a positive ID or non-empty name"
+    if text.trim().is_empty() || text.contains("\0") { fail val_err(text, expected) }
+    let parsed: Option<u64> = try { .Some(std.num.parse_u64(text)?) } catch {
+        std.Overflow { .. } => fail val_err(text, expected, "ID is too large")
         std.Malformed { .. } => .None
     }
     match parsed {
-        .Some(n) => {
-            if n == 0 {
-                fail cli.ValueError { text: text.clone(), expected: "a positive ID or non-empty name", detail: "ID must be greater than 0" }
-            }
-            .Id(n)
-        }
+        .Some(0) => fail val_err(text, expected, "ID must be greater than 0")
+        .Some(n) => .Id(n)
         .None => .Name(text.clone())
     }
 }
 
 pub fn TargetRef.as_key(t: TargetRef) -> str {
-    match t {
-        .Id(n) => "$n"
-        .Name(name) => name.clone()
-    }
+    match t { .Id(n) => "$n", .Name(name) => name.clone() }
 }
 
 impl cli.Value for TargetRef {
     fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        TargetRef.parse(last_text(move texts, "a positive ID or non-empty name")?)?
-    }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { TargetRef.parse(last_text(move texts, "a positive ID or non-empty name")?)? }
     fn choices() -> Vec<str> { [] }
 }
 
@@ -105,17 +128,13 @@ impl cli.Value for TargetRef {
 pub struct ConfirmKey { pub value: str }
 
 pub fn ConfirmKey.parse(text: str) -> ConfirmKey fails { cli.ValueError } {
-    if text.is_empty() {
-        fail cli.ValueError { text: "", expected: "a non-empty confirmation key", detail: "" }
-    }
+    if text.is_empty() { fail cli.ValueError { text: "", expected: "a non-empty confirmation key", detail: "" } }
     ConfirmKey { value: text.clone() }
 }
 
 impl cli.Value for ConfirmKey {
     fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        ConfirmKey.parse(last_text(move texts, "a non-empty confirmation key")?)?
-    }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { ConfirmKey.parse(last_text(move texts, "a non-empty confirmation key")?)? }
     fn choices() -> Vec<str> { [] }
 }
 
@@ -124,17 +143,13 @@ impl cli.Value for ConfirmKey {
 pub struct PathArg { pub value: str }
 
 pub fn PathArg.parse(text: str) -> PathArg fails { cli.ValueError } {
-    if text.trim().is_empty() || text.contains("\0") {
-        fail cli.ValueError { text: text.clone(), expected: "a non-empty path", detail: "" }
-    }
+    if text.trim().is_empty() || text.contains("\0") { fail val_err(text, "a non-empty path") }
     PathArg { value: text.clone() }
 }
 
 impl cli.Value for PathArg {
     fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        PathArg.parse(last_text(move texts, "a non-empty path")?)?
-    }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { PathArg.parse(last_text(move texts, "a non-empty path")?)? }
     fn choices() -> Vec<str> { [] }
 }
 
@@ -144,16 +159,14 @@ pub struct AbsPathArg { pub value: str }
 
 pub fn AbsPathArg.parse(text: str) -> AbsPathArg fails { cli.ValueError } {
     if text.trim().is_empty() || text.contains("\0") || !std.path.is_abs_in(.Posix, text) {
-        fail cli.ValueError { text: text.clone(), expected: "an absolute directory path", detail: "" }
+        fail val_err(text, "an absolute directory path")
     }
     AbsPathArg { value: text.clone() }
 }
 
 impl cli.Value for AbsPathArg {
     fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        AbsPathArg.parse(last_text(move texts, "an absolute directory path")?)?
-    }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { AbsPathArg.parse(last_text(move texts, "an absolute directory path")?)? }
     fn choices() -> Vec<str> { [] }
 }
 
@@ -163,17 +176,13 @@ pub struct NonBlankArg { pub value: str }
 
 pub fn NonBlankArg.parse(text: str) -> NonBlankArg fails { cli.ValueError } {
     let trimmed = text.trim()
-    if trimmed.is_empty() || text.contains("\0") {
-        fail cli.ValueError { text: text.clone(), expected: "a non-empty value", detail: "" }
-    }
+    if trimmed.is_empty() || text.contains("\0") { fail val_err(text, "a non-empty value") }
     NonBlankArg { value: trimmed }
 }
 
 impl cli.Value for NonBlankArg {
     fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        NonBlankArg.parse(last_text(move texts, "a non-empty value")?)?
-    }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { NonBlankArg.parse(last_text(move texts, "a non-empty value")?)? }
     fn choices() -> Vec<str> { [] }
 }
 
@@ -182,25 +191,16 @@ impl cli.Value for NonBlankArg {
 pub struct FieldArg { pub key: str, pub value: str }
 
 pub fn FieldArg.parse(text: str) -> FieldArg fails { cli.ValueError } {
-    if text.contains("\0") {
-        fail cli.ValueError { text: text.clone(), expected: "KEY=VALUE", detail: "field must not contain NUL bytes" }
-    }
-    let pos = text.find("=") catch {
-        NotFound {} => fail cli.ValueError { text: text.clone(), expected: "KEY=VALUE", detail: "expected '=' separating key and value" }
-    }
+    if text.contains("\0") { fail val_err(text, "KEY=VALUE", "field must not contain NUL bytes") }
+    let pos = text.find("=") catch { NotFound {} => fail val_err(text, "KEY=VALUE", "expected '=' separating key and value") }
     let key = text[0..pos].trim()
-    if key.is_empty() {
-        fail cli.ValueError { text: text.clone(), expected: "KEY=VALUE", detail: "field key must be non-empty" }
-    }
-    let value = text[(pos + 1)..text.len()].clone()
-    FieldArg { key, value }
+    if key.is_empty() { fail val_err(text, "KEY=VALUE", "field key must be non-empty") }
+    FieldArg { key, value: text[(pos + 1)..text.len()].clone() }
 }
 
 impl cli.Value for FieldArg {
     fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        FieldArg.parse(last_text(move texts, "KEY=VALUE")?)?
-    }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { FieldArg.parse(last_text(move texts, "KEY=VALUE")?)? }
     fn choices() -> Vec<str> { [] }
 }
 
@@ -211,43 +211,26 @@ priv const NS_PER_SEC: u64 = 1_000_000_000u64
 pub struct TimestampArg { pub nanos: u64 }
 
 pub fn TimestampArg.parse(text: str) -> TimestampArg fails { cli.ValueError } {
+    let expected = "Unix epoch seconds or RFC 3339 timestamp"
     let trimmed = text.trim()
-    if trimmed.is_empty() {
-        fail cli.ValueError { text: text.clone(), expected: "Unix epoch seconds or RFC 3339 timestamp", detail: "" }
-    }
-    let all_digits = true
+    if trimmed.is_empty() { fail val_err(text, expected) }
     let bytes: [u8] = trimmed
-    for i in 0u64..bytes.len() {
-        if !std.text.is_ascii_digit(bytes[i]) {
-            all_digits = false
-            break
-        }
-    }
+    let all_digits = for b in bytes { if !std.text.is_ascii_digit(b) { break false } } else { true }
     if all_digits {
-        let secs = parse_unsigned(trimmed, "Unix epoch seconds or RFC 3339 timestamp")?
-        if secs > std.i64.MAX.to_u64() / NS_PER_SEC {
-            fail cli.ValueError { text: text.clone(), expected: "Unix epoch seconds or RFC 3339 timestamp", detail: "timestamp is too large" }
-        }
+        let secs = parse_unsigned(trimmed, expected)?
+        if secs > std.i64.MAX.to_u64() / NS_PER_SEC { fail val_err(text, expected, "timestamp is too large") }
         return TimestampArg { nanos: secs * NS_PER_SEC }
     }
     let parsed = std.time.parse_rfc3339(trimmed) catch {
-        std.Malformed { .. } => fail cli.ValueError {
-            text: text.clone(),
-            expected: "Unix epoch seconds or RFC 3339 timestamp (e.g. 2026-06-01T10:15:00Z)",
-            detail: "",
-        }
+        std.Malformed { .. } => fail val_err(text, "Unix epoch seconds or RFC 3339 timestamp (e.g. 2026-06-01T10:15:00Z)")
     }
-    if parsed.ns < 0i64 {
-        fail cli.ValueError { text: text.clone(), expected: "Unix epoch seconds or RFC 3339 timestamp", detail: "timestamp must not precede Unix epoch" }
-    }
+    if parsed.ns < 0i64 { fail val_err(text, expected, "timestamp must not precede Unix epoch") }
     TimestampArg { nanos: parsed.ns.to_u64() }
 }
 
 impl cli.Value for TimestampArg {
     fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        TimestampArg.parse(last_text(move texts, "Unix epoch seconds or RFC 3339 timestamp")?)?
-    }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { TimestampArg.parse(last_text(move texts, "Unix epoch seconds or RFC 3339 timestamp")?)? }
     fn choices() -> Vec<str> { [] }
 }
 
@@ -257,20 +240,14 @@ pub struct DurationArg { pub nanos: u64 }
 
 pub fn DurationArg.parse(text: str) -> DurationArg fails { cli.ValueError } {
     let nanos = viz.core.parse_duration_ns(text, false) catch {
-        std.Malformed { .. } => fail cli.ValueError {
-            text: text.clone(),
-            expected: "a positive duration (e.g. 30s, 5m, 2h, 1d, 1h30m)",
-            detail: "",
-        }
+        std.Malformed { .. } => fail val_err(text, "a positive duration (e.g. 30s, 5m, 2h, 1d, 1h30m)")
     }
     DurationArg { nanos }
 }
 
 impl cli.Value for DurationArg {
     fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        DurationArg.parse(last_text(move texts, "a positive duration (e.g. 30s, 5m, 2h, 1d)")?)?
-    }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { DurationArg.parse(last_text(move texts, "a positive duration (e.g. 30s, 5m, 2h, 1d)")?)? }
     fn choices() -> Vec<str> { [] }
 }
 
@@ -280,20 +257,14 @@ pub struct RetentionArg { pub nanos: u64 }
 
 pub fn RetentionArg.parse(text: str) -> RetentionArg fails { cli.ValueError } {
     let nanos = viz.core.parse_duration_ns(text, true) catch {
-        std.Malformed { .. } => fail cli.ValueError {
-            text: text.clone(),
-            expected: "a non-negative duration (e.g. 0s, 30m, 24h, 7d)",
-            detail: "",
-        }
+        std.Malformed { .. } => fail val_err(text, "a non-negative duration (e.g. 0s, 30m, 24h, 7d)")
     }
     RetentionArg { nanos }
 }
 
 impl cli.Value for RetentionArg {
     fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        RetentionArg.parse(last_text(move texts, "a non-negative duration (e.g. 0s, 30m, 24h, 7d)")?)?
-    }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { RetentionArg.parse(last_text(move texts, "a non-negative duration (e.g. 0s, 30m, 24h, 7d)")?)? }
     fn choices() -> Vec<str> { [] }
 }
 
@@ -304,221 +275,20 @@ pub struct TzArg { pub value: str }
 pub fn TzArg.parse(text: str) -> TzArg fails { cli.ValueError } {
     let trimmed = text.trim()
     if trimmed.is_empty() || trimmed.contains("\0") || trimmed.contains(" ") {
-        fail cli.ValueError { text: text.clone(), expected: "an IANA timezone name (e.g. UTC or America/New_York)", detail: "" }
+        fail val_err(text, "an IANA timezone name (e.g. UTC or America/New_York)")
     }
     TzArg { value: trimmed }
 }
 
 impl cli.Value for TzArg {
     fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        TzArg.parse(last_text(move texts, "an IANA timezone name (e.g. UTC or America/New_York)")?)?
-    }
-    fn choices() -> Vec<str> { [] }
-}
-
-/// CLI `Value` adapter preserving a validated `viz.core.ScheduleName`.
-@derive(Eq)
-pub struct TimerNameArg { pub inner: viz.core.ScheduleName }
-
-pub fn TimerNameArg.parse(text: str) -> TimerNameArg fails { cli.ValueError } {
-    let inner = viz.core.ScheduleName.parse(text) catch {
-        _ => fail cli.ValueError { text: text.clone(), expected: "a valid schedule name (non-empty printable bytes, no leading/trailing spaces)", detail: "" }
-    }
-    TimerNameArg { inner }
-}
-
-impl cli.Value for TimerNameArg {
-    fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        TimerNameArg.parse(last_text(move texts, "a valid schedule name")?)?
-    }
-    fn choices() -> Vec<str> { [] }
-}
-
-/// CLI `Value` adapter preserving a validated `viz.core.BlobDigest`.
-@derive(Eq)
-pub struct BlobDigestArg { pub inner: viz.core.BlobDigest }
-
-pub fn BlobDigestArg.parse(text: str) -> BlobDigestArg fails { cli.ValueError } {
-    let inner = viz.core.BlobDigest.parse(text.trim()) catch {
-        _ => fail cli.ValueError {
-            text: text.clone(),
-            expected: "a 64-character lowercase SHA-256 hex digest",
-            detail: "",
-        }
-    }
-    BlobDigestArg { inner }
-}
-
-impl cli.Value for BlobDigestArg {
-    fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        BlobDigestArg.parse(last_text(move texts, "a 64-character lowercase SHA-256 hex digest")?)?
-    }
-    fn choices() -> Vec<str> { [] }
-}
-
-/// CLI `Value` adapter preserving a validated `viz.runtime.BranchName`.
-@derive(Eq)
-pub struct BranchNameArg { pub inner: viz.runtime.BranchName }
-
-pub fn BranchNameArg.parse(text: str) -> BranchNameArg fails { cli.ValueError } {
-    let inner = viz.runtime.BranchName.parse(text) catch {
-        _ => fail cli.ValueError {
-            text: text.clone(),
-            expected: "a valid Git branch name (e.g. feat/worktree)",
-            detail: "",
-        }
-    }
-    BranchNameArg { inner }
-}
-
-impl cli.Value for BranchNameArg {
-    fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        BranchNameArg.parse(last_text(move texts, "a valid Git branch name (e.g. feat/worktree)")?)?
-    }
-    fn choices() -> Vec<str> { [] }
-}
-
-/// Encode a JSON value as a single newline-terminated line to stdout.
-fn write_json_line<T: std.Json>(value: T) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("${std.json.encode(value)}\n")?
-}
-
-/// CLI `Value` adapter preserving a validated `viz.core.DiscordChannelId`.
-@derive(Copy, Eq)
-pub struct DiscordChannelArg { pub inner: viz.core.DiscordChannelId }
-
-pub fn DiscordChannelArg.parse(text: str) -> DiscordChannelArg fails { cli.ValueError } {
-    let expected = "a positive Discord channel ID snowflake"
-    let inner = viz.core.DiscordChannelId.from_str(text) catch {
-        std.Malformed { .. } => fail cli.ValueError { text: text.clone(), expected, detail: "" }
-    }
-    DiscordChannelArg { inner }
-}
-
-impl cli.Value for DiscordChannelArg {
-    fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        DiscordChannelArg.parse(last_text(move texts, "a positive Discord channel ID snowflake")?)?
-    }
-    fn choices() -> Vec<str> { [] }
-}
-
-/// CLI `Value` adapter preserving a validated `viz.core.DiscordMessageId`.
-@derive(Copy, Eq)
-pub struct DiscordMessageArg { pub inner: viz.core.DiscordMessageId }
-
-pub fn DiscordMessageArg.parse(text: str) -> DiscordMessageArg fails { cli.ValueError } {
-    let expected = "a positive Discord message ID snowflake"
-    let inner = viz.core.DiscordMessageId.from_str(text) catch {
-        std.Malformed { .. } => fail cli.ValueError { text: text.clone(), expected, detail: "" }
-    }
-    DiscordMessageArg { inner }
-}
-
-impl cli.Value for DiscordMessageArg {
-    fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        DiscordMessageArg.parse(last_text(move texts, "a positive Discord message ID snowflake")?)?
-    }
-    fn choices() -> Vec<str> { [] }
-}
-
-/// CLI `Value` adapter preserving a validated `viz.core.DiscordReadLimit` (`1..=100`).
-@derive(Copy, Eq)
-pub struct DiscordReadLimitArg { pub inner: viz.core.DiscordReadLimit }
-
-pub fn DiscordReadLimitArg.parse(text: str) -> DiscordReadLimitArg fails { cli.ValueError } {
-    let expected = "an integer between 1 and 100"
-    let inner = viz.core.DiscordReadLimit.from_str(text) catch {
-        std.Malformed { .. } => fail cli.ValueError { text: text.clone(), expected, detail: "" }
-    }
-    DiscordReadLimitArg { inner }
-}
-
-impl cli.Value for DiscordReadLimitArg {
-    fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        DiscordReadLimitArg.parse(last_text(move texts, "an integer between 1 and 100")?)?
-    }
-    fn choices() -> Vec<str> { [] }
-}
-
-/// CLI `Value` adapter preserving a validated `viz.core.ReactionEmoji`.
-@derive(Eq)
-pub struct ReactionEmojiArg { pub inner: viz.core.ReactionEmoji }
-
-pub fn ReactionEmojiArg.parse(text: str) -> ReactionEmojiArg fails { cli.ValueError } {
-    let expected = "a Unicode emoji or custom name:id"
-    let inner = viz.core.ReactionEmoji.parse(text.trim()) catch {
-        std.Malformed { .. } => fail cli.ValueError { text: text.clone(), expected, detail: "" }
-    }
-    ReactionEmojiArg { inner }
-}
-
-impl cli.Value for ReactionEmojiArg {
-    fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        ReactionEmojiArg.parse(last_text(move texts, "a Unicode emoji or custom name:id")?)?
-    }
-    fn choices() -> Vec<str> { [] }
-}
-
-/// CLI `Value` adapter preserving a validated `viz.core.ConnectorProfile`.
-@derive(Eq)
-pub struct ConnectorProfileArg { pub inner: viz.core.ConnectorProfile }
-
-pub fn ConnectorProfileArg.parse(text: str) -> ConnectorProfileArg fails { cli.ValueError } {
-    let inner = viz.core.ConnectorProfile.parse(text.trim()) catch {
-        _ => fail cli.ValueError {
-            text: text.clone(),
-            expected: "a valid connector profile slug (ASCII [A-Za-z0-9][A-Za-z0-9_-]*)",
-            detail: "",
-        }
-    }
-    ConnectorProfileArg { inner }
-}
-
-impl cli.Value for ConnectorProfileArg {
-    fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        ConnectorProfileArg.parse(last_text(move texts, "a valid connector profile slug")?)?
-    }
-    fn choices() -> Vec<str> { [] }
-}
-
-/// CLI `Value` adapter preserving a validated `viz.core.ConnectorRef` (`<kind>:<profile>`).
-@derive(Eq)
-pub struct ConnectorRefArg { pub inner: viz.core.ConnectorRef }
-
-pub fn ConnectorRefArg.parse(text: str) -> ConnectorRefArg fails { cli.ValueError } {
-    let inner = viz.core.ConnectorRef.parse(text.trim()) catch {
-        _ => fail cli.ValueError {
-            text: text.clone(),
-            expected: "a connector binding <kind>:<profile> (e.g. discord:ops)",
-            detail: "",
-        }
-    }
-    ConnectorRefArg { inner }
-}
-
-impl cli.Value for ConnectorRefArg {
-    fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        ConnectorRefArg.parse(last_text(move texts, "<kind>:<profile>")?)?
-    }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { TzArg.parse(last_text(move texts, "an IANA timezone name (e.g. UTC or America/New_York)")?)? }
     fn choices() -> Vec<str> { [] }
 }
 
 /// Target for `--no-connector`: either a specific connector kind or `"all"`.
 @derive(Copy, Eq)
-pub enum UnbindTarget {
-    Kind(viz.core.ConnectorKind)
-    All
-}
+pub enum UnbindTarget { Kind(viz.core.ConnectorKind), All }
 
 /// CLI `Value` adapter for `--no-connector <KIND|all>`.
 @derive(Copy, Eq)
@@ -526,69 +296,15 @@ pub struct UnbindConnectorArg { pub target: UnbindTarget }
 
 pub fn UnbindConnectorArg.parse(text: str) -> UnbindConnectorArg fails { cli.ValueError } {
     let trimmed = text.trim()
-    if trimmed == "all" {
-        return UnbindConnectorArg { target: .All }
-    }
+    if trimmed == "all" { return UnbindConnectorArg { target: .All } }
     let kind = viz.core.ConnectorKind.parse(trimmed) catch {
-        _ => fail cli.ValueError {
-            text: text.clone(),
-            expected: "a connector kind (e.g. discord) or 'all'",
-            detail: "",
-        }
+        _ => fail val_err(text, "a connector kind (e.g. discord) or 'all'")
     }
     UnbindConnectorArg { target: .Kind(kind) }
 }
 
 impl cli.Value for UnbindConnectorArg {
     fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        UnbindConnectorArg.parse(last_text(move texts, "a connector kind or 'all'")?)?
-    }
-    fn choices() -> Vec<str> { [] }
-}
-
-/// CLI `Value` adapter preserving a validated `viz.core.MachineName`.
-@derive(Eq)
-pub struct MachineArg { pub inner: viz.core.MachineName }
-
-pub fn MachineArg.parse(text: str) -> MachineArg fails { cli.ValueError } {
-    let inner = viz.core.MachineName.parse(text) catch {
-        std.Malformed { .. } => fail cli.ValueError {
-            text: text.clone(),
-            expected: "a valid machine name (ASCII [A-Za-z0-9][A-Za-z0-9._-]*)",
-            detail: "",
-        }
-    }
-    MachineArg { inner }
-}
-
-impl cli.Value for MachineArg {
-    fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        MachineArg.parse(last_text(move texts, "a valid machine name")?)?
-    }
-    fn choices() -> Vec<str> { [] }
-}
-
-/// CLI `Value` adapter preserving a validated `viz.core.TaskSelector` (`ID`, `tool/ID`, or `terminal/ID`).
-@derive(Eq)
-pub struct TaskSelectorArg { pub inner: viz.core.TaskSelector }
-
-pub fn TaskSelectorArg.parse(text: str) -> TaskSelectorArg fails { cli.ValueError } {
-    let inner = viz.core.TaskSelector.parse(text.trim()) catch {
-        std.Malformed { .. } => fail cli.ValueError {
-            text: text.clone(),
-            expected: "a task selector: ID, tool/ID, or terminal/ID",
-            detail: "",
-        }
-    }
-    TaskSelectorArg { inner }
-}
-
-impl cli.Value for TaskSelectorArg {
-    fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        TaskSelectorArg.parse(last_text(move texts, "ID, tool/ID, or terminal/ID")?)?
-    }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { UnbindConnectorArg.parse(last_text(move texts, "a connector kind or 'all'")?)? }
     fn choices() -> Vec<str> { [] }
 }

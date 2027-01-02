@@ -73,7 +73,7 @@ priv fn repo_hash_dir(repo_root_path: str) -> str {
 /// prints its path on stderr.
 fn run_in_worktree(
     repo: PathArg,
-    move branch_opt: Option<BranchNameArg>,
+    move branch_opt: Option<viz.runtime.BranchName>,
     run_args: RunArgs,
     json: bool,
     state_dir: str,
@@ -96,7 +96,7 @@ fn run_in_worktree(
         }
     }
     let branch = match move branch_opt {
-        .Some(b) => b.inner
+        .Some(b) => b
         .None => {
             let .Ok(seed) = try std.sys.Random.bytes(4) else {
                 PreparedWorktreeRun.abort(move prepared)
