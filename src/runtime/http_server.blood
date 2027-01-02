@@ -7,7 +7,7 @@ pub const SSE_EVENTS_TOPIC: str = "events"
 
 priv const ROUTE_HEALTH: u32 = 1u32
 priv const ROUTE_SNAPSHOT: u32 = 2u32
-priv const ROUTE_EVENTS: u32 = 3u32
+pub const ROUTE_EVENTS: u32 = 3u32
 priv const ROUTE_COMMANDS: u32 = 4u32
 priv const ROUTE_HISTORY: u32 = 5u32
 priv const ROUTE_USAGE: u32 = 6u32

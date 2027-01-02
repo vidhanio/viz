@@ -132,9 +132,9 @@ test "ops_read_log_file tolerates truncated trailing JSONL line and bounds read 
     }
 }
 
-priv fn r6_make_session(version: acp.Version) -> WorkerSession {
+priv fn r6_make_session(version: acp.Version) -> AcpSession {
     let target = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
-    WorkerSession.new(WorkerSessionConfig {
+    AcpSession.new(AcpSessionConfig {
         target,
         cwd: "/work",
         program: "/bin/agent",
@@ -145,7 +145,7 @@ priv fn r6_make_session(version: acp.Version) -> WorkerSession {
     })
 }
 
-priv fn r6_boot_session(mut ws: WorkerSession, init_json: str, open_json: str) fails { acp.Error } {
+priv fn r6_boot_session(mut ws: AcpSession, init_json: str, open_json: str) fails { acp.Error } {
     let op = viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 }
     let owner = Finished { machine: viz.core.Machine { value: 1 }, target: ws.target, id: op }
     ws.begin(owner, "hello", 1u64)?
@@ -273,18 +273,51 @@ test "R6 WorkerSession: side-RPC completion and failure surface withdrawn reques
     assert saw_fail_withdrawal && ws.active_tickets.is_empty()
 }
 
-test "R6 WarmPool.mark_idle does not bypass busy-worker sweep protection" {
-    let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
-    let t2 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
-    let pool = WarmPool.new(100u64)
-    pool.mark_idle(t1, 10u64)
-    // Even well past TTL, marking t2 idle must NOT evict t1 (expiration happens only in sweep).
-    pool.mark_idle(t2, 500u64)
-    // Sweep with t1 marked busy preserves t1.
-    assert pool.sweep(500u64, [t1]).is_empty()
-    // Sweep without t1 busy expires t1 only (t2 is fresh at 500).
-    let retired = pool.sweep(500u64, [])
-    assert retired.len() == 1 && retired[0] == Retired { target: t1, reason: .IdleTimeout }
+priv layer R6StubTransport: AcpTransport {
+    fn spawn(_spec: AcpSpawnSpec) -> AcpSpawned fails { std.sys.IoError } {
+        AcpSpawned { proc: AcpProcId { value: 1 }, pid: 1u32 }
+    }
+    fn write_some(_proc: AcpProcId, bytes: [u8]) -> u64 fails { std.sys.IoError } { bytes.len }
+    fn read_stdout(_proc: AcpProcId, mut _out: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .WouldBlock, path: "" }
+    }
+    fn read_stderr(_proc: AcpProcId, mut _out: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .WouldBlock, path: "" }
+    }
+    fn exit_status(_proc: AcpProcId) -> Option<std.sys.Exit> { .None }
+    fn close(_proc: AcpProcId) {}
+}
+
+test "R6 AcpPool.sweep_idle respects runner can_evict_idle directly" {
+    provide { R6StubTransport } {
+        let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
+        let t2 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
+        let pool = AcpPool.new(100u64)
+        defer { let _ = AcpPool.close_all(move pool) }
+        let s1 = AcpSession.new(AcpSessionConfig {
+            target: t1, cwd: "/w", program: "/bin/a", harness_name: "a",
+            dispatched_selection: viz.core.AgentSelection {}, session_gen: viz.core.SessionGen { value: 1 }, version: .V2,
+        })
+        let s2 = AcpSession.new(AcpSessionConfig {
+            target: t2, cwd: "/w", program: "/bin/a", harness_name: "a",
+            dispatched_selection: viz.core.AgentSelection {}, session_gen: viz.core.SessionGen { value: 2 }, version: .V2,
+        })
+        // Mark s1 busy via an in-flight side RPC so can_evict_idle() is false even with an old idle_since_ns.
+        s1.pending_rpcs.insert(acp.RequestId { value: 7 }, .Config)
+        pool.push(AcpRunner {
+            core: s1, proc: AcpProcId { value: 1 }, pid: 1u32, idle_since_ns: .Some(10u64),
+            frames: FrameQueue.new(), stderr_tail: StderrTail.new(64u64),
+        })
+        pool.push(AcpRunner {
+            core: s2, proc: AcpProcId { value: 2 }, pid: 2u32, idle_since_ns: .Some(500u64),
+            frames: FrameQueue.new(), stderr_tail: StderrTail.new(64u64),
+        })
+        assert pool.sweep_idle(500u64).is_empty()
+        // Clearing pending RPC makes t1 evictable; t2 is still fresh at 500.
+        let _ = pool.runners[0].core.pending_rpcs.remove(acp.RequestId { value: 7 })
+        let retired = pool.sweep_idle(500u64)
+        assert retired.len() == 1 && retired[0] == t1
+    }
 }
 
 test "R6 SystemdBridge disables watchdog when NOTIFY_SOCKET is absent or empty and supports lock-free two-phase notify" {
@@ -369,26 +402,30 @@ sleep 5
             instructions: "",
             pinned: .Some(.V2),
         }
-        let w = Worker.launch(job, viz.core.SessionGen { value: 1 }, .V2, .None, WorkerRoutingEnv {})?
-        defer Worker.close(move w)
-        let owner = Finished { machine: viz.core.Machine { value: 1 }, target: job.target, id: job.id }
-        Worker.begin(mut w, owner, "go", 1u64)?
-        let status: viz.core.Status = .Accepted
-        let total_text = ""
-        let completed = std.r#test.wait_until(std.time.seconds(5), std.time.millis(5)) {
-            let (evs, chunk, failure) = Worker.drain_events(mut w, .Some(status), std.sys.Clock.now())
-            assert failure.is_empty()
-            total_text.push(chunk)
-            let done = false
-            for ev in evs {
-                if ev is .Progress(.Started) { status = .Running }
-                if ev is .Progress(.Completed) { done = true }
+        let acp_state = ProcessAcpState.new()
+        defer acp_state.release()
+        provide { ProcessAcpTransport(acp_state) } {
+            let w = AcpRunner.launch(job, viz.core.SessionGen { value: 1 }, .V2, .None, AcpRoutingEnv {})?
+            defer AcpRunner.close(move w)
+            let owner = Finished { machine: viz.core.Machine { value: 1 }, target: job.target, id: job.id }
+            AcpRunner.begin(mut w, owner, "go", 1u64)?
+            let status: viz.core.Status = .Accepted
+            let total_text = ""
+            let completed = std.r#test.wait_until(std.time.seconds(5), std.time.millis(5)) {
+                let (evs, chunk, failure) = AcpRunner.drain_events(mut w, .Some(status), std.sys.Clock.now())
+                assert failure.is_empty()
+                total_text.push(chunk)
+                let done = false
+                for ev in evs {
+                    if ev is .Progress(.Started) { status = .Running }
+                    if ev is .Progress(.Completed) { done = true }
+                }
+                done
             }
-            done
+            assert completed
+            assert total_text.len() == 160_000u64
+            w.drain_errors()
+            assert w.stderr_tail.text().contains("FINAL-STDERR-MARKER")
         }
-        assert completed
-        assert total_text.len() == 160_000u64
-        w.drain_errors()
-        assert w.stderr_tail.text().contains("FINAL-STDERR-MARKER")
     }
 }

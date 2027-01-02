@@ -43,7 +43,7 @@ test target="all":
       all)     exec blood test --skip-tag process pkg src tools/lab ;;
       pure)    exec blood test --skip-tag host --skip-tag process pkg src tools/lab ;;
       host)    exec blood test --tag host pkg src tools/lab ;;
-      dst)     exec blood test tools/lab/vopr_tests.blood ;;
+      dst)     exec blood test tools/lab/dst_tests.blood ;;
       changed)
         mapfile -t files < <(git diff --name-only --diff-filter=d HEAD; git ls-files --others --exclude-standard)
         blood_files=()
@@ -85,4 +85,4 @@ fmt-check:
     treefmt --walk filesystem --ci flake.nix nix
 
 # Full release verification gate
-gate: check lint guard (test "all") test-cli fmt-check
+gate: check lint dead guard (test "all") test-cli fmt-check

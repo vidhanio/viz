@@ -1,0 +1,590 @@
+namespace viz.runtime
+
+/// Opaque handle to one spawned ACP agent process managed by an `AcpTransport` layer.
+@derive(Copy, Eq, Hash, Show)
+pub struct AcpProcId {
+    pub value: u64
+}
+
+/// Process launch specification passed to `AcpTransport.spawn`.
+pub struct AcpSpawnSpec {
+    pub target: viz.core.Target
+    pub program: str
+    pub args: Vec<str>
+    pub cwd: str
+    pub env: Vec<str>
+    pub harness_name: str
+    pub version: acp.Version
+}
+
+/// Handle and OS process ID returned by `AcpTransport.spawn`.
+@derive(Copy, Eq)
+pub struct AcpSpawned {
+    pub proc: AcpProcId
+    pub pid: u32
+}
+
+/// Non-blocking stdio process transport seam backing `AcpRunner`.
+/// Protocol framing (`FrameQueue`, `WriteProgress`, `StderrTail`, `AcpSession`) and unthrottled
+/// drain/flush logic remain in `AcpRunner` so production and DST exercise the exact same code.
+pub shareable service AcpTransport {
+    fn spawn(spec: AcpSpawnSpec) -> AcpSpawned fails { std.sys.IoError };
+    fn write_some(proc: AcpProcId, bytes: [u8]) -> u64 fails { std.sys.IoError };
+    fn read_stdout(proc: AcpProcId, mut out: std.bytes.Bytes) -> u64 fails { std.sys.IoError };
+    fn read_stderr(proc: AcpProcId, mut out: std.bytes.Bytes) -> u64 fails { std.sys.IoError };
+    fn exit_status(proc: AcpProcId) -> Option<std.sys.Exit>;
+    fn close(proc: AcpProcId);
+}
+
+// --- Production OS-Process `AcpTransport` Layer ---
+
+priv linear struct ProcessAcpSlot {
+    priv id: AcpProcId
+    priv child: std.sys.IoChild
+}
+
+priv linear struct ProcessAcpInner {
+    priv next_id: u64 = 1u64
+    priv slots: Vec<ProcessAcpSlot>
+}
+
+/// Shareable handle owning live OS `std.sys.IoChild` handles for `ProcessAcpTransport`.
+pub struct ProcessAcpState {
+    priv inner: std.sync.Shared<std.sync.Mutex<ProcessAcpInner>>
+}
+
+pub fn ProcessAcpState.new() -> ProcessAcpState {
+    ProcessAcpState {
+        inner: std.sync.Shared.new_mutex(ProcessAcpInner {
+            slots: Vec.new_linear<ProcessAcpSlot>(),
+        }),
+    }
+}
+
+pub fn ProcessAcpState.release(move s: ProcessAcpState) needs { std.sys.Process } {
+    let ProcessAcpState { inner } = move s
+    std.sync.Shared.release_mutex_with(move inner) { move tbl =>
+        let ProcessAcpInner { slots, .. } = move tbl
+        std.Vec.drain_with(move slots) { move slot =>
+            let ProcessAcpSlot { child, .. } = move slot
+            child.abort()
+        }
+    }
+}
+
+/// Production `AcpTransport` layer backed by real OS child processes (`std.sys.spawn_io`).
+pub layer ProcessAcpTransport(state: ProcessAcpState): AcpTransport needs { std.sys.Process } {
+    fn spawn(spec: AcpSpawnSpec) -> AcpSpawned fails { std.sys.IoError } {
+        let command = std.sys.command(spec.program)
+        for arg in spec.args {
+            command.args.push(arg.clone())
+        }
+        command.cwd = spec.cwd.clone()
+        command.env = .Some(spec.env.clone())
+        let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+        })?
+        let pid = child.pid()
+        let proc = state.inner.with_mutex { mut tbl =>
+            let id = AcpProcId { value: tbl.next_id }
+            tbl.next_id += 1u64
+            tbl.slots.push_linear(ProcessAcpSlot { id, child: move child })
+            id
+        }
+        AcpSpawned { proc, pid }
+    }
+
+    fn write_some(proc: AcpProcId, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        state.inner.with_mutex { mut tbl =>
+            for i in 0..tbl.slots.len_linear() {
+                if tbl.slots[i].id == proc {
+                    return tbl.slots[i].child.write_some(bytes)?
+                }
+            }
+            fail std.sys.IoError { kind: .BrokenPipe, path: "" }
+        }
+    }
+
+    fn read_stdout(proc: AcpProcId, mut out: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        state.inner.with_mutex { mut tbl =>
+            for i in 0..tbl.slots.len_linear() {
+                if tbl.slots[i].id == proc {
+                    return tbl.slots[i].child.read_stdout_within(mut out, 0)?
+                }
+            }
+            0u64
+        }
+    }
+
+    fn read_stderr(proc: AcpProcId, mut out: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        state.inner.with_mutex { mut tbl =>
+            for i in 0..tbl.slots.len_linear() {
+                if tbl.slots[i].id == proc {
+                    return tbl.slots[i].child.read_stderr_within(mut out, 0)?
+                }
+            }
+            0u64
+        }
+    }
+
+    fn exit_status(proc: AcpProcId) -> Option<std.sys.Exit> {
+        state.inner.with_mutex { mut tbl =>
+            for i in 0..tbl.slots.len_linear() {
+                if tbl.slots[i].id == proc {
+                    return tbl.slots[i].child.wait_within(0u64) ?? .None
+                }
+            }
+            .None
+        }
+    }
+
+    fn close(proc: AcpProcId) {
+        let removed: Option<std.sys.IoChild> = state.inner.with_mutex { mut tbl =>
+            for i in 0..tbl.slots.len_linear() {
+                if tbl.slots[i].id == proc {
+                    if (try tbl.slots.swap_remove(i)) is .Ok(slot) {
+                        let ProcessAcpSlot { child, .. } = move slot
+                        return .Some(move child)
+                    }
+                    return .None
+                }
+            }
+            .None
+        }
+        if move removed is .Some(child) {
+            child.abort()
+        }
+    }
+}
+
+// --- Framing, StderrTail, and WriteProgress ---
+
+struct FrameQueue {
+    priv framer: std.json.Framer
+    priv pending: std.VecDeque<str> = std.VecDeque.new()
+}
+
+fn FrameQueue.new() -> FrameQueue {
+    FrameQueue {
+        framer: std.json.Framer.new(),
+    }
+}
+
+fn FrameQueue.is_empty(q: FrameQueue) -> bool {
+    q.pending.is_empty()
+}
+
+fn FrameQueue.pop(mut q: FrameQueue) -> Option<str> {
+    q.pending.pop_front()
+}
+
+fn FrameQueue.feed(mut q: FrameQueue, chunk: [u8]) fails { acp.Error } {
+    let rest = chunk
+    while !rest.is_empty() {
+        match q.framer.feed(rest) {
+            .Value { span, consumed } => {
+                let raw = q.framer.value(rest, span)
+                let .Ok(text) = try std.text.from_utf8_slice(raw) else { fail acp.Error.Malformed }
+                q.pending.push_back(move text)
+                rest = rest[consumed..rest.len]
+            }
+            .NeedMore | .Eof => return
+            .Invalid { .. } => fail acp.Error.Malformed
+        }
+    }
+}
+
+fn FrameQueue.finish(mut q: FrameQueue) -> Option<str> fails { acp.Error } {
+    match q.framer.finish() {
+        .Value { span, .. } => {
+            let raw = q.framer.value("", span)
+            let .Ok(text) = try std.text.from_utf8_slice(raw) else { fail acp.Error.Malformed }
+            .Some(text)
+        }
+        .Eof | .NeedMore => .None
+        .Invalid { .. } => fail acp.Error.Malformed
+    }
+}
+
+/// Bounded trailing byte window for child-process stderr diagnostics (shared by `AcpRunner` and `SshTunnel`).
+struct StderrTail {
+    priv buf: std.bytes.Bytes
+    priv cap: u64
+}
+
+fn StderrTail.new(cap: u64) -> StderrTail {
+    StderrTail { buf: std.bytes.Bytes.new(), cap }
+}
+
+fn StderrTail.push(mut t: StderrTail, bytes: [u8]) {
+    if bytes.is_empty() || t.cap == 0 { return }
+    if bytes.len >= t.cap {
+        t.buf.clear()
+        t.buf.push_bytes(bytes[(bytes.len - t.cap)..bytes.len])
+        return
+    }
+    let total = t.buf.len() + bytes.len
+    if total > t.cap {
+        t.buf.consume(total - t.cap)
+    }
+    t.buf.push_bytes(bytes)
+}
+
+fn StderrTail.text(t: StderrTail) -> str {
+    let raw = t.buf.view_of()
+    if raw.is_empty() { return "" }
+    let start: u64 = 0u64
+    // Skip any leading UTF-8 continuation bytes left over after front-trimming.
+    while start < raw.len && (raw[start] & 0xC0u8) == 0x80u8 {
+        start += 1u64
+    }
+    if start >= raw.len { return "" }
+    std.text.from_utf8_lossy(raw[start..raw.len]).trim().clone()
+}
+
+priv const ACP_STDERR_TAIL_BYTES: u64 = 512
+priv const ACP_WRITE_TIMEOUT_NS: u64 = 5_000_000_000u64
+
+@derive(Eq)
+struct AcpRoutingEnv {
+    priv state_dir: str = ""
+    priv config_path: str = ""
+}
+
+fn AcpRoutingEnv.from_paths(state_dir: str, config_path: str) -> AcpRoutingEnv {
+    AcpRoutingEnv {
+        state_dir: state_dir.clone(),
+        config_path: config_path.clone(),
+    }
+}
+
+priv fn merge_acp_env(
+    base: [(str, str)],
+    target: viz.core.Target,
+    routing: AcpRoutingEnv = AcpRoutingEnv {},
+    overrides: [(str, str)] = [],
+) -> Vec<str> {
+    let merged: Map<str, str> = Map.new<str, str>()
+    for (key, value) in base {
+        let allowed_baseline = key.starts_with("LC_") || (match key {
+            "PATH" | "HOME" | "USER" | "LOGNAME" | "SHELL" | "LANG" | "TERM"
+            | "COLORTERM" | "TMPDIR" | "XDG_CACHE_HOME" | "XDG_RUNTIME_DIR"
+            | "SSL_CERT_FILE" | "NIX_SSL_CERT_FILE" => true
+            _ => false
+        })
+        if allowed_baseline {
+            merged.insert(key.clone(), value.clone())
+        } else if (key == "XDG_STATE_HOME" || key == "XDG_CONFIG_HOME")
+            && !value.is_empty()
+            && std.path.is_abs_in(.Posix, value)
+        {
+            merged.insert(key.clone(), value.clone())
+        }
+    }
+    for (key, value) in overrides {
+        if !(key is "VIZ_THREAD" | "VIZ_STATE" | "VIZ_CONFIG") {
+            merged.insert(key.clone(), value.clone())
+        }
+    }
+    if !routing.state_dir.is_empty() {
+        merged.insert("VIZ_STATE", routing.state_dir.clone())
+    }
+    if !routing.config_path.is_empty() {
+        merged.insert("VIZ_CONFIG", routing.config_path.clone())
+    }
+    let entries: Vec<str> = []
+    for key in merged.keys_view() {
+        if merged.get_view(key) is .Some(value) {
+            entries.push("$key=$value")
+        }
+    }
+    entries.push("VIZ_THREAD=${target.thread.value}")
+    entries
+}
+
+priv fn build_acp_env(target: viz.core.Target, routing: AcpRoutingEnv, overrides: [(str, str)] = []) -> Vec<str> needs { std.sys.Env } {
+    merge_acp_env(std.sys.Env.vars().view_of(), target, routing, overrides)
+}
+
+struct WriteProgress {
+    priv output: Vec<u8> = []
+    priv offset: u64 = 0
+    priv deadline: u64 = 0
+}
+
+fn WriteProgress.enqueue(mut p: WriteProgress, frame: str) {
+    if p.offset == p.output.len() {
+        p.output.clear()
+        p.offset = 0
+        p.deadline = 0
+    } else if p.offset > 0 {
+        p.output = p.output.slice(p.offset, p.output.len())
+        p.offset = 0
+    }
+    let bytes = std.bytes.of_str("$frame\n")
+    for b in bytes { p.output.push(b) }
+}
+
+fn WriteProgress.on_write_result(mut p: WriteProgress, wrote: u64, now: u64) fails { acp.Error } {
+    if p.offset == p.output.len() {
+        p.output.clear()
+        p.offset = 0
+        p.deadline = 0
+        return
+    }
+    if p.deadline == 0 {
+        p.deadline = now + ACP_WRITE_TIMEOUT_NS
+    }
+    if wrote == 0 {
+        if now > p.deadline { fail acp.Error.Transport }
+        return
+    }
+    p.offset += wrote
+    if p.offset == p.output.len() {
+        p.output.clear()
+        p.offset = 0
+        p.deadline = 0
+    } else {
+        p.deadline = now + ACP_WRITE_TIMEOUT_NS
+    }
+}
+
+/// Linear ACP runner owning one `AcpProcId` handle, its idle timestamp, framing/write buffers,
+/// and pure `AcpSession` protocol state machine.
+pub linear struct AcpRunner {
+    pub core: AcpSession
+    pub proc: AcpProcId
+    pub pid: u32
+    pub idle_since_ns: Option<u64> = .None
+    priv frames: FrameQueue
+    priv write: WriteProgress = WriteProgress {}
+    priv stderr_tail: StderrTail
+    priv stderr_eof: bool = false
+}
+
+fn AcpRunner.launch(
+    item: DispatchJob,
+    session_gen: viz.core.SessionGen,
+    version: acp.Version,
+    move binding: Option<Binding>,
+    routing: AcpRoutingEnv,
+    move pending_handoff: Option<HandoffSummary> = .None,
+) -> AcpRunner needs { AcpTransport, std.sys.Env } fails { std.sys.IoError } {
+    let spawned = AcpTransport.spawn(AcpSpawnSpec {
+        target: item.target,
+        program: item.program.clone(),
+        args: item.args.clone(),
+        cwd: item.cwd.clone(),
+        env: build_acp_env(item.target, routing, item.env.view_of()),
+        harness_name: item.harness_name.clone(),
+        version,
+    })?
+    let core = AcpSession.new(AcpSessionConfig {
+        target: item.target,
+        cwd: item.cwd.clone(),
+        program: item.program.clone(),
+        harness_name: item.harness_name.clone(),
+        model_name: item.model_name.clone(),
+        effort_name: item.effort_name.clone(),
+        dispatched_selection: item.effective_selection.clone(),
+        instructions: item.instructions.clone(),
+        session_gen,
+        version,
+        binding,
+        pending_handoff,
+    })
+    AcpRunner {
+        core,
+        proc: spawned.proc,
+        pid: spawned.pid,
+        frames: FrameQueue.new(),
+        stderr_tail: StderrTail.new(ACP_STDERR_TAIL_BYTES),
+    }
+}
+
+pub fn AcpRunner.close(move r: AcpRunner) needs { AcpTransport } {
+    let AcpRunner { core, proc, .. } = move r
+    let _ = move core
+    AcpTransport.close(proc)
+}
+
+fn AcpRunner.flush_outbox(mut r: AcpRunner) {
+    let out = r.core.take_outbox()
+    for frame in move out {
+        r.write.enqueue(frame)
+    }
+}
+
+fn AcpRunner.has_pending_write(r: AcpRunner) -> bool {
+    r.write.offset < r.write.output.len()
+}
+
+fn AcpRunner.flush(mut r: AcpRunner, now: u64) needs { AcpTransport } fails { std.sys.IoError, acp.Error } {
+    if r.write.offset == r.write.output.len() {
+        r.write.output.clear()
+        r.write.offset = 0
+        r.write.deadline = 0
+        return
+    }
+    while r.write.offset < r.write.output.len() {
+        let count = AcpTransport.write_some(r.proc, r.write.output.view_of()[r.write.offset..r.write.output.len()]) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                r.write.on_write_result(0u64, now)?
+                return
+            }
+            _ => ?
+        }
+        r.write.on_write_result(count, now)?
+        if count == 0u64 { return }
+    }
+}
+
+fn AcpRunner.drain_errors(mut r: AcpRunner) needs { AcpTransport } {
+    if r.stderr_eof { return }
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        bytes.clear()
+        match (try AcpTransport.read_stderr(r.proc, mut bytes)) {
+            .Ok(0) => {
+                r.stderr_eof = true
+                return
+            }
+            .Ok(_) => {
+                r.stderr_tail.push(bytes.view_of())
+            }
+            .Err(std.sys.IoError { kind: .TimedOut | .WouldBlock, .. }) => return
+            .Err(_) => {
+                // Treat stderr pipe errors as non-fatal EOF so a healthy runner isn't killed.
+                r.stderr_eof = true
+                return
+            }
+        }
+    }
+}
+
+fn AcpRunner.diagnostic(mut r: AcpRunner, reason: str) -> str needs { AcpTransport } {
+    r.drain_errors()
+    let status = AcpTransport.exit_status(r.proc)
+    let exit = match status {
+        .Some(.Signal { number }) => "signal $number"
+        .Some(.Code { code }) => "exit $code"
+        _ => "terminated"
+    }
+    "$reason ($exit) stderr ${std.json.encode(r.stderr_tail.text().trim())}"
+}
+
+fn AcpRunner.line(mut r: AcpRunner) -> Option<str> needs { AcpTransport } fails { std.sys.IoError, acp.Error } {
+    if r.frames.pop() is .Some(text) { return .Some(text) }
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        let count = AcpTransport.read_stdout(r.proc, mut chunk) catch {
+            std.sys.IoError { kind: .TimedOut | .WouldBlock, .. } => return .None
+            _ => ?
+        }
+        if count == 0 {
+            if r.frames.finish()? is .Some(text) { return .Some(text) }
+            fail acp.Error.Transport
+        }
+        r.frames.feed(chunk.view_of())?
+        if r.frames.pop() is .Some(text) { return .Some(text) }
+    }
+}
+
+fn AcpRunner.begin(
+    mut r: AcpRunner,
+    owner: Finished,
+    move prompt: str,
+    rev: u64 = 0,
+    warm_output: str = "",
+    move attachments: Vec<viz.core.AttachmentSlot> = [],
+    move blob_bytes: Map<viz.core.BlobDigest, Vec<u8>> = Map.new(),
+) fails { acp.Error } {
+    r.core.begin(owner, move prompt, rev, warm_output, move attachments, move blob_bytes)?
+    r.flush_outbox()
+}
+
+fn AcpRunner.reopen_fresh(
+    mut r: AcpRunner,
+    move prompt: str,
+    rev: u64 = 0,
+    move pending_handoff: Option<HandoffSummary> = .None,
+    move attachments: Vec<viz.core.AttachmentSlot> = [],
+    move blob_bytes: Map<viz.core.BlobDigest, Vec<u8>> = Map.new(),
+) fails { acp.Error } {
+    r.core.reopen_fresh(move prompt, rev, move pending_handoff, move attachments, move blob_bytes)?
+    r.flush_outbox()
+}
+
+fn AcpRunner.steer(mut r: AcpRunner, queue_id: viz.core.QueueId, text: str, now: u64) fails { acp.Error } {
+    r.core.steer(queue_id, text, now)?
+    r.flush_outbox()
+}
+
+fn AcpRunner.cancel_task(mut r: AcpRunner, task_id: viz.core.TaskId, kind: viz.core.TaskKind, now: u64) fails { acp.Error } {
+    r.core.cancel_task(task_id, kind, now)?
+    r.flush_outbox()
+}
+
+fn AcpRunner.respond_question(mut r: AcpRunner, id: viz.core.QuestionId, val: viz.core.AnswerValue) -> bool fails { acp.Error } {
+    let sent = r.core.respond_question(id, val)?
+    r.flush_outbox()
+    sent
+}
+
+fn AcpRunner.decline_ticket(mut r: AcpRunner, ticket: acp.Ticket) fails { acp.Error } {
+    r.core.decline_ticket(ticket)?
+    r.flush_outbox()
+}
+
+/// Pumps one non-blocking step of the runner transport and pure `AcpSession`, returning
+/// `true` when `WouldBlock` or a terminal/barrier event requires ending the current drain batch.
+priv fn AcpRunner.step_once(
+    mut r: AcpRunner,
+    turn_status: Option<viz.core.Status>,
+    now: u64,
+    mut coalesced_chunk: str,
+) -> bool needs { AcpTransport } fails { acp.Error, std.sys.IoError } {
+    r.drain_errors()
+    r.flush(now)?
+    let stop_batch = r.core.step_timers_and_turn(turn_status, r.has_pending_write(), now)?
+    r.flush_outbox()
+    r.flush(now)?
+    if stop_batch { return true }
+    let .Some(line) = r.line()? else { return true }
+    let barrier = r.core.receive_line(line, turn_status, mut coalesced_chunk)?
+    r.flush_outbox()
+    r.flush(now)?
+    barrier
+}
+
+/// Drains ready runner events until non-blocking stdout hits `WouldBlock`, EOF, or a
+/// real protocol barrier, coalescing text chunks across the entire drain.
+fn AcpRunner.drain_events(
+    mut r: AcpRunner,
+    turn_status: Option<viz.core.Status>,
+    now: u64,
+) -> (Vec<AcpEvent>, str, str) needs { AcpTransport } {
+    let coalesced = ""
+    let failure = ""
+    loop {
+        let stop = try {
+            r.step_once(turn_status, now, mut coalesced)?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                failure = if path.is_empty() {
+                    "agent pipe failed (${kind.message()})"
+                } else {
+                    "agent pipe failed (${kind.message()}: $path)"
+                }
+                true
+            }
+            e => {
+                failure = "ACP ${std.text.show(e)}"
+                true
+            }
+        }
+        if stop { break }
+    }
+    (r.core.finish_drain_events(), coalesced, failure)
+}

@@ -153,18 +153,9 @@ pub fn Store.instance(s: Store) -> viz.core.StoreId { s.instance }
 pub fn Store.incarnation(s: Store) -> viz.core.EventIncarnation { s.events.incarnation() }
 pub fn Store.sync_seq(s: Store) -> viz.core.SyncSeq { s.events.seq() }
 pub fn Store.agents_view(s: Store) -> view viz.core.AgentCatalog from { s } { s.agents }
-pub fn Store.tasks_view(s: Store) -> [viz.core.BackgroundTask] from { s } { s.ephemeral.tasks_view() }
-pub fn Store.notices_view(s: Store) -> [viz.core.NoticeEntry] from { s } { s.ephemeral.notices_view() }
-pub fn Store.commands_view(s: Store) -> [viz.core.AgentCommandInfo] from { s } { s.ephemeral.commands_view() }
 
 pub fn Store.events_since(s: Store, since: viz.core.SyncSeq) -> Option<(viz.core.SyncSeq, Vec<viz.core.Delta>)> {
     s.events.since(since)
-}
-
-pub fn Store.set_agent_catalog(mut s: Store, catalog: viz.core.AgentCatalog) {
-    if s.agents == catalog { return }
-    s.agents = catalog.clone()
-    let _ = s.events.push(.Agents(s.agents.clone()))
 }
 
 pub fn Store.sync_discovery(mut s: Store, spec: viz.core.HarnessSpec) -> bool {

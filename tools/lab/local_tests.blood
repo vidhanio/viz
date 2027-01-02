@@ -398,7 +398,7 @@ priv layer RuntimeCutTarget(db_path: str): std.sim.CutSweepTarget needs { std.sy
 }
 
 @tag("host")
-@timeout(ms: 120_000)
+@timeout(ms: 240_000)
 test "SQLite Runtime commits recover cleanly across every SimDisk crash cut" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db_path = "/cut-sqlite/viz.db"

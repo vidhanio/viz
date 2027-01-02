@@ -394,20 +394,6 @@ pub fn Store.thread_runtime_meta(s: Store, target: viz.core.Target) -> Option<Th
     })
 }
 
-pub fn Store.thread_paused(s: Store, target: viz.core.Target) -> bool needs { sql.Db } fails { sql.Error } {
-    let _ = s.machine
-    if !valid_sql_id(target.thread.value) { return false }
-    let tid = target.thread.value
-    (sql"SELECT paused FROM threads WHERE id=$tid".scalar_opt<u64>()? ?? 0u64) == 1
-}
-
-pub fn Store.thread_halted(s: Store, target: viz.core.Target) -> bool needs { sql.Db } fails { sql.Error } {
-    let _ = s.machine
-    if !valid_sql_id(target.thread.value) { return false }
-    let tid = target.thread.value
-    (sql"SELECT halted FROM threads WHERE id=$tid".scalar_opt<u64>()? ?? 0u64) == 1
-}
-
 pub fn Store.project_lead(s: Store, project: viz.core.Project) -> Option<viz.core.Target> needs { sql.Db } fails { sql.Error } {
     let _ = s.machine
     if !valid_sql_id(project.value) { return .None }
@@ -429,21 +415,6 @@ pub fn Store.find_thread_for_connector(
         return .None
     }
     .Some((target_from_cols(row.project_id, row.thread_id), row.paused == 1))
-}
-
-pub fn Store.find_connector_for_thread(
-    s: Store,
-    thread: viz.core.Thread,
-    kind: viz.core.ConnectorKind,
-) -> Option<viz.core.ConnectorProfile> needs { sql.Db } fails { sql.Error } {
-    let _ = s.machine
-    if !valid_sql_id(thread.value) { return .None }
-    let tid = thread.value
-    let kind_str = kind.as_str()
-    let .Some(raw) = sql"SELECT cb.profile FROM connector_bindings cb JOIN threads t ON t.id = cb.thread_id WHERE cb.thread_id=$tid AND cb.kind=$kind_str AND t.kind IN ('lead','bot')".scalar_opt<str>()? else {
-        return .None
-    }
-    (try viz.core.ConnectorProfile.parse(raw)).ok()
 }
 
 priv fn insert_thread_row_tx(mut tx: sql.Tx, conv: view viz.core.Conversation) needs { sql.Db } fails { sql.Error } {

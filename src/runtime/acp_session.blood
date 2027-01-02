@@ -27,8 +27,8 @@ pub struct PendingNoticeEvent {
     pub background: bool
 }
 
-/// Explicit event stream emitted by `WorkerSession` and `Worker.drain_events`.
-pub enum WorkerEvent {
+/// Explicit event stream emitted by `AcpSession` and `AcpRunner.drain_events`.
+pub enum AcpEvent {
     SessionOpened
     DiscoveredCaps { version: acp.Version, steering: bool }
     ConfigOptions(Vec<std.json.Value>)
@@ -45,12 +45,12 @@ pub enum WorkerEvent {
     Progress(Progress)
 }
 
-pub enum WorkerCompat {
+pub enum AcpCompat {
     Reuse { model_changed: bool, effort_changed: bool }
     Evict(str)
 }
 
-pub struct WorkerSessionConfig {
+pub struct AcpSessionConfig {
     pub target: viz.core.Target
     pub cwd: str
     pub program: str
@@ -65,9 +65,9 @@ pub struct WorkerSessionConfig {
     pub pending_handoff: Option<HandoffSummary> = .None
 }
 
-/// Pure, non-linear worker/ACP/handoff/instructions/config-sync/side-RPC state machine.
-/// Contains zero OS I/O and can be driven identically by `Worker` and `tools/lab/` simulators.
-pub struct WorkerSession {
+/// Pure, non-linear ACP/handoff/instructions/config-sync/side-RPC state machine.
+/// Contains zero OS I/O and is driven identically by `AcpRunner` in production and DST.
+pub struct AcpSession {
     pub target: viz.core.Target
     pub cwd: str
     pub program: str
@@ -106,18 +106,18 @@ pub struct WorkerSession {
     priv turn_output_tokens: u64 = 0
     priv turn_cost: Option<acp.Cost> = .None
     priv usage_dirty: bool = false
-    priv events: Vec<WorkerEvent> = []
+    priv events: Vec<AcpEvent> = []
     priv outbox: Vec<str> = []
 }
 
 priv const SIDE_OP_TIMEOUT_NS: u64 = 5_000_000_000u64
 
-pub fn WorkerSession.new(config: WorkerSessionConfig) -> WorkerSession {
+pub fn AcpSession.new(config: AcpSessionConfig) -> AcpSession {
     let (session_last_turn, instructions_delivered) = match config.binding {
         .Some(b) => (b.last_turn, b.instructions_delivered)
         .None => (0u64, false)
     }
-    WorkerSession {
+    AcpSession {
         target: config.target,
         cwd: config.cwd.clone(),
         program: config.program.clone(),
@@ -136,19 +136,15 @@ pub fn WorkerSession.new(config: WorkerSessionConfig) -> WorkerSession {
     }
 }
 
-priv fn WorkerSession.queue(mut s: WorkerSession, frame: str) {
+priv fn AcpSession.queue(mut s: AcpSession, frame: str) {
     s.outbox.push(frame.clone())
 }
 
-pub fn WorkerSession.take_outbox(mut s: WorkerSession) -> Vec<str> {
+pub fn AcpSession.take_outbox(mut s: AcpSession) -> Vec<str> {
     std.mem.replace(mut s.outbox, [])
 }
 
-pub fn WorkerSession.take_events(mut s: WorkerSession) -> Vec<WorkerEvent> {
-    std.mem.replace(mut s.events, [])
-}
-
-pub fn WorkerSession.finish_drain_events(mut s: WorkerSession) -> Vec<WorkerEvent> {
+pub fn AcpSession.finish_drain_events(mut s: AcpSession) -> Vec<AcpEvent> {
     if s.usage_dirty {
         s.usage_dirty = false
         s.events.push(.Usage(PendingUsage {
@@ -160,7 +156,7 @@ pub fn WorkerSession.finish_drain_events(mut s: WorkerSession) -> Vec<WorkerEven
     std.mem.replace(mut s.events, [])
 }
 
-pub fn WorkerSession.begin_stopping(mut s: WorkerSession, now: u64) -> bool {
+pub fn AcpSession.begin_stopping(mut s: AcpSession, now: u64) -> bool {
     if !s.stopping {
         s.stopping = true
         s.deadline = now + SIDE_OP_TIMEOUT_NS
@@ -169,7 +165,7 @@ pub fn WorkerSession.begin_stopping(mut s: WorkerSession, now: u64) -> bool {
     false
 }
 
-pub fn WorkerSession.current_binding(s: WorkerSession) -> Option<Binding> {
+pub fn AcpSession.current_binding(s: AcpSession) -> Option<Binding> {
     let .Some(binding) = s.binding else { return .None }
     .Some(Binding {
         program: binding.program.clone(),
@@ -182,8 +178,8 @@ pub fn WorkerSession.current_binding(s: WorkerSession) -> Option<Binding> {
     })
 }
 
-pub fn WorkerSession.compatibility(
-    s: WorkerSession,
+pub fn AcpSession.compatibility(
+    s: AcpSession,
     harness_name: str,
     program: str,
     cwd: str,
@@ -191,7 +187,7 @@ pub fn WorkerSession.compatibility(
     instructions: str,
     model_name: Option<str>,
     effort_name: Option<str>,
-) -> WorkerCompat {
+) -> AcpCompat {
     if s.cwd != cwd {
         return .Evict("moved")
     }
@@ -214,7 +210,7 @@ pub fn WorkerSession.compatibility(
     }
 }
 
-pub fn WorkerSession.can_evict_idle(s: WorkerSession) -> bool {
+pub fn AcpSession.can_evict_idle(s: AcpSession) -> bool {
     s.active.is_none()
         && s.active_tickets.is_empty()
         && s.pending_rpcs.is_empty()
@@ -222,15 +218,7 @@ pub fn WorkerSession.can_evict_idle(s: WorkerSession) -> bool {
         && !s.protocol.has_in_flight()
 }
 
-pub fn WorkerSession.is_busy(s: WorkerSession) -> bool {
-    s.active.is_some()
-        || !s.ready
-        || !s.pending_rpcs.is_empty()
-        || s.in_flight_steer.is_some()
-        || s.protocol.has_in_flight()
-}
-
-pub fn WorkerSession.post_turn_evict_reason(s: WorkerSession, current_instr: str, current_cwd: str) -> Option<str> {
+pub fn AcpSession.post_turn_evict_reason(s: AcpSession, current_instr: str, current_cwd: str) -> Option<str> {
     if !s.ready { return .Some("cancelled_unready") }
     if current_cwd != s.cwd { return .Some("moved") }
     if current_instr != s.instructions { return .Some("instructions_changed") }
@@ -244,13 +232,13 @@ pub fn WorkerSession.post_turn_evict_reason(s: WorkerSession, current_instr: str
     .None
 }
 
-fn WorkerSession.prompt(mut s: WorkerSession, text: str) fails { acp.Error } {
+fn AcpSession.prompt(mut s: AcpSession, text: str) fails { acp.Error } {
     let call = s.protocol.prompt(text)?
     s.request = .Some(call.id)
     s.queue(call.frame)
 }
 
-fn WorkerSession.execute_config_action(mut s: WorkerSession, move action: ConfigSyncAction) fails { acp.Error } {
+fn AcpSession.execute_config_action(mut s: AcpSession, move action: ConfigSyncAction) fails { acp.Error } {
     match move action {
         .SetModel { config_id, value } => {
             let call = s.protocol.control(.Set(acp.ConfigId { value: move config_id }, .Id(move value)))?
@@ -274,14 +262,14 @@ fn WorkerSession.execute_config_action(mut s: WorkerSession, move action: Config
     }
 }
 
-priv fn WorkerSession.advance_config_or_prompt(mut s: WorkerSession) fails { acp.Error } {
+priv fn AcpSession.advance_config_or_prompt(mut s: AcpSession) fails { acp.Error } {
     let snap = extract_config_snapshot(s.protocol.offers.config_options.view_of())
     s.config_sync.observe_offers(snap.model_id, snap.effort_id, snap.current_model, snap.current_effort)
     let action = s.config_sync.next_action()
     s.execute_config_action(move action)?
 }
 
-priv fn WorkerSession.send_wire_prompt(mut s: WorkerSession) fails { acp.Error } {
+priv fn AcpSession.send_wire_prompt(mut s: AcpSession) fails { acp.Error } {
     let advertised: Vec<str> = []
     for c in s.protocol.offers.available_commands {
         advertised.push(c.name.clone())
@@ -329,11 +317,11 @@ priv fn WorkerSession.send_wire_prompt(mut s: WorkerSession) fails { acp.Error }
     s.queue(call.frame)
 }
 
-pub fn WorkerSession.has_in_flight_steer(s: WorkerSession) -> bool {
+pub fn AcpSession.has_in_flight_steer(s: AcpSession) -> bool {
     s.in_flight_steer.is_some()
 }
 
-pub fn WorkerSession.is_steering_in_flight(s: WorkerSession, queue_id: viz.core.QueueId) -> bool {
+pub fn AcpSession.is_steering_in_flight(s: AcpSession, queue_id: viz.core.QueueId) -> bool {
     if s.in_flight_steer == .Some(queue_id) { return true }
     for req_id in s.pending_rpcs.keys_view() {
         if s.pending_rpcs.get_view(req_id) is .Some(.Steer { queue_id: existing, .. }) && existing == queue_id {
@@ -343,14 +331,14 @@ pub fn WorkerSession.is_steering_in_flight(s: WorkerSession, queue_id: viz.core.
     false
 }
 
-priv fn WorkerSession.clear_in_flight_steer(mut s: WorkerSession, queue_id: Option<viz.core.QueueId> = .None) {
+priv fn AcpSession.clear_in_flight_steer(mut s: AcpSession, queue_id: Option<viz.core.QueueId> = .None) {
     match queue_id {
         .Some(qid) => if s.in_flight_steer == .Some(qid) { s.in_flight_steer = .None }
         .None => s.in_flight_steer = .None
     }
 }
 
-pub fn WorkerSession.steer(mut s: WorkerSession, queue_id: viz.core.QueueId, text: str, now: u64) fails { acp.Error } {
+pub fn AcpSession.steer(mut s: AcpSession, queue_id: viz.core.QueueId, text: str, now: u64) fails { acp.Error } {
     if s.in_flight_steer.is_some() { fail acp.Error.Busy }
     for req_id in s.pending_rpcs.keys_view() {
         if s.pending_rpcs.get_view(req_id) is .Some(.Steer { .. }) {
@@ -363,7 +351,7 @@ pub fn WorkerSession.steer(mut s: WorkerSession, queue_id: viz.core.QueueId, tex
     s.queue(call.frame)
 }
 
-pub fn WorkerSession.cancel_task(mut s: WorkerSession, task_id: viz.core.TaskId, kind: viz.core.TaskKind, now: u64) fails { acp.Error } {
+pub fn AcpSession.cancel_task(mut s: AcpSession, task_id: viz.core.TaskId, kind: viz.core.TaskKind, now: u64) fails { acp.Error } {
     let ctrl: acp.Control = match kind {
         .Tool => .CancelTool(acp.ToolId { value: task_id.value.clone() })
         .Terminal => .CancelTerminal(acp.TerminalId { value: task_id.value.clone() })
@@ -377,11 +365,11 @@ pub fn WorkerSession.cancel_task(mut s: WorkerSession, task_id: viz.core.TaskId,
     s.queue(call.frame)
 }
 
-pub fn WorkerSession.register_ticket(mut s: WorkerSession, id: viz.core.QuestionId, ticket: acp.Ticket) {
+pub fn AcpSession.register_ticket(mut s: AcpSession, id: viz.core.QuestionId, ticket: acp.Ticket) {
     s.active_tickets.push((id, ticket.clone()))
 }
 
-pub fn WorkerSession.take_question_for_ticket(mut s: WorkerSession, ticket: acp.Ticket) -> Option<viz.core.QuestionId> {
+pub fn AcpSession.take_question_for_ticket(mut s: AcpSession, ticket: acp.Ticket) -> Option<viz.core.QuestionId> {
     for i in 0..s.active_tickets.len() {
         if s.active_tickets[i].1 == ticket {
             let qid = s.active_tickets[i].0
@@ -392,7 +380,7 @@ pub fn WorkerSession.take_question_for_ticket(mut s: WorkerSession, ticket: acp.
     .None
 }
 
-pub fn WorkerSession.drain_ticket_ids(mut s: WorkerSession) -> Vec<viz.core.QuestionId> {
+pub fn AcpSession.drain_ticket_ids(mut s: AcpSession) -> Vec<viz.core.QuestionId> {
     let qids: Vec<viz.core.QuestionId> = [pair.0 for pair in s.active_tickets]
     s.active_tickets.clear()
     qids
@@ -417,7 +405,7 @@ priv fn encode_form_fields_json(fields: [(str, viz.core.FormValue)]) -> str {
     b.to_str() ?? "{}"
 }
 
-pub fn WorkerSession.respond_question(mut s: WorkerSession, id: viz.core.QuestionId, val: viz.core.AnswerValue) -> bool fails { acp.Error } {
+pub fn AcpSession.respond_question(mut s: AcpSession, id: viz.core.QuestionId, val: viz.core.AnswerValue) -> bool fails { acp.Error } {
     let found_idx: Option<u64> = .None
     for i in 0..s.active_tickets.len() {
         if s.active_tickets[i].0 == id {
@@ -439,19 +427,19 @@ pub fn WorkerSession.respond_question(mut s: WorkerSession, id: viz.core.Questio
     true
 }
 
-pub fn WorkerSession.decline_ticket(mut s: WorkerSession, ticket: acp.Ticket) fails { acp.Error } {
+pub fn AcpSession.decline_ticket(mut s: AcpSession, ticket: acp.Ticket) fails { acp.Error } {
     let frame = s.protocol.respond(ticket, .Decline)?
     s.queue(frame)
 }
 
-priv fn WorkerSession.reset_turn_usage(mut s: WorkerSession) {
+priv fn AcpSession.reset_turn_usage(mut s: AcpSession) {
     s.turn_input_tokens = 0
     s.turn_output_tokens = 0
     s.turn_cost = .None
     s.usage_dirty = false
 }
 
-pub fn WorkerSession.record_usage(mut s: WorkerSession, u: acp.Usage) {
+pub fn AcpSession.record_usage(mut s: AcpSession, u: acp.Usage) {
     let max_i64 = std.i64.MAX.to_u64()
     s.turn_input_tokens = std.num.min(s.turn_input_tokens, max_i64)
     s.turn_output_tokens = std.num.min(s.turn_output_tokens, max_i64)
@@ -461,14 +449,14 @@ pub fn WorkerSession.record_usage(mut s: WorkerSession, u: acp.Usage) {
     }
 }
 
-pub fn WorkerSession.record_tokens(mut s: WorkerSession, tok: acp.Tokens) {
+pub fn AcpSession.record_tokens(mut s: AcpSession, tok: acp.Tokens) {
     let max_i64 = std.i64.MAX.to_u64()
     s.turn_input_tokens = std.num.min(tok.input_tokens ?? tok.total_tokens, max_i64)
     s.turn_output_tokens = std.num.min(tok.output_tokens ?? 0u64, max_i64)
     s.usage_dirty = true
 }
 
-priv fn WorkerSession.record_change(mut s: WorkerSession, change: acp.Change, background: bool) {
+priv fn AcpSession.record_change(mut s: AcpSession, change: acp.Change, background: bool) {
     match change.update {
         .Config(opts) => {
             let snap = extract_config_snapshot(opts.view_of())
@@ -537,8 +525,8 @@ priv fn WorkerSession.record_change(mut s: WorkerSession, change: acp.Change, ba
     }
 }
 
-pub fn WorkerSession.begin(
-    mut s: WorkerSession,
+pub fn AcpSession.begin(
+    mut s: AcpSession,
     owner: Finished,
     move prompt: str,
     rev: u64 = 0,
@@ -574,8 +562,8 @@ pub fn WorkerSession.begin(
     }
 }
 
-pub fn WorkerSession.reopen_fresh(
-    mut s: WorkerSession,
+pub fn AcpSession.reopen_fresh(
+    mut s: AcpSession,
     move prompt: str,
     rev: u64 = 0,
     move pending_handoff: Option<HandoffSummary> = .None,
@@ -610,8 +598,8 @@ pub fn WorkerSession.reopen_fresh(
 
 /// Advances side-operation timeout checks and active turn stop/start transitions.
 /// Returns `true` when the caller should stop the current drain batch immediately.
-pub fn WorkerSession.step_timers_and_turn(
-    mut s: WorkerSession,
+pub fn AcpSession.step_timers_and_turn(
+    mut s: AcpSession,
     turn_status: Option<viz.core.Status>,
     has_pending_write: bool,
     now: u64,
@@ -672,7 +660,7 @@ pub fn WorkerSession.step_timers_and_turn(
     false
 }
 
-priv fn WorkerSession.emit_withdrawn(mut s: WorkerSession, withdrawn: [acp.Ticket]) -> bool {
+priv fn AcpSession.emit_withdrawn(mut s: AcpSession, withdrawn: [acp.Ticket]) -> bool {
     if withdrawn.is_empty() { return false }
     for ticket in withdrawn {
         s.events.push(.Withdrawal(ticket.clone()))
@@ -682,8 +670,8 @@ priv fn WorkerSession.emit_withdrawn(mut s: WorkerSession, withdrawn: [acp.Ticke
 
 /// Decodes and applies one ACP v1/v2 frame. Returns `true` when the caller should end
 /// the current drain batch immediately (barrier or terminal transition).
-pub fn WorkerSession.receive_line(
-    mut s: WorkerSession,
+pub fn AcpSession.receive_line(
+    mut s: AcpSession,
     line: str,
     turn_status: Option<viz.core.Status>,
     mut coalesced_chunk: str,

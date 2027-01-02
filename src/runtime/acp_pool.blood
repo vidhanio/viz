@@ -1,0 +1,118 @@
+namespace viz.runtime
+
+priv const DEFAULT_IDLE_TIMEOUT_NS: u64 = 300_000_000_000u64
+
+/// Unified owner of live `AcpRunner`s, idle-expiry policy, unsolicited background output,
+/// and the last SQLite `Revision` checked for idle runner metadata changes.
+///
+/// Each `AcpRunner` tracks its own `idle_since_ns: Option<u64>`, and `sweep_idle` checks
+/// `runner.core.can_evict_idle()` directly — making parallel warm-pool desync impossible
+/// by construction.
+pub linear struct AcpPool {
+    runners: Vec<AcpRunner>
+    priv idle_ttl_ns: u64
+    priv unsolicited_output: Map<viz.core.Target, str>
+    pub last_checked_rev: Option<viz.core.Revision> = .None
+}
+
+pub fn AcpPool.new(idle_ttl_ns: u64 = DEFAULT_IDLE_TIMEOUT_NS) -> AcpPool {
+    AcpPool {
+        runners: Vec.new_linear<AcpRunner>(),
+        idle_ttl_ns,
+        unsolicited_output: Map.new<viz.core.Target, str>(),
+    }
+}
+
+pub fn AcpPool.is_empty(p: AcpPool) -> bool {
+    p.runners.is_empty_linear()
+}
+
+pub fn AcpPool.len(p: AcpPool) -> u64 {
+    p.runners.len_linear()
+}
+
+pub fn AcpPool.runner_view(p: AcpPool, index: u64) -> view AcpRunner from { p } {
+    p.runners[index]
+}
+
+pub fn AcpPool.find_index(p: AcpPool, target: viz.core.Target) -> Option<u64> {
+    for i in 0..p.runners.len_linear() {
+        if p.runners[i].core.target == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn AcpPool.push(mut p: AcpPool, move runner: AcpRunner) {
+    p.runners.push_linear(move runner)
+}
+
+fn AcpPool.mark_active(mut p: AcpPool, index: u64) {
+    if index < p.runners.len_linear() {
+        p.runners[index].idle_since_ns = .None
+    }
+}
+
+fn AcpPool.mark_idle(mut p: AcpPool, index: u64, now_ns: u64) {
+    if index < p.runners.len_linear() {
+        p.runners[index].idle_since_ns = .Some(now_ns)
+    }
+}
+
+/// Refreshes the idle expiry timestamp when an idle runner emits unsolicited background output.
+fn AcpPool.mark_background(mut p: AcpPool, index: u64, now_ns: u64) {
+    if index < p.runners.len_linear() && p.runners[index].core.active.is_none() {
+        p.runners[index].idle_since_ns = .Some(now_ns)
+    }
+}
+
+fn AcpPool.push_unsolicited_output(mut p: AcpPool, target: viz.core.Target, text: str) {
+    if text.is_empty() { return }
+    let existing = p.unsolicited_output.remove(target) ?? ""
+    existing.push(text)
+    p.unsolicited_output.insert(target, move existing)
+}
+
+fn AcpPool.take_unsolicited_output(mut p: AcpPool, target: viz.core.Target) -> str {
+    p.unsolicited_output.remove(target) ?? ""
+}
+
+fn AcpPool.clear_unsolicited_output(mut p: AcpPool, target: viz.core.Target) {
+    let _ = p.unsolicited_output.remove(target)
+}
+
+/// Returns all idle, evictable targets whose runner has been idle for at least `idle_ttl_ns`.
+/// Checks each runner's own `core.can_evict_idle()` directly so busy runners are never selected.
+pub fn AcpPool.sweep_idle(p: AcpPool, now_ns: u64) -> Vec<viz.core.Target> {
+    let expired: Vec<viz.core.Target> = []
+    if p.idle_ttl_ns == 0u64 || p.runners.is_empty_linear() { return expired }
+    for i in 0..p.runners.len_linear() {
+        if p.runners[i].idle_since_ns is .Some(last_ns) {
+            if p.runners[i].core.can_evict_idle() && now_ns.saturating_sub(last_ns) >= p.idle_ttl_ns {
+                expired.push(p.runners[i].core.target)
+            }
+        }
+    }
+    if expired.len() > 1u64 {
+        expired.sort_by { a, b => a.cmp(b) }
+    }
+    expired
+}
+
+fn AcpPool.remove_at(mut p: AcpPool, index: u64) -> Option<AcpRunner> {
+    if index >= p.runners.len_linear() { return .None }
+    let target = p.runners[index].core.target
+    let _ = p.unsolicited_output.remove(target)
+    (try p.runners.swap_remove(index)).ok()
+}
+
+pub fn AcpPool.close_all(move p: AcpPool) -> Vec<viz.core.Target> needs { AcpTransport } {
+    let AcpPool { runners, .. } = move p
+    let active_targets: Vec<viz.core.Target> = []
+    for i in 0..runners.len_linear() {
+        active_targets.push(runners[i].core.target)
+    }
+    std.Vec.drain_with(move runners) { move runner => AcpRunner.close(move runner) }
+    active_targets
+}

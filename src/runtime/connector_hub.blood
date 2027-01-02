@@ -117,10 +117,6 @@ pub struct ConnectorWorkerHub {
     pub discord: DiscordRestHub
 }
 
-pub fn ConnectorWorkerHub.share(h: ConnectorWorkerHub) -> ConnectorWorkerHub {
-    ConnectorWorkerHub { discord: h.discord.share() }
-}
-
 pub fn ConnectorWorkerHub.release(move h: ConnectorWorkerHub) {
     let ConnectorWorkerHub { discord } = move h
     discord.release()

@@ -34,14 +34,6 @@ pub struct Catalog {
     pub threads: Vec<Conversation> = []
 }
 
-pub fn Catalog.has_project(c: Catalog, project: Project) -> bool {
-    if project.value == 0 { return false }
-    for p in c.projects {
-        if p.id == project { return true }
-    }
-    false
-}
-
 pub fn Catalog.resolve_thread(c: Catalog, thread: Thread) -> Option<Target> {
     if thread.value == 0 { return .None }
     for t in c.threads {
@@ -57,30 +49,6 @@ pub fn Catalog.has_thread(c: Catalog, target: Target) -> bool {
     false
 }
 
-pub fn Catalog.thread(c: Catalog, target: Target) -> Option<view Conversation> from { c } {
-    for i in 0..c.threads.len() {
-        if c.threads[i].target == target {
-            return c.threads.get_view(i)
-        }
-    }
-    .None
-}
-
-pub fn Catalog.suppresses_wakeup(c: Catalog, target: Target) -> bool {
-    match c.thread(target) {
-        .Some(conv) => conv.paused || conv.archived
-        .None => true
-    }
-}
-
-pub fn Catalog.parent(c: Catalog, target: Target) -> Option<Target> {
-    let .Some(conv) = c.thread(target) else { return .None }
-    match conv.parent {
-        .Some(p) => .Some(Target { project: target.project, thread: p })
-        .None => .None
-    }
-}
-
 pub fn Catalog.lead_for(c: Catalog, project: Project) -> Option<Target> {
     for t in c.threads {
         if t.target.project == .Some(project) && t.kind == .Lead {
@@ -88,18 +56,6 @@ pub fn Catalog.lead_for(c: Catalog, project: Project) -> Option<Target> {
         }
     }
     .None
-}
-
-pub fn Catalog.has_connector(c: Catalog, binding: ConnectorRef, ignore: Option<Target> = .None) -> bool {
-    for t in c.threads {
-        if ignore == .Some(t.target) { continue }
-        for existing in t.connectors {
-            if existing.kind == binding.kind && existing.profile.value == binding.profile.value {
-                return true
-            }
-        }
-    }
-    false
 }
 
 pub fn Catalog.directory(c: Catalog, target: Target) -> str {

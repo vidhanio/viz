@@ -253,19 +253,6 @@ pub fn Store.work(s: Store, id: viz.core.Operation) -> viz.core.Command needs { 
     }
 }
 
-pub fn Store.next_work(s: Store, target: viz.core.Target) -> Option<viz.core.Operation> needs { sql.Db } fails { sql.Error } {
-    let _ = s.machine
-    if !valid_sql_id(target.thread.value) { return .None }
-    let tid = target.thread.value
-    let .Some(row) = sql"SELECT session, sequence FROM turns WHERE pending=1 AND thread_id=$tid AND attempted=0 ORDER BY revision ASC LIMIT 1".query_opt<OpRow>()? else {
-        return .None
-    }
-    .Some(viz.core.Operation {
-        session: viz.core.SessionId { value: unsigned(row.session)? },
-        sequence: unsigned(row.sequence)?,
-    })
-}
-
 /// Marks a pending unattempted turn as attempted atomically in SQLite and returns its `Command`.
 pub fn Store.attempt(mut s: Store, id: viz.core.Operation) -> viz.core.Command needs { sql.Db } fails { sql.Error, NotFound } {
     let session = "${id.session.value}"

@@ -212,10 +212,6 @@ pub fn DiscordUserId.parse(raw: u64) -> DiscordUserId fails { std.Malformed } {
     DiscordUserId { value: raw }
 }
 
-pub fn DiscordUserId.from_str(raw: str) -> DiscordUserId fails { std.Malformed } {
-    DiscordUserId { value: parse_snowflake_u64(raw)? }
-}
-
 /// Validated Discord message history read limit (`1..=100`, matching Discord's API spec).
 @sealed
 @derive(Copy, Eq, Ord, Hash, Show, std.Json)
@@ -400,10 +396,6 @@ pub fn ThreadKind.is_persistent(k: ThreadKind) -> bool {
 @derive(Copy, Eq, Ord, Hash, Show, std.Json)
 @std.Json(transparent)
 pub struct WipeGeneration { pub value: u64 }
-
-pub fn WipeGeneration.next(g: WipeGeneration) -> WipeGeneration {
-    WipeGeneration { value: g.value + 1 }
-}
 
 /// Server-assigned identifier for an explicit watch subscription.
 @derive(Copy, Eq, Ord, Hash, Show, std.Json)

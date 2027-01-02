@@ -103,13 +103,6 @@ pub struct CostView {
     pub amount: DecimalAmount
 }
 
-pub fn CostView.new(currency: CurrencyCode, amount: decimal.Decimal) -> CostView fails { std.Malformed } {
-    CostView {
-        currency: currency.clone()
-        amount: DecimalAmount.new(amount)?
-    }
-}
-
 pub fn CostView.from_f64(currency_raw: str, amount: f64) -> CostView fails { std.Malformed } {
     CostView {
         currency: CurrencyCode.parse(currency_raw)?

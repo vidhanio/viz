@@ -76,12 +76,6 @@ pub fn BlobDigest.from_bytes(bytes: [u8]) -> BlobDigest {
     BlobDigest { value: BlobDigestStr(std.enc.hex_32(raw)) }
 }
 
-pub fn BlobDigest.verify(expected: BlobDigest, bytes: [u8]) fails { BlobError } {
-    if BlobDigest.from_bytes(bytes) != expected {
-        fail .DigestMismatch
-    }
-}
-
 pub fn BlobDigest.shard(d: BlobDigest) -> str {
     let raw: str = d.value
     raw[0..2].clone()

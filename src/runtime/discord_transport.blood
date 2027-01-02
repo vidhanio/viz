@@ -188,14 +188,6 @@ pub struct LiveDiscordBus {
     priv wake: ServerWakeSlot
 }
 
-fn LiveDiscordBus.share(bus: LiveDiscordBus) -> LiveDiscordBus {
-    LiveDiscordBus {
-        ws_cmd_tx: std.sync.Shared.share(bus.ws_cmd_tx),
-        ws_handles: std.sync.Shared.share(bus.ws_handles),
-        wake: bus.wake.share(),
-    }
-}
-
 fn LiveDiscordBus.close_all(bus: LiveDiscordBus) {
     bus.ws_cmd_tx.with { tx => std.sync.Sink.close(tx) }
     bus.wake.set(.None)

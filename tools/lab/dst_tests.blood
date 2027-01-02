@@ -1,0 +1,3204 @@
+namespace lab
+
+// Blood-native Deterministic Simulation Testing (DST) suite driving the EXACT production stack:
+//   1. Real SQLite (`sql.sqlite.Memory` AND `std.sim.SimDisk` power-loss cuts before teardown)
+//   2. Real production `viz.runtime.Runtime.{evict_idle, evict_wiped, drive, tick_probe, tick_timers,
+//      drain_wakeups, promote_ready_queued, dispatch, recover}` + unified `viz.runtime.AcpPool` +
+//      `viz.runtime.AcpRunner` (`FrameQueue`, `WriteProgress`, `StderrTail`, `AcpSession`, `acp.Client`)
+//      backed by `DstAcpTransport` (`viz.runtime.AcpTransport` layer) and adversarial pure `DstAgent`
+//   3. Real `viz.runtime.VizExchange` (`http.TestServer` + real `/v1/events?since=...&incarnation=...`
+//      `handle` + `on_send` + `on_close`) + `http.SseHub.MemoryWithKey` + shared `viz.runtime.apply_sse_frame`
+//   4. Real `viz.core.client.Client` (live subscriber + flaky subscriber with drops/disconnects/overflows/restarts)
+//   5. Deterministic virtual clock (`std.sim.SimClockStore` + `std.sim.SimClock`)
+//
+// Exact replay: VIZ_DST_REPLAY=<token> | VIZ_DST_SIMDISK_REPLAY=<token> | VIZ_DST_SEED=<u64>
+
+priv const DST_MACHINE: viz.core.Machine = viz.core.Machine { value: 1u64 }
+priv const DST_BASE_WALL_NS: i64 = 1_780_308_000_000_000_000i64
+priv const DST_BASE_MONO_NS: u64 = 1_000_000_000u64
+priv const DST_IDLE_TTL_NS: u64 = 30_000_000_000u64
+priv const DST_SEC_NS: u64 = 1_000_000_000u64
+
+priv const DST_LIVE_CONN: http.ConnId = http.ConnId { slot: 1u32, gen: 1u32 }
+priv const DST_FLAKY_CONN: http.ConnId = http.ConnId { slot: 2u32, gen: 1u32 }
+
+priv const DST_FAULT_FLAKY_DROP: u64 = 0u64
+priv const DST_FAULT_FLAKY_DISCONNECT: u64 = 1u64
+priv const DST_FAULT_RING_OVERFLOW: u64 = 2u64
+priv const DST_FAULT_IDEMPOTENT_RETRY: u64 = 3u64
+priv const DST_FAULT_OUT_OF_ORDER_RPC: u64 = 4u64
+priv const DST_FAULT_HANG_RPC: u64 = 5u64
+priv const DST_FAULT_SESSION_LOST: u64 = 6u64
+priv const DST_FAULT_PARTIAL_CONFIG: u64 = 7u64
+priv const DST_FAULT_CHUNKED_IO: u64 = 8u64
+priv const DST_FAULT_DELAYED_STEER: u64 = 9u64
+priv const DST_FAULT_COUNT: u64 = 10u64
+
+priv const DST_SEED: u64 = 0x4453_545F_2026u64
+priv const DST_TRIALS: u64 = 64u64
+priv const DST_STEPS: u64 = 72u64
+priv const DST_OP_COUNT: u64 = 30u64
+
+priv const DST_SIMDISK_SEED: u64 = 0x5344_5354_2026u64
+priv const DST_SIMDISK_TRIALS: u64 = 10u64
+priv const DST_SIMDISK_STEPS: u64 = 24u64
+
+priv const DST_CONFIG_TOML: str = """
+machine_id = 1
+default_harness = "alpha"
+
+[sessions]
+idle_timeout = "30s"
+
+[harnesses.alpha]
+program = "/dst/alpha"
+acp_version = 2
+models = ["a1", "a2"]
+efforts = ["low", "high"]
+default_model = "a1"
+default_effort = "low"
+
+[harnesses.beta]
+program = "/dst/beta"
+acp_version = 1
+models = ["b1"]
+efforts = ["low", "high"]
+default_model = "b1"
+default_effort = "low"
+"""
+
+priv const DST_MEM_SITES: [str; 37] = [
+    "http_all_endpoints",
+    "http_error_paths",
+    "idempotent_retry_ok",
+    "operation_conflict",
+    "flaky_incremental_replay_no_snapshot",
+    "flaky_ring_overflow",
+    "flaky_gap_resync",
+    "flaky_disconnect_resync",
+    "flaky_incarnation_resync",
+    "steer_confirmed",
+    "delayed_steer_single_frame",
+    "steer_missed",
+    "steer_halted_refused",
+    "steer_halted_timeout",
+    "concurrent_tool_and_terminal_cancel",
+    "concurrent_config_and_steer_v1",
+    "colliding_tool_and_terminal_ids",
+    "complete_races_cancel",
+    "complete_agent_message_no_chunks",
+    "chunked_partial_acp_io",
+    "wedged_idle_rpc_timeout_retired",
+    "mid_turn_session_lost_persisted",
+    "aba_incremental_handoff",
+    "slash_preserves_instructions",
+    "posix_path_delivers_instructions",
+    "partial_config_options_sync",
+    "acp_v1_and_v2_turns",
+    "question_answered",
+    "question_withdrawn",
+    "timer_once_fired",
+    "timer_repeating_fired",
+    "timer_once_paused_suppressed",
+    "timer_once_halted_deferred",
+    "watch_all_fired",
+    "watch_any_fired",
+    "paused_wakeup_suppressed",
+    "acp_pool_evicted_idle",
+]
+
+priv const DST_SD_SITES: [str; 4] = [
+    "simdisk_process_crash_recovered",
+    "simdisk_power_loss_recovered",
+    "simdisk_blobs_and_receipts_survived",
+    "simdisk_boot2_fresh_mutations",
+]
+
+@derive(Copy, Eq)
+priv enum DstMutant {
+    None
+    DropLiveDelta
+    DuplicateSteerFrame
+    CorruptReceiptReply
+    CorruptPostCrashBlob
+    MismatchTickProbe
+}
+
+@derive(Eq)
+priv struct DstErr {
+    priv kind: str
+    priv detail: str
+}
+
+priv fn dst_fail(mut rt: verify.ReachTracker, kind: str, move detail: str) -> verify.Check {
+    let _ = rt.always("no_invariant_violation", false)
+    .Fail { op: kind.clone(), kind: .Custom(kind.clone()), detail }
+}
+
+priv fn dst_wall_ts() -> viz.core.Timestamp needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    viz.core.Timestamp { value: if ns < 0i64 { 0u64 } else { ns.to_u64() } }
+}
+
+priv fn dst_env_seed(fallback: u64) -> u64 needs { std.sys.Env } {
+    if std.sys.Env.var("VIZ_DST_SEED") is .Some(raw) && !raw.is_empty() {
+        let parsed: Option<u64> = try std.num.parse_u64(raw)
+        parsed ?? fallback
+    } else {
+        fallback
+    }
+}
+
+priv fn dst_same_semantic_reply(a: viz.core.Reply, b: viz.core.Reply) -> bool {
+    let x = a.clone()
+    let y = b.clone()
+    x.sync_seq = viz.core.SyncSeq { value: 0u64 }
+    y.sync_seq = viz.core.SyncSeq { value: 0u64 }
+    x == y
+}
+
+priv fn dst_setup_config(state_dir: str, config_path: str) -> viz.runtime.ServerOps needs { std.sys.Fs } fails { std.sys.IoError, viz.runtime.ConfigError } {
+    std.sys.Fs.make_dir_all(state_dir)?
+    std.sys.Fs.make_dir_all("/dst")?
+    std.sys.Fs.make_dir_all("/dst-alt")?
+    std.sys.write_text(config_path, DST_CONFIG_TOML)?
+    viz.runtime.ServerOps.from_file(state_dir, config_path, viz.runtime.SystemdBridge.disabled())?
+}
+
+// ============================================================================
+// Adversarial Pure DstAgent + DstAcpTransport (implements viz.runtime.AcpTransport)
+// ============================================================================
+
+@derive(Copy, Eq)
+priv enum DstSteerMode { Confirm, DelayedConfirm, Miss, Refuse, Hang }
+
+@derive(Copy, Eq)
+priv enum DstCancelMode { Succeed, Refuse, RaceComplete, Hang }
+
+priv struct DstAgent {
+    priv harness: str
+    priv v2: bool
+    priv steering: bool
+    priv session_seq: u64 = 0u64
+    priv active_session: str = ""
+    priv model: str
+    priv effort: str = "low"
+    priv held_prompt: Option<jsonrpc.Id> = .None
+    priv delayed_steer: Option<(jsonrpc.Id, u64)> = .None
+    priv asking_kind: str = ""
+    priv question_seq: u64 = 0u64
+    priv active_question_id: Option<str> = .None
+    priv steer_mode: DstSteerMode = .Confirm
+    priv cancel_mode: DstCancelMode = .Succeed
+    priv partial_config_reset: bool = false
+    priv force_resume_lost: bool = false
+    priv early_ended_fault: bool = false
+    priv reverse_next_pair: bool = false
+    priv deferred_frames: Vec<str> = []
+    priv delayed_pair_frames: Vec<str> = []
+    priv received_prompts: Vec<str> = []
+}
+
+priv fn DstAgent.new(harness: str, v2: bool, steering: bool) -> DstAgent {
+    DstAgent { harness: harness.clone(), v2, steering, model: if v2 { "a1" } else { "b1" } }
+}
+
+priv fn dst_rpc_ok(id: jsonrpc.Id, body: str) -> str fails { jsonrpc.Error } {
+    jsonrpc.encode_response(jsonrpc.Response.ok_raw(id.clone(), body.clone())?)?
+}
+
+priv fn dst_rpc_err(id: jsonrpc.Id, code: i32, msg: str) -> str fails { jsonrpc.Error } {
+    jsonrpc.encode_response(jsonrpc.Response.err(id.clone(), jsonrpc.RpcError.new(code, msg.clone())))?
+}
+
+priv fn dst_upd(sid: str, body: str) -> str fails { jsonrpc.Error } {
+    let enc_sid = std.json.encode(sid)
+    jsonrpc.encode_notification(jsonrpc.Notification.with_params_raw("session/update", "{\"sessionId\":$enc_sid,\"update\":$body}")?)?
+}
+
+priv fn dst_chunk(sid: str, text: str) -> str fails { jsonrpc.Error } {
+    let v = std.json.encode(text)
+    dst_upd(sid, "{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"m\",\"content\":{\"type\":\"text\",\"text\":$v}}")?
+}
+
+priv fn dst_complete_msg(sid: str, msg_id: str, text: str) -> str fails { jsonrpc.Error } {
+    let enc_id = std.json.encode(msg_id)
+    let enc_t = std.json.encode(text)
+    dst_upd(sid, "{\"sessionUpdate\":\"agent_message\",\"messageId\":$enc_id,\"content\":[{\"type\":\"text\",\"text\":$enc_t}]}")?
+}
+
+priv fn DstAgent.stop_frame(a: DstAgent, id: jsonrpc.Id, reason: str) -> str fails { jsonrpc.Error } {
+    if a.v2 { dst_upd(a.active_session, "{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"stopReason\":\"$reason\"}")? }
+    else { dst_rpc_ok(id, "{\"stopReason\":\"$reason\"}")? }
+}
+
+priv fn DstAgent.config_json(a: DstAgent) -> str {
+    let m = std.json.encode(a.model)
+    let e = std.json.encode(a.effort)
+    if a.v2 {
+        "[{\"id\":\"model\",\"category\":\"model\",\"name\":\"Model\",\"type\":\"select\",\"currentValue\":$m,\"options\":[{\"value\":\"a1\",\"name\":\"A1\"},{\"value\":\"a2\",\"name\":\"A2\"}]},{\"id\":\"effort\",\"category\":\"thought_level\",\"name\":\"Effort\",\"type\":\"select\",\"currentValue\":$e,\"options\":[{\"value\":\"low\",\"name\":\"Low\"},{\"value\":\"high\",\"name\":\"High\"}]}]"
+    } else {
+        "[{\"id\":\"model\",\"category\":\"model\",\"name\":\"Model\",\"type\":\"select\",\"currentValue\":$m,\"options\":[{\"value\":\"b1\",\"name\":\"B1\"}]},{\"id\":\"effort\",\"category\":\"thought_level\",\"name\":\"Effort\",\"type\":\"select\",\"currentValue\":$e,\"options\":[{\"value\":\"low\",\"name\":\"Low\"},{\"value\":\"high\",\"name\":\"High\"}]}]"
+    }
+}
+
+priv fn DstAgent.flush_pair(mut a: DstAgent, move frames: Vec<str>, defer_if_first: bool) -> Vec<str> {
+    if defer_if_first && a.reverse_next_pair && !frames.is_empty() && a.deferred_frames.is_empty() {
+        a.reverse_next_pair = false
+        for f in move frames { a.deferred_frames.push(move f) }
+        return []
+    }
+    if !a.deferred_frames.is_empty() && !frames.is_empty() {
+        // Hold the reversed pair for 1 tick so BOTH RPCs are genuinely in-flight simultaneously
+        // in `AcpSession.pending_rpcs`, then flush `frames` (2nd RPC) BEFORE `deferred_frames` (1st RPC)!
+        for f in move frames { a.delayed_pair_frames.push(move f) }
+        for df in std.mem.replace(mut a.deferred_frames, []) { a.delayed_pair_frames.push(df.clone()) }
+        return []
+    }
+    frames
+}
+
+priv fn DstAgent.handle_frame(mut a: DstAgent, frame: str) -> Vec<str> fails { jsonrpc.Error, std.json.Bad } {
+    let msg = jsonrpc.parse_message(frame)?
+    if msg is .Response { response } {
+        let .Some(held_id) = a.held_prompt.clone() else { return [] }
+        let .Some(expected_q) = a.active_question_id.clone() else { return [] }
+        if response.id != jsonrpc.Id.str(expected_q) { return [] }
+        let cur = std.json.Cursor.new(frame).field("result")?
+        let tag = if a.asking_kind == "permission" {
+            let oc = cur.field("outcome")?
+            if oc.field("outcome")?.as_str()? == "selected" { oc.field("optionId")?.as_str()? } else { "cancelled" }
+        } else {
+            cur.field("action")?.as_str()?
+        }
+        a.active_question_id = .None
+        a.asking_kind = ""
+        a.held_prompt = .None
+        return [
+            dst_chunk(a.active_session, " ans:$tag")?,
+            dst_upd(a.active_session, "{\"sessionUpdate\":\"usage_update\",\"used\":10,\"size\":100,\"cost\":{\"amount\":0.01,\"currency\":\"USD\"}}")?,
+            a.stop_frame(held_id, "end_turn")?,
+        ]
+    }
+    if msg is .Notification { notification } {
+        if notification.method == "session/cancel" && a.held_prompt.clone() is .Some(held_id) {
+            a.held_prompt = .None; a.active_question_id = .None; a.asking_kind = ""
+            let out: Vec<str> = [a.stop_frame(held_id, "cancelled")?]
+            if a.delayed_steer.clone() is .Some((sid, _)) {
+                a.delayed_steer = .None
+                out.push(dst_rpc_ok(sid, "{\"outcome\":\"promptRequired\"}")?)
+            }
+            return out
+        }
+        return []
+    }
+    let .Request { request } = msg else { return [] }
+    let params = std.json.Cursor.new(frame).field("params")?
+    let id = request.id.clone()
+    let cmds = "[{\"type\":\"command\",\"name\":\"review\",\"description\":\"Review diff\"},{\"type\":\"command\",\"name\":\"help\",\"description\":\"Help\"}]"
+    match request.method {
+        "initialize" => {
+            let body = if a.v2 {
+                "{\"protocolVersion\":2,\"info\":{\"name\":\"dst-alpha\",\"version\":\"1\"},\"capabilities\":{\"session\":{\"prompt\":{\"image\":{}},\"resume\":{},\"list\":{},\"close\":{}}}}"
+            } else if a.steering {
+                "{\"protocolVersion\":1,\"_meta\":{\"steering\":{\"supported\":true}},\"agentCapabilities\":{\"loadSession\":true,\"sessionCapabilities\":{\"list\":{},\"close\":{}}}}"
+            } else {
+                "{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"sessionCapabilities\":{\"list\":{},\"close\":{}}}}"
+            }
+            [dst_rpc_ok(id, body)?]
+        }
+        "session/new" => {
+            a.session_seq += 1u64
+            a.active_session = "${a.harness}-s${a.session_seq}"
+            let enc_s = std.json.encode(a.active_session)
+            [dst_rpc_ok(id, "{\"sessionId\":$enc_s,\"configOptions\":${a.config_json()},\"availableCommands\":$cmds}")?]
+        }
+        "session/resume" | "session/load" => {
+            let sid = params.field("sessionId")?.as_str()?
+            if a.force_resume_lost { a.force_resume_lost = false; return [dst_rpc_err(id, -32002i32, "session expired")?] }
+            a.active_session = sid
+            let tail = if request.method == "session/resume" { ",\"availableCommands\":$cmds" } else { "" }
+            [dst_rpc_ok(id, "{\"configOptions\":${a.config_json()}$tail}")?]
+        }
+        "session/set_config_option" => {
+            let cid = params.field("configId")?.as_str()?
+            let val = params.field("value")?.as_str()?
+            if cid == "model" {
+                a.model = val
+                if a.partial_config_reset { a.effort = "low" }
+            } else if cid == "effort" {
+                a.effort = val
+            } else {
+                return [dst_rpc_err(id, -32602i32, "unknown config option")?]
+            }
+            [dst_rpc_ok(id, "{\"configOptions\":${a.config_json()}}")?]
+        }
+        "session/prompt" => {
+            let text = params.field("prompt")?.index(0)?.field("text")?.as_str()?
+            a.received_prompts.push(text.clone())
+            if a.early_ended_fault {
+                a.early_ended_fault = false
+                if a.v2 {
+                    return [dst_rpc_ok(id, "{\"messageId\":\"u\"}")?, a.stop_frame(id, "end_turn")?]
+                }
+                return [a.stop_frame(id, "end_turn")?]
+            }
+            let out: Vec<str> = []
+            if a.v2 {
+                out.push(dst_rpc_ok(id, "{\"messageId\":\"u\"}")?)
+                out.push(dst_upd(a.active_session, "{\"sessionUpdate\":\"state_update\",\"state\":\"running\"}")?)
+            }
+            if text.contains("dst-hold") || text.contains("dst-collide") || text.contains("dst-race") || text.contains("dst-ask") {
+                a.held_prompt = .Some(id)
+                out.push(dst_chunk(a.active_session, "chunk-start:")?)
+                if text.contains("dst-collide") {
+                    out.push(dst_upd(a.active_session, "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"shared-1\",\"title\":\"Collided Tool\",\"status\":\"running\"}")?)
+                    out.push(dst_upd(a.active_session, "{\"sessionUpdate\":\"terminal_update\",\"terminalId\":\"shared-1\",\"command\":\"sleep 60\"}")?)
+                } else if text.contains("dst-race") {
+                    out.push(dst_upd(a.active_session, "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"race-1\",\"title\":\"Racing Tool\",\"status\":\"running\"}")?)
+                } else if text.contains("dst-ask") {
+                    a.question_seq += 1u64
+                    let qid_str = "q-${a.question_seq}"
+                    a.active_question_id = .Some(qid_str.clone())
+                    a.asking_kind = "permission"
+                    let enc_s = std.json.encode(a.active_session)
+                    let subj = if a.v2 { "\"title\":\"Approve op?\"" } else { "\"toolCall\":{\"title\":\"Approve op?\",\"toolCallId\":\"t1\"}" }
+                    let body = "{\"sessionId\":$enc_s,$subj,\"options\":[{\"optionId\":\"yes\",\"name\":\"Allow\",\"kind\":\"allow_once\"},{\"optionId\":\"no\",\"name\":\"Deny\",\"kind\":\"reject_once\"}]}"
+                    out.push(jsonrpc.encode_request(jsonrpc.Request.with_params_raw(jsonrpc.Id.str(qid_str), "session/request_permission", move body)?)?)
+                }
+                return out
+            }
+            if text.contains("dst-complete-msg") {
+                out.push(dst_complete_msg(a.active_session, "cm-${a.received_prompts.len()}", "complete(${a.harness}):$text")?)
+            } else {
+                out.push(dst_chunk(a.active_session, "reply(${a.harness}):$text")?)
+            }
+            out.push(dst_upd(a.active_session, "{\"sessionUpdate\":\"usage_update\",\"used\":5,\"size\":100,\"cost\":{\"amount\":0.01,\"currency\":\"USD\"}}")?)
+            out.push(a.stop_frame(id, "end_turn")?)
+            out
+        }
+        "_session/steering" => {
+            match a.steer_mode {
+                .Confirm => [dst_rpc_ok(id, "{\"outcome\":\"injected\"}")?]
+                .DelayedConfirm => {
+                    a.delayed_steer = .Some((id, 2u64))
+                    []
+                }
+                .Miss => [dst_rpc_ok(id, "{\"outcome\":\"promptRequired\"}")?]
+                .Refuse => [dst_rpc_err(id, -32602i32, "steer refused")?]
+                .Hang => []
+            }
+        }
+        "tool_call/cancel" => {
+            let enc_id = std.json.encode(params.field("toolCallId")?.as_str()?)
+            let frames: Vec<str> = match a.cancel_mode {
+                .RaceComplete => [
+                    dst_upd(a.active_session, "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":$enc_id,\"status\":\"completed\"}")?,
+                    dst_rpc_err(id, -32602i32, "tool already completed")?,
+                ]
+                .Refuse => [dst_rpc_err(id, -32602i32, "cancel refused")?]
+                .Hang => []
+                .Succeed => [
+                    dst_rpc_ok(id, "{}")?,
+                    dst_upd(a.active_session, "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":$enc_id,\"status\":\"cancelled\"}")?,
+                ]
+            }
+            a.flush_pair(move frames, true)
+        }
+        "terminal/cancel" => {
+            let enc_id = std.json.encode(params.field("terminalId")?.as_str()?)
+            let frames: Vec<str> = match a.cancel_mode {
+                .Refuse => [dst_rpc_err(id, -32602i32, "terminal cancel refused")?]
+                .Hang => []
+                .Succeed | .RaceComplete => [
+                    dst_rpc_ok(id, "{}")?,
+                    dst_upd(a.active_session, "{\"sessionUpdate\":\"terminal_update\",\"terminalId\":$enc_id,\"exitStatus\":{\"exitCode\":130}}")?,
+                ]
+            }
+            a.flush_pair(move frames, false)
+        }
+        _ => []
+    }
+}
+
+priv fn DstAgent.emit_complete_held(mut a: DstAgent, chunk_text: str) -> Vec<str> fails { jsonrpc.Error } {
+    let .Some(held_id) = a.held_prompt.clone() else { return [] }
+    a.held_prompt = .None; a.active_question_id = .None; a.asking_kind = ""
+    let out: Vec<str> = []
+    if !chunk_text.is_empty() { out.push(dst_chunk(a.active_session, chunk_text)?) }
+    out.push(dst_upd(a.active_session, "{\"sessionUpdate\":\"usage_update\",\"used\":7,\"size\":100,\"cost\":{\"amount\":0.01,\"currency\":\"USD\"}}")?)
+    out.push(a.stop_frame(held_id, "end_turn")?)
+    out
+}
+
+/// Emits mid-turn V1 SessionLost ONLY for V1 agents, without clobbering V2 held_prompt / active_question_id!
+priv fn DstAgent.emit_mid_turn_session_lost(mut a: DstAgent) -> Vec<str> fails { jsonrpc.Error } {
+    if a.v2 { return [] }
+    let .Some(held_id) = a.held_prompt.clone() else { return [] }
+    a.held_prompt = .None; a.active_question_id = .None; a.asking_kind = ""
+    [dst_rpc_err(held_id, -32002i32, "session lost mid-turn")?]
+}
+
+priv fn DstAgent.emit_withdraw_question(mut a: DstAgent) -> Vec<str> fails { jsonrpc.Error } {
+    let .Some(qid) = a.active_question_id.clone() else { return [] }
+    a.active_question_id = .None; a.asking_kind = ""
+    let enc_q = std.json.encode(qid)
+    [jsonrpc.encode_notification(jsonrpc.Notification.with_params_raw("$$/cancel_request", "{\"requestId\":$enc_q}")?)?]
+}
+
+priv struct DstProc {
+    priv id: viz.runtime.AcpProcId
+    priv target: viz.core.Target
+    priv harness: str
+    priv agent: DstAgent
+    priv stdin_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv stdout_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv stderr_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv write_stall_count: u64 = 0u64
+    priv closed: bool = false
+}
+
+priv fn DstProc.push_stdout_frames(mut p: DstProc, frames: [str]) {
+    for f in frames {
+        p.stdout_buf.push_str(f)
+        p.stdout_buf.push_byte('\n')
+    }
+}
+
+priv struct DstAcpInner {
+    priv next_id: u64 = 1u64
+    priv procs: Vec<DstProc> = []
+    priv chunked_io: bool = false
+    priv did_chunked_io: bool = false
+    priv force_resume_lost_next: bool = false
+    priv partial_config_next: bool = false
+    priv reverse_pair_next: bool = false
+    priv early_ended_next: bool = false
+    priv steer_mode_next: DstSteerMode = .Confirm
+    priv cancel_mode_next: DstCancelMode = .Succeed
+    priv mutant: DstMutant = .None
+    priv steer_wire_texts: Map<viz.core.Target, Vec<str>>
+    priv all_prompts_by_target: Map<viz.core.Target, Vec<(str, str)>>
+    priv did_delayed_steer_ack: bool = false
+    priv did_partial_config: bool = false
+}
+
+priv struct DstAcpState {
+    priv inner: std.sync.Shared<std.sync.Mutex<DstAcpInner>>
+}
+
+priv fn DstAcpState.new(mutant: DstMutant = .None) -> DstAcpState {
+    DstAcpState {
+        inner: std.sync.Shared.new_mutex(DstAcpInner {
+            mutant,
+            steer_wire_texts: Map.new(),
+            all_prompts_by_target: Map.new(),
+        }),
+    }
+}
+
+priv fn DstAcpState.release(move s: DstAcpState) {
+    let DstAcpState { inner } = move s
+    std.sync.Shared.release_mutex(move inner)
+}
+
+priv fn DstAcpState.consume_steer_frame_count(s: DstAcpState, target: viz.core.Target, text: str, has_attachments: bool = false) -> u64 {
+    s.inner.with_mutex { mut st =>
+        let .Some(list) = st.steer_wire_texts.remove(target) else { return 0u64 }
+        let kept: Vec<str> = []
+        let n: u64 = 0u64
+        for sent in list {
+            if sent == text || (has_attachments && sent.contains(text)) {
+                n += 1u64
+            } else {
+                kept.push(sent.clone())
+            }
+        }
+        if !kept.is_empty() { st.steer_wire_texts.insert(target, move kept) }
+        n
+    }
+}
+
+priv fn DstAcpState.steer_frame_count(s: DstAcpState, target: viz.core.Target, text: str, has_attachments: bool = false) -> u64 {
+    s.inner.with_mutex { st =>
+        let .Some(list) = st.steer_wire_texts.get_view(target) else { return 0u64 }
+        let n: u64 = 0u64
+        for sent in list {
+            if sent == text || (has_attachments && sent.contains(text)) {
+                n += 1u64
+            }
+        }
+        n
+    }
+}
+
+priv fn DstAcpState.last_prompt_for(s: DstAcpState, target: viz.core.Target) -> Option<(str, str)> {
+    s.inner.with_mutex { st =>
+        let .Some(list) = st.all_prompts_by_target.get_view(target) else { return .None }
+        if list.is_empty() { return .None }
+        .Some(list[list.len() - 1u64].clone())
+    }
+}
+
+/// Finds the exact first `"alpha"` wire prompt sent chronologically after the latest `"beta"`
+/// wire prompt containing `beta_prompt` on `target` (even if multiple `"alpha"` turns drained).
+priv fn DstAcpState.first_alpha_after_beta(s: DstAcpState, target: viz.core.Target, beta_prompt: str) -> Option<str> {
+    s.inner.with_mutex { st =>
+        let .Some(list) = st.all_prompts_by_target.get_view(target) else { return .None }
+        let last_beta_idx: Option<u64> = .None
+        for i in 0u64..list.len() {
+            if list[i].0 == "beta" && list[i].1.contains(beta_prompt) {
+                last_beta_idx = .Some(i)
+            }
+        }
+        let .Some(bidx) = last_beta_idx else { return .None }
+        for j in (bidx + 1u64)..list.len() {
+            if list[j].0 == "alpha" {
+                return .Some(list[j].1.clone())
+            }
+        }
+        .None
+    }
+}
+
+priv fn DstAcpState.heal_all(s: DstAcpState) {
+    s.inner.with_mutex { mut st =>
+        st.chunked_io = false
+        st.force_resume_lost_next = false
+        st.partial_config_next = false
+        st.reverse_pair_next = false
+        st.early_ended_next = false
+        st.steer_mode_next = .Confirm
+        st.cancel_mode_next = .Succeed
+        for p in mut st.procs {
+            p.write_stall_count = 0u64
+            p.agent.steer_mode = .Confirm
+            p.agent.cancel_mode = .Succeed
+            p.agent.force_resume_lost = false
+            p.agent.partial_config_reset = false
+            p.agent.early_ended_fault = false
+            p.agent.reverse_next_pair = false
+            if p.agent.delayed_steer.clone() is .Some((sid, _)) {
+                p.agent.delayed_steer = .None
+                if (try dst_rpc_ok(sid, "{\"outcome\":\"injected\"}")) is .Ok(frame) {
+                    p.push_stdout_frames([frame])
+                    st.did_delayed_steer_ack = true
+                }
+            }
+            if !p.agent.delayed_pair_frames.is_empty() {
+                let pf = std.mem.replace(mut p.agent.delayed_pair_frames, [])
+                p.push_stdout_frames(pf.view_of())
+            }
+            if !p.agent.deferred_frames.is_empty() {
+                let df = std.mem.replace(mut p.agent.deferred_frames, [])
+                p.push_stdout_frames(df.view_of())
+            }
+        }
+    }
+}
+
+priv fn DstAcpState.set_steer_mode(s: DstAcpState, target: viz.core.Target, mode: DstSteerMode) {
+    s.inner.with_mutex { mut st =>
+        st.steer_mode_next = mode
+        for p in mut st.procs {
+            if !p.closed && p.target == target { p.agent.steer_mode = mode }
+        }
+    }
+}
+
+priv fn DstAcpState.set_cancel_mode(s: DstAcpState, target: viz.core.Target, mode: DstCancelMode, reverse_pair: bool = false) {
+    s.inner.with_mutex { mut st =>
+        st.cancel_mode_next = mode
+        if reverse_pair { st.reverse_pair_next = true }
+        for p in mut st.procs {
+            if !p.closed && p.target == target {
+                p.agent.cancel_mode = mode
+                if reverse_pair { p.agent.reverse_next_pair = true }
+            }
+        }
+    }
+}
+
+priv fn DstAcpState.tick_delayed_steers(s: DstAcpState) {
+    s.inner.with_mutex { mut st =>
+        for p in mut st.procs {
+            if p.closed { continue }
+            if !p.agent.delayed_pair_frames.is_empty() {
+                let pf = std.mem.replace(mut p.agent.delayed_pair_frames, [])
+                p.push_stdout_frames(pf.view_of())
+            }
+            if p.agent.delayed_steer.clone() is .Some((sid, rem)) {
+                if rem <= 1u64 {
+                    p.agent.delayed_steer = .None
+                    if (try dst_rpc_ok(sid, "{\"outcome\":\"injected\"}")) is .Ok(frame) {
+                        p.push_stdout_frames([frame])
+                        st.did_delayed_steer_ack = true
+                    }
+                } else {
+                    p.agent.delayed_steer = .Some((sid, rem - 1u64))
+                }
+            }
+        }
+    }
+}
+
+priv fn DstAcpState.complete_all_held(s: DstAcpState, tag: str) -> u64 {
+    s.inner.with_mutex { mut st =>
+        let n: u64 = 0u64
+        for p in mut st.procs {
+            if p.closed { continue }
+            if p.agent.held_prompt.is_some() {
+                if (try p.agent.emit_complete_held(tag)) is .Ok(frames) && !frames.is_empty() {
+                    p.push_stdout_frames(frames.view_of())
+                    n += 1u64
+                }
+            }
+        }
+        n
+    }
+}
+
+priv fn dst_extract_prompt_text(line: str) -> Option<str> {
+    try {
+        std.json.Cursor.new(line).field("params")?.field("prompt")?.index(0)?.field("text")?.as_str()?
+    }
+}
+
+priv layer DstAcpTransport(state: DstAcpState): viz.runtime.AcpTransport {
+    fn spawn(spec: viz.runtime.AcpSpawnSpec) -> viz.runtime.AcpSpawned fails { std.sys.IoError } {
+        state.inner.with_mutex { mut st =>
+            let id = viz.runtime.AcpProcId { value: st.next_id }
+            st.next_id += 1u64
+            let is_v2 = spec.version == .V2
+            let ag = DstAgent.new(spec.harness_name, is_v2, !is_v2)
+            if st.force_resume_lost_next {
+                ag.force_resume_lost = true
+                st.force_resume_lost_next = false
+            }
+            if st.partial_config_next && is_v2 {
+                ag.partial_config_reset = true
+                st.partial_config_next = false
+                st.did_partial_config = true
+            }
+            if st.early_ended_next {
+                ag.early_ended_fault = true
+                st.early_ended_next = false
+            }
+            ag.steer_mode = st.steer_mode_next
+            ag.cancel_mode = st.cancel_mode_next
+            let proc = DstProc {
+                id,
+                target: spec.target,
+                harness: spec.harness_name.clone(),
+                agent: ag,
+                write_stall_count: if st.chunked_io { 1u64 } else { 0u64 },
+            }
+            proc.stderr_buf.push_str("dst-spawn:${spec.harness_name}\n")
+            st.procs.push(proc)
+            viz.runtime.AcpSpawned { proc: id, pid: id.value.to_u32() }
+        }
+    }
+
+    fn write_some(proc: viz.runtime.AcpProcId, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if bytes.is_empty() { return 0u64 }
+        state.inner.with_mutex { mut st =>
+            let found_idx: Option<u64> = .None
+            for i in 0u64..st.procs.len() {
+                if st.procs[i].id == proc && !st.procs[i].closed {
+                    found_idx = .Some(i)
+                    break
+                }
+            }
+            let .Some(idx) = found_idx else { fail std.sys.IoError { kind: .BrokenPipe, path: "" } }
+            if st.chunked_io && st.procs[idx].write_stall_count > 0u64 {
+                st.procs[idx].write_stall_count -= 1u64
+                st.did_chunked_io = true
+                fail std.sys.IoError { kind: .WouldBlock, path: "" }
+            }
+            let take_len = if st.chunked_io && bytes.len > 19u64 {
+                st.did_chunked_io = true
+                19u64
+            } else {
+                bytes.len
+            }
+            st.procs[idx].stdin_buf.push_bytes(bytes[0u64..take_len])
+            // Process every complete newline-delimited JSON-RPC frame in stdin_buf.
+            loop {
+                let raw = st.procs[idx].stdin_buf.view_of()
+                let nl_pos: Option<u64> = .None
+                for j in 0u64..raw.len {
+                    if raw[j] == '\n' { nl_pos = .Some(j); break }
+                }
+                let .Some(pos) = nl_pos else { break }
+                let line = (try std.text.from_utf8_slice(raw[0u64..pos])).ok() ?? ""
+                st.procs[idx].stdin_buf.consume(pos + 1u64)
+                if line.is_empty() { continue }
+                // Apply latest fault modes before dispatching side RPCs so chaos controls take effect immediately.
+                let is_steer = line.contains("\"_session/steering\"")
+                let is_cancel = line.contains("\"tool_call/cancel\"") || line.contains("\"terminal/cancel\"")
+                let is_prompt = line.contains("\"session/prompt\"")
+                if is_steer {
+                    st.procs[idx].agent.steer_mode = st.steer_mode_next
+                    if dst_extract_prompt_text(line) is .Some(stext) {
+                        let tgt = st.procs[idx].target
+                        let list = st.steer_wire_texts.remove(tgt) ?? []
+                        list.push(stext.clone())
+                        if st.mutant == .DuplicateSteerFrame { list.push(stext) }
+                        st.steer_wire_texts.insert(tgt, move list)
+                    }
+                }
+                if is_cancel {
+                    st.procs[idx].agent.cancel_mode = st.cancel_mode_next
+                    if st.reverse_pair_next {
+                        st.procs[idx].agent.reverse_next_pair = true
+                        st.reverse_pair_next = false
+                    }
+                }
+                if is_prompt {
+                    if st.early_ended_next {
+                        st.procs[idx].agent.early_ended_fault = true
+                        st.early_ended_next = false
+                    }
+                    if dst_extract_prompt_text(line) is .Some(ptext) {
+                        let tgt = st.procs[idx].target
+                        let hname = st.procs[idx].harness.clone()
+                        let hist = st.all_prompts_by_target.remove(tgt) ?? []
+                        hist.push((hname, ptext))
+                        st.all_prompts_by_target.insert(tgt, move hist)
+                    }
+                }
+                let replies_opt: Option<Vec<str>> = try st.procs[idx].agent.handle_frame(line)
+                if replies_opt is .Some(replies) {
+                    st.procs[idx].push_stdout_frames(replies.view_of())
+                }
+            }
+            take_len
+        }
+    }
+
+    fn read_stdout(proc: viz.runtime.AcpProcId, mut out: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        state.inner.with_mutex { mut st =>
+            let found_idx: Option<u64> = .None
+            for i in 0u64..st.procs.len() {
+                if st.procs[i].id == proc {
+                    found_idx = .Some(i)
+                    break
+                }
+            }
+            let .Some(idx) = found_idx else { return 0u64 }
+            if st.procs[idx].closed { return 0u64 }
+            let avail = st.procs[idx].stdout_buf.len()
+            if avail == 0u64 {
+                fail std.sys.IoError { kind: .WouldBlock, path: "" }
+            }
+            let n = if st.chunked_io && avail > 23u64 {
+                st.did_chunked_io = true
+                23u64
+            } else {
+                avail
+            }
+            let slice = st.procs[idx].stdout_buf.view_of()[0u64..n].to_vec()
+            st.procs[idx].stdout_buf.consume(n)
+            out.push_bytes(slice.view_of())
+            n
+        }
+    }
+
+    fn read_stderr(proc: viz.runtime.AcpProcId, mut out: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        state.inner.with_mutex { mut st =>
+            for i in 0u64..st.procs.len() {
+                if st.procs[i].id == proc {
+                    if st.procs[i].closed { return 0u64 }
+                    let avail = st.procs[i].stderr_buf.len()
+                    if avail == 0u64 {
+                        fail std.sys.IoError { kind: .WouldBlock, path: "" }
+                    }
+                    let slice = st.procs[i].stderr_buf.view_of().to_vec()
+                    st.procs[i].stderr_buf.clear()
+                    out.push_bytes(slice.view_of())
+                    return avail
+                }
+            }
+            0u64
+        }
+    }
+
+    fn exit_status(proc: viz.runtime.AcpProcId) -> Option<std.sys.Exit> {
+        state.inner.with_mutex { st =>
+            for p in st.procs {
+                if p.id == proc && p.closed { return .Some(.Code { code: 0u8 }) }
+            }
+            .None
+        }
+    }
+
+    fn close(proc: viz.runtime.AcpProcId) {
+        state.inner.with_mutex { mut st =>
+            for i in 0u64..st.procs.len() {
+                if st.procs[i].id == proc {
+                    st.procs[i].closed = true
+                    let _ = try st.procs.swap_remove(i)
+                    return
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Real Production Runtime Driver (ZERO mirrored Runtime.drive / Runtime.dispatch!)
+// ============================================================================
+
+priv linear struct DstRuntimeDriver {
+    priv pool: viz.runtime.AcpPool
+    priv ops: viz.runtime.ServerOps
+    priv next_session_gen: u64 = 1u64
+    priv last_expired: Vec<viz.core.Target> = []
+    priv last_fired_timers: Vec<(viz.core.Target, viz.core.TimerId)> = []
+    priv last_woken_targets: Vec<viz.core.Target> = []
+    priv saw_concurrent_tool_term: bool = false
+    priv saw_concurrent_v1_config_steer: bool = false
+    priv saw_v1_config_done: bool = false
+    priv saw_wedged_idle_retired: bool = false
+    priv tick_probe_err: Option<DstErr> = .None
+    priv mutant: DstMutant = .None
+}
+
+priv fn dst_verify_tick_probe(
+    mut rt: viz.runtime.Runtime,
+    wall_now: viz.core.Timestamp,
+    probe: viz.runtime.TickProbe,
+) -> Option<DstErr> needs { sql.Db } {
+    let now_val = wall_now.value
+    let actual_due_timer = (try sql"SELECT EXISTS(SELECT 1 FROM timers tm JOIN threads t ON t.id = tm.thread_id WHERE tm.next_due <= $now_val AND NOT (tm.kind = 'once' AND t.halted = 1))".scalar<u64>()).ok() ?? 99u64
+    if (probe.has_due_timer != 0u64) != (actual_due_timer != 0u64) {
+        return .Some(DstErr { kind: "tick_probe_mismatch", detail: "tick_probe.has_due_timer=${probe.has_due_timer} != sql=$actual_due_timer" })
+    }
+    let actual_wakeup = (try sql"SELECT EXISTS(SELECT 1 FROM pending_wakeups pw JOIN threads t ON t.id = pw.subscriber_thread WHERE t.archived = 0 AND t.paused = 0 AND t.halted = 0)".scalar<u64>()).ok() ?? 99u64
+    if (probe.has_wakeup != 0u64) != (actual_wakeup != 0u64) {
+        return .Some(DstErr { kind: "tick_probe_mismatch", detail: "tick_probe.has_wakeup=${probe.has_wakeup} != sql=$actual_wakeup" })
+    }
+    let ready_q: Option<Vec<(viz.core.Target, viz.core.QueueId)>> = try { rt.with_store { s => s.ready_queued_work()? } }
+    let .Some(rq) = ready_q else { return .Some(DstErr { kind: "tick_probe_sql", detail: "ready_queued_work failed" }) }
+    if (probe.has_waiting_queue != 0u64) != !rq.is_empty() {
+        return .Some(DstErr { kind: "tick_probe_mismatch", detail: "tick_probe.has_waiting_queue=${probe.has_waiting_queue} != !ready_queued_work.is_empty()" })
+    }
+    let ready_t = (try rt.ready_unattempted_turns()).ok()
+    let .Some(rt_list) = ready_t else { return .Some(DstErr { kind: "tick_probe_sql", detail: "ready_unattempted_turns failed" }) }
+    if (probe.has_unattempted_turn != 0u64) != !rt_list.is_empty() {
+        return .Some(DstErr { kind: "tick_probe_mismatch", detail: "tick_probe.has_unattempted_turn=${probe.has_unattempted_turn} != !ready_unattempted_turns.is_empty()" })
+    }
+    .None
+}
+
+priv fn dst_run_production_tick(
+    mut drv: DstRuntimeDriver,
+    mut rt: viz.runtime.Runtime,
+    acp_state: DstAcpState,
+) needs { viz.runtime.AcpTransport, sql.Db, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { viz.runtime.Error } {
+    let now = std.sys.Clock.now()
+    let wall_now = dst_wall_ts()
+
+    acp_state.tick_delayed_steers()
+
+    // Check pre-drive idle wedged RPC candidates so we can observe verified timeout retirement.
+    let wedged_candidates: Vec<viz.core.Target> = []
+    for i in 0u64..drv.pool.len() {
+        let rv = drv.pool.runner_view(i)
+        if rv.core.active.is_none() && !rv.core.pending_rpcs.is_empty() {
+            wedged_candidates.push(rv.core.target)
+        }
+    }
+
+    // 1. Production AcpPool idle eviction
+    let expired = rt.evict_idle(mut drv.pool, now, mut drv.ops, wall_now)?
+    for tgt in expired { drv.last_expired.push(tgt) }
+
+    // 2. Production wiped runner eviction
+    let _ = rt.evict_wiped(mut drv.pool, mut drv.ops, wall_now)?
+
+    // 3. Production Runtime.drive
+    if !drv.pool.is_empty() {
+        let _ = rt.drive(mut drv.pool, now, wall_now, mut drv.ops)?
+    }
+
+    // Observe verified post-drive concurrent RPC pairs and wedged idle retirement.
+    for tgt in wedged_candidates {
+        if drv.pool.find_index(tgt).is_none() {
+            drv.saw_wedged_idle_retired = true
+        }
+    }
+    for i in 0u64..drv.pool.len() {
+        let rv = drv.pool.runner_view(i)
+        let has_tool = false
+        let has_term = false
+        let has_cfg = false
+        let has_steer = false
+        for req_id in rv.core.pending_rpcs.keys_view() {
+            if rv.core.pending_rpcs.get_view(req_id) is .Some(rpc) {
+                match rpc {
+                    .CancelTask { kind: .Tool, .. } => has_tool = true
+                    .CancelTask { kind: .Terminal, .. } => has_term = true
+                    .Config => has_cfg = true
+                    .Steer { .. } => has_steer = true
+                }
+            }
+        }
+        if has_tool && has_term { drv.saw_concurrent_tool_term = true }
+        if rv.core.version == .V1 && has_cfg { drv.saw_v1_config_done = true }
+        if rv.core.version == .V1 && has_steer && drv.saw_v1_config_done { drv.saw_concurrent_v1_config_steer = true }
+    }
+
+    // 4. Production Runtime.tick_probe + oracle verification on EVERY step
+    let probe = rt.tick_probe(wall_now)?
+    let checked_probe = if drv.mutant == .MismatchTickProbe {
+        viz.runtime.TickProbe {
+            has_due_timer: probe.has_due_timer,
+            has_wakeup: probe.has_wakeup,
+            has_waiting_queue: if probe.has_waiting_queue == 0u64 { 1u64 } else { 0u64 },
+            has_unattempted_turn: probe.has_unattempted_turn,
+        }
+    } else {
+        probe
+    }
+    if dst_verify_tick_probe(mut rt, wall_now, checked_probe) is .Some(perr) {
+        drv.tick_probe_err = .Some(perr)
+        return
+    }
+    if probe.has_due_timer != 0u64 {
+        for pair in rt.tick_timers(wall_now, now)? { drv.last_fired_timers.push(pair) }
+    }
+    if probe.has_wakeup != 0u64 {
+        for tgt in rt.drain_wakeups(wall_now)? { drv.last_woken_targets.push(tgt) }
+    }
+    if probe.has_waiting_queue != 0u64 {
+        let _ = rt.promote_ready_queued(wall_now)?
+    }
+    if probe.has_unattempted_turn != 0u64 || probe.has_due_timer != 0u64 || probe.has_wakeup != 0u64 || probe.has_waiting_queue != 0u64 {
+        if rt.pending_count()? > 0u64 {
+            let _ = rt.dispatch(mut drv.pool, wall_now, mut drv.next_session_gen, mut drv.ops)?
+        }
+    }
+}
+
+priv layer DstTickHook(
+    drv: std.sync.Shared<std.sync.Mutex<DstRuntimeDriver>>,
+    acp_state: DstAcpState,
+): viz.runtime.Hook needs { viz.runtime.AcpTransport, sql.Db, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    fn run(mut rt: viz.runtime.Runtime) fails { viz.runtime.Error, sql.Error } {
+        drv.with_mutex { mut d => dst_run_production_tick(mut d, mut rt, acp_state)? }
+    }
+}
+
+priv layer DstRecoverHook: viz.runtime.Hook needs { sql.Db, std.sys.Clock } {
+    fn run(mut rt: viz.runtime.Runtime) fails { viz.runtime.Error, sql.Error } {
+        rt.recover(dst_wall_ts())?
+    }
+}
+
+priv layer DstOverflowHook(target: viz.core.Target): viz.runtime.Hook needs { sql.Db, std.sys.Clock } {
+    fn run(mut rt: viz.runtime.Runtime) fails { viz.runtime.Error, sql.Error } {
+        let now = dst_wall_ts()
+        rt.with_store { mut s =>
+            for k in 0u64..(viz.core.DELTA_RING_CAPACITY + 4u64) {
+                s.record_notice(viz.core.NoticeEntry { target, severity: .Output, title: "ov-$k", created_at: now })?
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Real VizExchange SSE Lifecycle (`handle` + `on_send` + `on_close`) & World
+// ============================================================================
+
+priv fn dst_build_get_request(
+    router: http.Router,
+    path_and_query: str,
+    conn: http.ConnId,
+    req_id: u64,
+    now_ns: u64,
+) -> (http.Request, http.RequestMeta) fails { http.Rejected } {
+    let raw_str = "GET $path_and_query HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n\r\n"
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(raw_str)
+    let head = http.parse_head(rx.view_of(), rx.len())?
+    let req = http.Request.from_wire(http.WireRequest {
+        head,
+        body: std.bytes.Span { off: 0u32, len: 0u32 },
+        trailers: std.bytes.Span { off: 0u32, len: 0u32 },
+    }, move rx)
+    let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0u32, len: 0u32 }; 16]
+    let toff = req.head.target.off.to_u64()
+    let tlen = req.head.target.len.to_u64()
+    let target_bytes = req.rx.view_of()[toff..(toff + tlen)]
+    let tm = router.match_target_bytes(.Get, target_bytes, mut spans)
+    match tm {
+        .Found { policy, .. } => {
+            req.route_id = if policy.route_kind == .Sse { viz.runtime.ROUTE_EVENTS } else { 0u32 }
+            req.match_status = 200u16
+        }
+        .WrongMethod { .. } => {
+            req.match_status = 405u16
+        }
+        .NotFound | .OptionsStar { .. } | .BadTarget => {
+            req.match_status = 404u16
+        }
+    }
+    let meta = http.RequestMeta.from_request(req, conn, req_id, now_ns, .Discard)
+    (move req, meta)
+}
+
+/// Opens a live SSE connection through the REAL production `VizExchange.handle` + `VizExchange.on_send`.
+priv fn dst_open_sse(
+    router: http.Router,
+    conn: http.ConnId,
+    since: Option<viz.core.SyncSeq>,
+    incarnation: Option<viz.core.EventIncarnation>,
+    req_id: u64,
+    now_ns: u64,
+) -> Result<u16, DstErr> needs { http.Exchange } {
+    let path = match (since, incarnation) {
+        (.Some(seq), .Some(inc)) => "/v1/events?since=${seq.value}&incarnation=${inc.value}"
+        (.Some(seq), .None) => "/v1/events?since=${seq.value}"
+        (.None, .Some(inc)) => "/v1/events?incarnation=${inc.value}"
+        (.None, .None) => "/v1/events"
+    }
+    let .Ok((req, meta)) = try dst_build_get_request(router, path, conn, req_id, now_ns) else {
+        return .Err(DstErr { kind: "sse_req_parse", detail: "failed to parse GET $path" })
+    }
+    match http.Exchange.handle(meta, mut req, .Empty) {
+        .Sse { head, .. } => {
+            http.Exchange.on_send(meta, mut head)
+            .Ok(head.status)
+        }
+        .Reply(resp) => .Ok(resp.status)
+        _ => .Err(DstErr { kind: "sse_bad_outcome", detail: "unexpected Outcome for GET $path" })
+    }
+}
+
+/// Closes a live SSE connection through the REAL production `VizExchange.on_close`.
+priv fn dst_close_sse(router: http.Router, conn: http.ConnId, now_ns: u64) needs { http.Exchange } {
+    if (try dst_build_get_request(router, "/v1/events", conn, 999_999u64, now_ns)) is .Ok((_, meta)) {
+        http.Exchange.on_close(meta, .PeerClosed)
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct DstTaskKey {
+    priv target: viz.core.Target
+    priv kind_tag: u8
+    priv id_hash: u64
+    priv session_gen: viz.core.SessionGen
+}
+
+priv fn dst_make_task_key(t: view viz.core.BackgroundTask) -> DstTaskKey {
+    let raw_id: str = t.id.value
+    DstTaskKey {
+        target: t.target,
+        kind_tag: if t.kind == .Tool { 1u8 } else { 2u8 },
+        id_hash: std.bytes.load_u64_be(std.hash.blake3(raw_id), 0u64),
+        session_gen: t.session_gen,
+    }
+}
+
+priv struct DstWatchTracker {
+    priv id: viz.core.SubscriptionId
+    priv mode: viz.core.WatchMode
+    priv targets: Vec<viz.core.Target>
+    priv fired_count: u64 = 0u64
+}
+
+priv struct DstTrackedSteer {
+    priv target: viz.core.Target
+    priv prompt: str
+    priv attachments: Vec<viz.core.AttachmentSlot>
+    priv turn_rev: u64
+    priv expect_acp_wire: bool
+}
+
+priv struct DstWorld {
+    priv c_live: viz.core.client.Client
+    priv c_flaky: viz.core.client.Client
+    priv flaky_disconnected: bool = false
+    priv flaky_hard_disconnected: bool = false
+    priv flaky_gap_injected: bool = false
+    priv next_sse_req_id: u64 = 1u64
+    priv threads: Vec<viz.core.Target> = []
+    priv projects: Vec<viz.core.Project> = []
+    priv bots: Vec<viz.core.Target> = []
+    priv blobs: Vec<(viz.core.BlobRef, Vec<u8>)> = []
+    priv terminal_tasks: Map<DstTaskKey, viz.core.TaskStatus>
+    priv tracked_steers: Map<viz.core.QueueId, DstTrackedSteer>
+    priv pending_steer_checks: Vec<(viz.core.Target, viz.core.QueueId, viz.core.SteeringOutcome, str)> = []
+    priv paused_threads: Set<viz.core.Thread>
+    priv resumed_just_now: Set<viz.core.Thread>
+    priv watches: Vec<DstWatchTracker> = []
+    priv recorded_cmds: Vec<(viz.core.Command, viz.core.Reply)> = []
+    priv completed_turn_ops: Set<viz.core.Operation>
+    priv thread_wipe_gens: Map<viz.core.Target, viz.core.WipeGeneration>
+    priv last_beta_prompt: Map<viz.core.Thread, (u64, str)>
+    priv checked_aba_threads: Set<viz.core.Thread>
+    priv expected_slash_bot: Option<viz.core.Target> = .None
+    priv expected_posix_bot: Option<viz.core.Target> = .None
+    priv prev_rev: u64 = 0u64
+    priv prev_seq: u64 = 0u64
+    priv hits: Set<str>
+    priv acp_v1_turns: u64 = 0u64
+    priv acp_v2_turns: u64 = 0u64
+    priv mutant: DstMutant = .None
+    priv dropped_live_once: bool = false
+}
+
+priv fn DstWorld.new(boot_id: u64 = 1u64, mutant: DstMutant = .None) -> DstWorld {
+    let base_sid = boot_id * 100u64
+    DstWorld {
+        c_live: viz.core.client.Client.new(viz.core.SessionId { value: base_sid + 1u64 }, DST_MACHINE),
+        c_flaky: viz.core.client.Client.new(viz.core.SessionId { value: base_sid + 2u64 }, DST_MACHINE),
+        terminal_tasks: Map.new(),
+        tracked_steers: Map.new(),
+        paused_threads: Set.new(),
+        resumed_just_now: Set.new(),
+        completed_turn_ops: Set.new(),
+        thread_wipe_gens: Map.new(),
+        last_beta_prompt: Map.new(),
+        checked_aba_threads: Set.new(),
+        hits: Set.new(),
+        mutant,
+    }
+}
+
+priv fn dst_http_snapshot(srv: http.TestServer) -> Result<viz.core.Snapshot, DstErr> needs { http.Exchange } {
+    let res = srv.get("/v1/snapshot")
+    if res.status != 200u16 { return .Err(DstErr { kind: "http_snapshot_status", detail: "GET /v1/snapshot -> ${res.status}" }) }
+    let snap_opt: Option<viz.core.Snapshot> = try res.json<viz.core.Snapshot>()
+    match snap_opt { .Some(s) => .Ok(s), .None => .Err(DstErr { kind: "http_snapshot_decode", detail: "invalid snapshot JSON" }) }
+}
+
+priv fn dst_frame_to_event(f: http.SseFrame) -> http.SseEvent {
+    http.SseEvent { event: f.event.clone(), data: f.data.clone(), id: f.id.clone(), retry: .None }
+}
+
+/// Drains `SseHub` and feeds frames through the shared production `viz.runtime.apply_sse_frame`!
+/// Returns `(flaky_needed_resync, flaky_saw_server_resync)`.
+priv fn dst_drain_sse(
+    mut w: DstWorld,
+    srv: http.TestServer,
+    drop_flaky: bool,
+) -> Result<(bool, bool), DstErr> needs { http.SseHub, http.Exchange } {
+    let flaky_needs_resync = false
+    let flaky_server_resync = false
+    for del in http.SseHub.drain_pending() {
+        let is_resync_frame = del.frame.event == "resync"
+        let is_delta_frame = del.frame.event == "delta"
+        let raw_data = del.frame.data.clone()
+        if del.conn == DST_LIVE_CONN {
+            if w.mutant == .DropLiveDelta && is_delta_frame && !w.dropped_live_once && w.c_live.snapshot().sync_seq.value >= 2u64 {
+                w.dropped_live_once = true
+                continue
+            }
+            if is_delta_frame {
+                if (try std.json.decode<viz.core.Delta>(raw_data)) is .Ok(delta) {
+                    if delta is .SteeringResolved { target, id, outcome, note } {
+                        w.pending_steer_checks.push((target, id, outcome, note))
+                    }
+                }
+            }
+            let step = match (try viz.runtime.apply_sse_frame(mut w.c_live, dst_frame_to_event(del.frame))) {
+                .Ok(st) => st
+                .Err(err) => return .Err(DstErr { kind: "live_sse_apply_err", detail: "apply_sse_frame(c_live) failed: ${std.text.show(err)}" })
+            }
+            if step == .NeedsResync {
+                if is_resync_frame {
+                    w.c_live.observe(dst_http_snapshot(srv)?)
+                } else {
+                    // Leave c_live invalidated so unconditional Invariant 1 immediately catches unexpected drift/gap!
+                }
+            }
+        } else if del.conn == DST_FLAKY_CONN && !w.flaky_disconnected {
+            if drop_flaky && is_delta_frame {
+                w.flaky_gap_injected = true
+                continue
+            }
+            if is_resync_frame { flaky_server_resync = true }
+            let step = match (try viz.runtime.apply_sse_frame(mut w.c_flaky, dst_frame_to_event(del.frame))) {
+                .Ok(st) => st
+                .Err(err) => return .Err(DstErr { kind: "flaky_sse_apply_err", detail: "apply_sse_frame(c_flaky) failed: ${std.text.show(err)}" })
+            }
+            if step == .NeedsResync {
+                flaky_needs_resync = true
+            }
+        }
+    }
+    .Ok((flaky_needs_resync, flaky_server_resync))
+}
+
+priv fn dst_resync_flaky(
+    mut w: DstWorld,
+    srv: http.TestServer,
+    router: http.Router,
+    force_stale_incarnation: bool = false,
+) -> Result<(), DstErr> needs { http.Exchange, http.SseHub, std.sys.Clock } {
+    let was_disconnected = w.flaky_disconnected
+    let was_hard_disconnected = w.flaky_hard_disconnected
+    let had_gap = w.flaky_gap_injected
+    if w.flaky_disconnected {
+        if w.flaky_hard_disconnected {
+            w.c_flaky.reconnect()
+        }
+        w.flaky_disconnected = false
+        w.flaky_hard_disconnected = false
+    } else {
+        dst_close_sse(router, DST_FLAKY_CONN, std.sys.Clock.now())
+    }
+    let cursor = w.c_flaky.snapshot().sync_seq
+    let inc = if force_stale_incarnation {
+        viz.core.EventIncarnation.from_random_u64(w.c_flaky.snapshot().incarnation.value + 999u64)
+    } else {
+        w.c_flaky.snapshot().incarnation
+    }
+    w.next_sse_req_id += 1u64
+    let status = dst_open_sse(router, DST_FLAKY_CONN, .Some(cursor), .Some(inc), w.next_sse_req_id, std.sys.Clock.now())?
+    if status != 200u16 {
+        return .Err(DstErr { kind: "http_events_status", detail: "GET /v1/events -> $status" })
+    }
+    let (needed_resync, saw_server_resync) = dst_drain_sse(mut w, srv, false)?
+    let live_seq = w.c_live.snapshot().sync_seq
+    if needed_resync || w.c_flaky.needs_snapshot() {
+        // Fallback to /v1/snapshot ONLY when server emitted resync, incarnation differed, gap was injected, or hard Client.disconnect() occurred!
+        if !saw_server_resync && !force_stale_incarnation && !had_gap && !was_hard_disconnected {
+            return .Err(DstErr { kind: "unexpected_flaky_resync", detail: "c_flaky fell back to snapshot without server resync or gap" })
+        }
+        w.c_flaky.observe(dst_http_snapshot(srv)?)
+        w.flaky_gap_injected = false
+        if force_stale_incarnation && saw_server_resync {
+            let _ = w.hits.insert("flaky_incarnation_resync")
+        } else if had_gap {
+            let _ = w.hits.insert("flaky_gap_resync")
+        } else if saw_server_resync {
+            let _ = w.hits.insert("flaky_ring_overflow")
+        }
+        if was_disconnected { let _ = w.hits.insert("flaky_disconnect_resync") }
+    } else {
+        w.flaky_gap_injected = false
+        if was_disconnected { let _ = w.hits.insert("flaky_disconnect_resync") }
+        if live_seq > cursor && w.c_flaky.snapshot().sync_seq == live_seq {
+            let _ = w.hits.insert("flaky_incremental_replay_no_snapshot")
+        }
+    }
+    .Ok(())
+}
+
+priv fn dst_http_submit(
+    mut w: DstWorld,
+    srv: http.TestServer,
+    cmd: viz.core.Command,
+    check_retry: bool,
+    check_conflict: bool,
+    drop_flaky: bool,
+) -> Result<viz.core.Reply, DstErr> needs { http.Exchange, http.SseHub } {
+    let res = srv.post_json("/v1/commands", cmd.clone())
+    if res.status != 200u16 { return .Err(DstErr { kind: "http_cmd_status", detail: "POST /v1/commands -> ${res.status}" }) }
+    let reply_opt: Option<viz.core.Reply> = try res.json<viz.core.Reply>()
+    let .Some(reply) = reply_opt else { return .Err(DstErr { kind: "http_cmd_decode", detail: "invalid reply JSON" }) }
+    let _ = dst_drain_sse(mut w, srv, drop_flaky)?
+    if check_retry {
+        let dup_res = srv.post_json("/v1/commands", cmd.clone())
+        let dup_opt: Option<viz.core.Reply> = try dup_res.json<viz.core.Reply>()
+        let .Some(dup) = dup_opt else { return .Err(DstErr { kind: "http_retry_decode", detail: "retry decode failed" }) }
+        if w.mutant == .CorruptReceiptReply {
+            dup.halted.push(viz.core.HaltedGroup {
+                target: viz.core.Target { project: .None, thread: viz.core.Thread { value: 999u64 } },
+                items: [],
+            })
+        }
+        if dup_res.status != 200u16 || !dst_same_semantic_reply(dup, reply) {
+            return .Err(DstErr { kind: "idempotent_retry_mismatch", detail: "idempotent retry semantic Reply diverged" })
+        }
+        if !http.SseHub.drain_pending().is_empty() {
+            return .Err(DstErr { kind: "idempotent_retry_emitted_sse", detail: "idempotent retry emitted SSE frames" })
+        }
+        let _ = w.hits.insert("idempotent_retry_ok")
+    }
+    if check_conflict {
+        let conflicting = viz.core.Command { id: cmd.id, machine: cmd.machine, intent: .StartThread { title: "conflict-${cmd.id.sequence}" } }
+        if conflicting.hash() != cmd.hash() {
+            let cres = srv.post_json("/v1/commands", conflicting)
+            let crep_opt: Option<viz.core.Reply> = try cres.json<viz.core.Reply>()
+            if cres.status != 200u16 || crep_opt.map({ move r => r.result }) != .Some(.Refused(.OperationConflict)) {
+                return .Err(DstErr { kind: "conflict_not_refused", detail: "conflicting op hash not refused" })
+            }
+            let _ = http.SseHub.drain_pending()
+            let _ = w.hits.insert("operation_conflict")
+        }
+    }
+    if w.recorded_cmds.len() < 16u64 { w.recorded_cmds.push((cmd.clone(), reply.clone())) }
+    .Ok(reply)
+}
+
+priv fn dst_issue(
+    mut w: DstWorld,
+    srv: http.TestServer,
+    move intent: viz.core.Intent,
+    check_retry: bool = false,
+    check_conflict: bool = false,
+    drop_flaky: bool = false,
+) -> Result<viz.core.Reply, DstErr> needs { http.Exchange, http.SseHub } {
+    let cmd = w.c_live.issue(move intent)
+    let rep = dst_http_submit(mut w, srv, cmd, check_retry, check_conflict, drop_flaky)?
+    w.c_live.receive(rep.clone())
+    // Record steering metadata whenever a command enters .Steering(qid) so we can verify exact wire count + indexed entry!
+    if rep.disposition is .Some(.Steering(qid)) {
+        let snap = w.c_live.snapshot()
+        for qi in snap.queue {
+            if qi.id == qid {
+                let turn_rev: u64 = for tr in snap.turns {
+                    if tr.target == qi.target && (tr.status is .Accepted | .Running | .Stopping) {
+                        break tr.revision.value
+                    }
+                } else {
+                    0u64
+                }
+                let is_beta = snap.catalog.threads.any({ c => c.target == qi.target && match c.active_selection { .Some(s) => dst_is_beta_sel(s), .None => false } })
+                w.tracked_steers.insert(qid, DstTrackedSteer {
+                    target: qi.target,
+                    prompt: qi.prompt.clone(),
+                    attachments: qi.attachments.clone(),
+                    turn_rev,
+                    expect_acp_wire: is_beta,
+                })
+                break
+            }
+        }
+    }
+    .Ok(rep)
+}
+
+priv fn dst_is_beta_sel(sel: viz.core.AgentSelection) -> bool {
+    match sel.harness { .Some(h) => h.value == "beta", .None => false }
+}
+
+priv fn dst_step_production_and_publish(
+    state: viz.runtime.VizServerState,
+    drv: std.sync.Shared<std.sync.Mutex<DstRuntimeDriver>>,
+    acp_state: DstAcpState,
+    mut w: DstWorld,
+    srv: http.TestServer,
+    drop_flaky: bool,
+) -> Result<(), DstErr> needs { viz.runtime.AcpTransport, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Env, std.Log, http.SseHub, http.Exchange } {
+    let run_res: Option<()> = try { provide { DstTickHook(drv, acp_state) } { state.run_hook()? } }
+    if run_res.is_none() { return .Err(DstErr { kind: "runtime_tick_failed", detail: "production Runtime tick failed" }) }
+    let probe_err = drv.with_mutex { mut d => std.mem.replace(mut d.tick_probe_err, .None) }
+    if probe_err is .Some(err) { return .Err(err) }
+    viz.runtime.publish_pending_events(state)
+    let _ = dst_drain_sse(mut w, srv, drop_flaky)?
+    .Ok(())
+}
+
+// ============================================================================
+// Universal End-to-End Invariants (Zero Self-Disabling Guards!)
+// ============================================================================
+
+priv fn dst_check_invariants(
+    mut w: DstWorld,
+    srv: http.TestServer,
+    drv: std.sync.Shared<std.sync.Mutex<DstRuntimeDriver>>,
+    acp_state: DstAcpState,
+) -> Option<DstErr> needs { http.Exchange, sql.Db } {
+    let snap = match dst_http_snapshot(srv) { .Ok(s) => s, .Err(e) => return .Some(e) }
+    if snap.revision.value < w.prev_rev { return .Some(DstErr { kind: "rev_regressed", detail: "revision regressed" }) }
+    if snap.sync_seq.value < w.prev_seq { return .Some(DstErr { kind: "seq_regressed", detail: "sync_seq regressed" }) }
+    w.prev_rev = snap.revision.value
+    w.prev_seq = snap.sync_seq.value
+
+    // Invariant 1 (UNCONDITIONAL!): c_live MUST match server snapshot after SSE drain — zero self-disabling guard!
+    if w.c_live.needs_snapshot() || w.c_live.snapshot().sync_seq != snap.sync_seq || w.c_live.snapshot() != snap {
+        return .Some(DstErr {
+            kind: "c_live_drift",
+            detail: "c_live diverged (needs_snap=${w.c_live.needs_snapshot()} live_seq=${w.c_live.snapshot().sync_seq.value} srv_seq=${snap.sync_seq.value})",
+        })
+    }
+    if !w.flaky_disconnected && !w.flaky_gap_injected {
+        if w.c_flaky.needs_snapshot() || w.c_flaky.snapshot().sync_seq != snap.sync_seq || w.c_flaky.snapshot() != snap {
+            return .Some(DstErr {
+                kind: "c_flaky_drift",
+                detail: "c_flaky diverged while connected (needs_snap=${w.c_flaky.needs_snapshot()} flaky_seq=${w.c_flaky.snapshot().sync_seq.value} srv_seq=${snap.sync_seq.value})",
+            })
+        }
+    }
+
+    // Invariant 3: Queue/Halt law `!(idle && halted && has_waiting)` + single live turn per thread + no resurrection
+    let live_threads = Set.new<viz.core.Thread>()
+    for t in snap.turns {
+        if t.status is .Accepted | .Running | .Stopping {
+            if !live_threads.insert(t.target.thread) { return .Some(DstErr { kind: "multi_live_turn", detail: "multiple live turns" }) }
+            if w.completed_turn_ops.contains(t.id) { return .Some(DstErr { kind: "resurrected_completed_turn", detail: "completed turn resurrected" }) }
+        } else if t.status == .Completed {
+            let newly_completed = w.completed_turn_ops.insert(t.id)
+            if t.output.contains("complete(") {
+                let _ = w.hits.insert("complete_agent_message_no_chunks")
+            }
+            let last_harness: Option<str> = match acp_state.last_prompt_for(t.target) {
+                .Some((h, _)) => .Some(h)
+                .None => .None
+            }
+            for conv in snap.catalog.threads {
+                if conv.target == t.target {
+                    let is_beta = match last_harness {
+                        .Some(h) => h == "beta"
+                        .None => dst_is_beta_sel(conv.next_selection)
+                    }
+                    if newly_completed {
+                        if is_beta { w.acp_v1_turns += 1u64 } else { w.acp_v2_turns += 1u64 }
+                        if last_harness == .Some("beta") && !t.prompt.is_empty() && t.revision.value > 0u64 {
+                            w.last_beta_prompt.insert(t.target.thread, (t.revision.value, t.prompt.clone()))
+                        }
+                    }
+                    break
+                }
+            }
+        }
+    }
+    for conv in snap.catalog.threads {
+        if !live_threads.contains(conv.target.thread) && conv.halted && snap.queue.any({ q => q.target == conv.target && q.state == .Waiting }) {
+            return .Some(DstErr { kind: "queue_halt_law", detail: "thread ${conv.target.thread.value} violated !(idle && halted && has_waiting)" })
+        }
+    }
+
+    // Invariant 4: Exact steering truthfulness + exact 1 outbound ACP frame + exact indexed history entry!
+    for (st_target, st_qid, st_outcome, st_note) in std.mem.replace(mut w.pending_steer_checks, []) {
+        let q_row: Option<viz.core.QueueItem> = for qi in snap.queue { if qi.target == st_target && qi.id == st_qid { break .Some(qi.clone()) } } else { .None }
+        let tracked = w.tracked_steers.remove(st_qid)
+        if tracked is .Some(tr) && tr.expect_acp_wire {
+            let wire_cnt = acp_state.consume_steer_frame_count(tr.target, tr.prompt, !tr.attachments.is_empty())
+            if st_outcome == .Confirmed && wire_cnt != 1u64 {
+                return .Some(DstErr { kind: "steer_frame_count", detail: "confirmed steer #${st_qid.value} sent $wire_cnt ACP frames (expected 1)" })
+            }
+            if wire_cnt > 1u64 {
+                return .Some(DstErr { kind: "steer_frame_count", detail: "steer #${st_qid.value} sent duplicate $wire_cnt ACP frames" })
+            }
+        }
+        match st_outcome {
+            .Confirmed => {
+                if q_row.is_some() { return .Some(DstErr { kind: "steer_confirmed_still_queued", detail: "confirmed steer still queued" }) }
+                if tracked is .Some(tr) {
+                    let tid = st_target.thread.value
+                    let body = tr.prompt
+                    let trev = tr.turn_rev
+                    let matched_cur = (try sql"SELECT cursor FROM entries WHERE thread_id=$tid AND turn=$trev AND kind='prompt' AND body=$body ORDER BY cursor DESC LIMIT 1".scalar_opt<u64>()).ok() ?? .None
+                    let .Some(ecur) = matched_cur else {
+                        return .Some(DstErr { kind: "steer_confirmed_not_indexed", detail: "confirmed steer '${tr.prompt}' (turn=$trev) missing exact indexed prompt entry" })
+                    }
+                    if !tr.attachments.is_empty() {
+                        let att_cnt = (try sql"SELECT COUNT(*) FROM entry_attachments WHERE entry_cursor=$ecur".scalar<u64>()).ok() ?? 0u64
+                        if att_cnt != tr.attachments.len() {
+                            return .Some(DstErr { kind: "steer_confirmed_att_mismatch", detail: "confirmed steer attachment count $att_cnt != ${tr.attachments.len()}" })
+                        }
+                    }
+                }
+                let _ = w.hits.insert("steer_confirmed")
+            }
+            .Missed => {
+                if q_row is .Some(item) && item.state != .Waiting && item.state != .Halted {
+                    return .Some(DstErr { kind: "steer_missed_bad_state", detail: "missed steer bad state" })
+                }
+                let _ = w.hits.insert("steer_missed")
+            }
+            .Halted => {
+                if q_row is .Some(item) && item.state != .Halted {
+                    return .Some(DstErr { kind: "steer_halted_bad_state", detail: "halted steer not .Halted" })
+                }
+                if st_note.contains("timed out") { let _ = w.hits.insert("steer_halted_timeout") }
+                else { let _ = w.hits.insert("steer_halted_refused") }
+            }
+        }
+    }
+
+    // Invariant 5: Task terminal monotonicity on server AND c_live
+    for task in snap.tasks {
+        let key = dst_make_task_key(task)
+        if task.status.is_terminal() {
+            if task.cancellable { return .Some(DstErr { kind: "terminal_task_cancellable", detail: "terminal task cancellable" }) }
+            if w.terminal_tasks.lookup(key) is .Some(prev) && prev != task.status {
+                return .Some(DstErr { kind: "terminal_task_mutated", detail: "terminal task changed status" })
+            }
+            w.terminal_tasks.insert(key, task.status)
+        } else if w.terminal_tasks.contains(key) {
+            return .Some(DstErr { kind: "terminal_task_reverted", detail: "terminal task reverted" })
+        }
+    }
+    for task in w.c_live.snapshot().tasks {
+        let key = dst_make_task_key(task)
+        if (task.status.is_terminal() && task.cancellable) || (!task.status.is_terminal() && w.terminal_tasks.contains(key)) {
+            return .Some(DstErr { kind: "client_terminal_violation", detail: "terminal task violated monotonicity on c_live" })
+        }
+    }
+
+    // Invariant 6: Unified AcpPool / Catalog consistency + verified reachability from production driver
+    let (pool_err, expired_targets, fired_timers, woken_targets, saw_tt, saw_v1cs, saw_wedged) = drv.with_mutex { mut d =>
+        let perr: Option<DstErr> = .None
+        for i in 0u64..d.pool.len() {
+            let rv = d.pool.runner_view(i)
+            let dest = rv.core.target
+            if rv.core.active.is_none() {
+                if !snap.catalog.has_thread(dest) {
+                    perr = .Some(DstErr { kind: "idle_runner_deleted_thread", detail: "idle runner for deleted thread" })
+                    break
+                }
+                if rv.core.cwd != snap.catalog.directory(dest) {
+                    perr = .Some(DstErr { kind: "idle_runner_cwd_mismatch", detail: "idle runner cwd mismatch" })
+                    break
+                }
+                for conv in snap.catalog.threads {
+                    if conv.target == dest {
+                        if w.thread_wipe_gens.lookup(dest) is .Some(prev_wg) && conv.wipe_gen != prev_wg {
+                            perr = .Some(DstErr { kind: "idle_runner_wiped_thread", detail: "idle runner survived wipe" })
+                        }
+                        let expected_instr = if conv.kind is .Bot | .Lead { conv.instructions.trim().clone() } else { "" }
+                        if rv.core.instructions != expected_instr {
+                            perr = .Some(DstErr { kind: "idle_runner_instr_mismatch", detail: "idle runner instructions mismatch" })
+                        }
+                        let eff = snap.agents.effective_selection(conv.next_selection.clone())
+                        let expected_h: str = match eff.harness { .Some(h) => h.value.clone(), .None => "alpha" }
+                        if rv.core.harness_name != expected_h {
+                            perr = .Some(DstErr { kind: "idle_runner_harness_mismatch", detail: "idle runner harness mismatch" })
+                        }
+                        break
+                    }
+                }
+                if perr.is_some() { break }
+            }
+        }
+        let exp = std.mem.replace(mut d.last_expired, [])
+        let ft = std.mem.replace(mut d.last_fired_timers, [])
+        let wt = std.mem.replace(mut d.last_woken_targets, [])
+        let tt = d.saw_concurrent_tool_term
+        let v1cs = d.saw_concurrent_v1_config_steer
+        let wedged = d.saw_wedged_idle_retired
+        (perr, exp, ft, wt, tt, v1cs, wedged)
+    }
+    if pool_err.is_some() { return pool_err }
+    if !expired_targets.is_empty() { let _ = w.hits.insert("acp_pool_evicted_idle") }
+    if saw_tt { let _ = w.hits.insert("concurrent_tool_and_terminal_cancel") }
+    if saw_v1cs { let _ = w.hits.insert("concurrent_config_and_steer_v1") }
+    if saw_wedged { let _ = w.hits.insert("wedged_idle_rpc_timeout_retired") }
+
+    // Update wipe generation map for live threads with runners
+    for conv in snap.catalog.threads {
+        if drv.with_mutex({ d => d.pool.find_index(conv.target).is_some() }) {
+            if !w.thread_wipe_gens.contains(conv.target) {
+                w.thread_wipe_gens.insert(conv.target, conv.wipe_gen)
+            }
+        } else {
+            let _ = w.thread_wipe_gens.remove(conv.target)
+        }
+    }
+
+    // Invariant 7: Verified wire prompts for A->B->A handoff, /review preservation, /tmp/path instructions
+    for th in w.threads {
+        if w.last_beta_prompt.lookup(th.thread) is .Some((_, bp)) {
+            if acp_state.first_alpha_after_beta(th, bp) is .Some(first_alpha_p) {
+                let _ = w.last_beta_prompt.remove(th.thread)
+                let norm_bp = bp.replace("\r", " ").replace("\n", " ").trim().clone()
+                if !first_alpha_p.contains(norm_bp) {
+                    return .Some(DstErr { kind: "aba_handoff_missing", detail: "A->B->A resumed session missed B turn '$bp'" })
+                }
+                let _ = w.checked_aba_threads.insert(th.thread)
+                let _ = w.hits.insert("aba_incremental_handoff")
+            }
+        }
+        if acp_state.last_prompt_for(th) is .Some((_, wire_p)) {
+            if w.expected_slash_bot == .Some(th) && wire_p == "/review" {
+                let delivered = drv.with_mutex { d =>
+                    match d.pool.find_index(th) {
+                        .Some(idx) => d.pool.runner_view(idx).core.instructions_delivered
+                        .None => false
+                    }
+                }
+                if delivered {
+                    return .Some(DstErr { kind: "slash_corrupted", detail: "/review prematurely marked instructions_delivered" })
+                }
+                w.expected_slash_bot = .None
+                let _ = w.hits.insert("slash_preserves_instructions")
+            }
+            if w.expected_posix_bot == .Some(th) && wire_p.contains("/tmp/path/report.txt") {
+                if !wire_p.contains("## Instructions") {
+                    return .Some(DstErr { kind: "posix_path_no_instructions", detail: "/tmp/path failed to deliver instructions" })
+                }
+                w.expected_posix_bot = .None
+                let _ = w.hits.insert("posix_path_delivers_instructions")
+            }
+        }
+    }
+
+    // Observe verified DstAcpState hits (delayed steer, partial config, chunked IO)
+    let (did_delay, did_pcfg, did_chunked) = acp_state.inner.with_mutex { st =>
+        (st.did_delayed_steer_ack, st.did_partial_config, st.did_chunked_io)
+    }
+    if did_delay { let _ = w.hits.insert("delayed_steer_single_frame") }
+    if did_pcfg { let _ = w.hits.insert("partial_config_options_sync") }
+    if did_chunked { let _ = w.hits.insert("chunked_partial_acp_io") }
+
+    // Invariant 8: Pause safety & watch liveness
+    for (ft, _) in fired_timers {
+        if w.paused_threads.contains(ft.thread) {
+            return .Some(DstErr { kind: "paused_timer_fired", detail: "timer fired on paused thread" })
+        }
+    }
+    for wt in woken_targets {
+        if w.paused_threads.contains(wt.thread) {
+            return .Some(DstErr { kind: "paused_wakeup_delivered", detail: "wakeup delivered to paused thread" })
+        }
+        if w.resumed_just_now.contains(wt.thread) {
+            return .Some(DstErr { kind: "resumed_wakeup_flood", detail: "suppressed wakeup flooded resumed thread" })
+        }
+    }
+    w.resumed_just_now.clear()
+    for wt in mut w.watches {
+        for sw in snap.watches {
+            if sw.id == wt.id && !sw.active && wt.fired_count == 0u64 {
+                wt.fired_count = 1u64
+                if wt.mode == .All {
+                    if sw.observed.len() != wt.targets.len() {
+                        return .Some(DstErr { kind: "watch_all_premature", detail: "--all watch fired prematurely" })
+                    }
+                    let _ = w.hits.insert("watch_all_fired")
+                } else {
+                    if sw.observed.is_empty() {
+                        return .Some(DstErr { kind: "watch_any_empty", detail: "--any watch fired empty" })
+                    }
+                    let _ = w.hits.insert("watch_any_fired")
+                }
+                break
+            }
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// HTTP Endpoint Probes, DB Reset, & Operation Executor
+// ============================================================================
+
+priv fn dst_probe_http_endpoints(
+    mut w: DstWorld,
+    srv: http.TestServer,
+    drop_flaky: bool,
+) -> Result<(), DstErr> needs { http.Exchange, http.SseHub } {
+    let hres = srv.get("/v1/health")
+    let h_opt: Option<viz.runtime.HealthResponse> = try hres.json<viz.runtime.HealthResponse>()
+    let .Some(health) = h_opt else { return .Err(DstErr { kind: "health_decode", detail: "invalid health" }) }
+    if hres.status != 200u16 || health.machine != DST_MACHINE || health.version != viz.runtime.API_VERSION {
+        return .Err(DstErr { kind: "health_mismatch", detail: "health mismatch" })
+    }
+    let payload = std.bytes.of_str("dst-blob-${w.blobs.len()}")
+    let bres = srv.call(http.TestReq.post("/v1/blobs").header("X-Viz-Filename", "note.txt").header("X-Viz-Mime", "text/plain").body_bytes(payload.view_of()))
+    let bref_opt: Option<viz.core.BlobRef> = try bres.json<viz.core.BlobRef>()
+    let .Some(bref) = bref_opt else { return .Err(DstErr { kind: "blob_put_decode", detail: "blob put decode failed" }) }
+    let gres = srv.get("/v1/blobs/${bref.digest.value}")
+    if bres.status != 200u16 || gres.status != 200u16 || gres.body != payload {
+        return .Err(DstErr { kind: "blob_get_mismatch", detail: "blob get mismatch" })
+    }
+    if w.blobs.len() < 4u64 { w.blobs.push((bref, payload)) }
+    if srv.post_json("/v1/blobs/gc", viz.runtime.BlobGcRequest { retention_ns: 3_600_000_000_000u64 }).status != 200u16 {
+        return .Err(DstErr { kind: "blob_gc_status", detail: "blob gc failed" })
+    }
+    let hist_res = srv.post_json("/v1/history", viz.core.Query { scope: .All, kind: .Search { term: "reply" }, limit: 10u64 })
+    let page_opt: Option<viz.core.Page> = try hist_res.json<viz.core.Page>()
+    let ures = srv.get("/v1/usage")
+    let usg_opt: Option<viz.core.UsageSnapshot> = try ures.json<viz.core.UsageSnapshot>()
+    if hist_res.status != 200u16 || page_opt.is_none() || ures.status != 200u16 || usg_opt.is_none() {
+        return .Err(DstErr { kind: "history_or_usage_failed", detail: "history or usage failed" })
+    }
+    let _ = dst_drain_sse(mut w, srv, drop_flaky)?
+    let _ = w.hits.insert("http_all_endpoints")
+
+    let errs_ok = srv.get("/v1/nonexistent").status == 404u16
+        && srv.call(http.TestReq.delete("/v1/health")).status == 405u16
+        && srv.call(http.TestReq.post("/v1/commands").body_text("{not-json")).status == 400u16
+        && srv.get("/v1/blobs/not-a-valid-digest").status == 400u16
+        && srv.get("/v1/events?since=abc").status == 400u16
+        && srv.get("/v1/usage?project=1&thread=1").status == 400u16
+    if !errs_ok { return .Err(DstErr { kind: "http_error_path_mismatch", detail: "unexpected HTTP error status" }) }
+    let _ = w.hits.insert("http_error_paths")
+    .Ok(())
+}
+
+priv fn dst_reset_mem_db() needs { sql.Db } fails { sql.Error } {
+    sql.Db.exec_script("""
+PRAGMA foreign_keys = OFF;
+DROP TABLE IF EXISTS receipt_item_attachments; DROP TABLE IF EXISTS queue_attachments;
+DROP TABLE IF EXISTS turn_attachments; DROP TABLE IF EXISTS entry_attachments;
+DROP TABLE IF EXISTS receipt_items; DROP TABLE IF EXISTS receipts; DROP TABLE IF EXISTS blobs;
+DROP TABLE IF EXISTS timer_firings; DROP TABLE IF EXISTS timers;
+DROP TABLE IF EXISTS wakeup_deliveries; DROP TABLE IF EXISTS pending_wakeups;
+DROP TABLE IF EXISTS watch_targets; DROP TABLE IF EXISTS watches;
+DROP TABLE IF EXISTS question_choices; DROP TABLE IF EXISTS questions;
+DROP TABLE IF EXISTS queue; DROP TABLE IF EXISTS entries; DROP TABLE IF EXISTS turn_chunks;
+DROP TABLE IF EXISTS turns; DROP TABLE IF EXISTS sessions; DROP TABLE IF EXISTS thread_usage;
+DROP TABLE IF EXISTS connector_bindings; DROP TABLE IF EXISTS threads;
+DROP TABLE IF EXISTS projects; DROP TABLE IF EXISTS head; DROP TABLE IF EXISTS schema_migrations;
+PRAGMA foreign_keys = ON;
+""")?
+}
+
+priv fn dst_pick_thread(w: DstWorld, draw: u64) -> Option<viz.core.Target> {
+    if w.threads.is_empty() { .None } else { .Some(w.threads[draw % w.threads.len()]) }
+}
+
+priv fn dst_pick_steer_mode(mut t: std.Tape, faults: verify.SwarmMask, want_delayed: bool = false) -> DstSteerMode {
+    if want_delayed && faults.enabled(DST_FAULT_DELAYED_STEER) && t.pick(2u64) == 0u64 {
+        return .DelayedConfirm
+    }
+    match t.pick(5u64) {
+        0u64 => .Confirm
+        1u64 => if faults.enabled(DST_FAULT_DELAYED_STEER) { .DelayedConfirm } else { .Confirm }
+        2u64 => .Miss
+        3u64 => .Refuse
+        _ => .Hang
+    }
+}
+
+priv fn dst_is_running_beta(snap: view viz.core.Snapshot, tgt: viz.core.Target) -> bool {
+    snap.turns.any({ tr => tr.target == tgt && tr.status == .Running })
+        && snap.catalog.threads.any({ c => c.target == tgt && match c.active_selection { .Some(s) => dst_is_beta_sel(s), .None => false } })
+}
+
+priv fn dst_find_idle_task(s: view viz.core.Snapshot) -> Option<(viz.core.Target, viz.core.TaskKind, viz.core.TaskId)> {
+    for tk in s.tasks {
+        let idle = !s.turns.any({ tr => tr.target == tk.target && (tr.status is .Accepted | .Running | .Stopping) })
+        if idle && tk.status == .Running && tk.cancellable { return .Some((tk.target, tk.kind, tk.id.clone())) }
+    }
+    .None
+}
+
+priv fn dst_advance_hang_timeout(
+    state: viz.runtime.VizServerState,
+    drv: std.sync.Shared<std.sync.Mutex<DstRuntimeDriver>>,
+    acp_state: DstAcpState,
+    mut w: DstWorld,
+    srv: http.TestServer,
+    drop_flaky: bool,
+) -> Result<(), DstErr> needs { viz.runtime.AcpTransport, sql.Db, std.sys.Fs, std.sys.Clock, std.sim.ClockCtrl, std.sys.Env, std.Log, http.SseHub, http.Exchange } {
+    dst_step_production_and_publish(state, drv, acp_state, mut w, srv, drop_flaky)?
+    std.sim.ClockCtrl.advance(6u64 * DST_SEC_NS)
+    dst_step_production_and_publish(state, drv, acp_state, mut w, srv, drop_flaky)
+}
+
+priv fn dst_pump_steps(
+    n: u64,
+    state: viz.runtime.VizServerState,
+    drv: std.sync.Shared<std.sync.Mutex<DstRuntimeDriver>>,
+    acp_state: DstAcpState,
+    mut w: DstWorld,
+    srv: http.TestServer,
+    drop_flaky: bool,
+) -> Result<(), DstErr> needs { viz.runtime.AcpTransport, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Env, std.Log, http.SseHub, http.Exchange } {
+    for _ in 0u64..n {
+        dst_step_production_and_publish(state, drv, acp_state, mut w, srv, drop_flaky)?
+    }
+    .Ok(())
+}
+
+priv fn dst_execute_op(
+    op: u64,
+    step_idx: u64,
+    mut t: std.Tape,
+    faults: verify.SwarmMask,
+    mut w: DstWorld,
+    state: viz.runtime.VizServerState,
+    drv: std.sync.Shared<std.sync.Mutex<DstRuntimeDriver>>,
+    acp_state: DstAcpState,
+    srv: http.TestServer,
+    router: http.Router,
+) -> Result<(), DstErr> needs { viz.runtime.AcpTransport, sql.Db, std.sys.Fs, std.sys.Clock, std.sim.ClockCtrl, std.sys.Env, std.Log, http.SseHub, http.Exchange } {
+    let drop_flaky = faults.enabled(DST_FAULT_FLAKY_DROP) && (t.pick(5u64) == 0u64)
+    let check_retry = faults.enabled(DST_FAULT_IDEMPOTENT_RETRY) && (step_idx % 3u64 == 0u64)
+    let check_conflict = faults.enabled(DST_FAULT_IDEMPOTENT_RETRY) && (step_idx % 5u64 == 0u64)
+    acp_state.inner.with_mutex { mut st => st.chunked_io = faults.enabled(DST_FAULT_CHUNKED_IO) && (t.pick(3u64) == 0u64) }
+
+    match op {
+        0u64 => {
+            if w.threads.len() < 6u64 {
+                let kind_draw = t.pick(4u64)
+                let intent: viz.core.Intent = if kind_draw == 0u64 && w.projects.is_empty() {
+                    .NewProject { name: "Proj-$step_idx", cwd: "/dst" }
+                } else if kind_draw == 1u64 && w.bots.is_empty() {
+                    .CreateBot { project: .None, title: "Bot-$step_idx", cwd: .Some("/dst"), instructions: "Always follow DST rules." }
+                } else if kind_draw == 2u64 {
+                    .StartThread { title: "Beta-$step_idx", cwd: .Some("/dst"), selection: .Some(viz.core.AgentSelection { harness: (try viz.core.HarnessName.parse("beta")).ok() }) }
+                } else {
+                    let parent: Option<viz.core.Thread> = if !w.threads.is_empty() && t.pick(2u64) == 0u64 { .Some(w.threads[0].thread) } else { .None }
+                    .StartThread { title: "T-$step_idx", parent, cwd: .Some("/dst") }
+                }
+                let rep = dst_issue(mut w, srv, move intent, check_retry, check_conflict, drop_flaky)?
+                match rep.allocated {
+                    .Some(.Thread(th)) => {
+                        w.threads.push(th)
+                        if kind_draw == 1u64 && w.bots.is_empty() { w.bots.push(th) }
+                    }
+                    .Some(.Project(pid)) => {
+                        w.projects.push(pid)
+                        for conv in dst_http_snapshot(srv)?.catalog.threads {
+                            if conv.target.project == .Some(pid) && !w.threads.contains(conv.target) { w.threads.push(conv.target) }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        1u64 => {
+            let picked = dst_pick_thread(w, t.pick(8u64))
+            if !w.hits.contains("aba_incremental_handoff") {
+                let s1 = dst_http_snapshot(srv)?
+                for th in w.threads {
+                    if w.last_beta_prompt.contains(th.thread) && s1.catalog.threads.any({ c => c.target == th && !dst_is_beta_sel(c.next_selection) && !c.archived }) {
+                        picked = .Some(th)
+                        break
+                    }
+                }
+            }
+            if picked is .Some(target) {
+                let atts: Vec<viz.core.AttachmentSlot> = if !w.blobs.is_empty() && t.pick(2u64) == 0u64 {
+                    [viz.core.AttachmentSlot { position: 0u64, blob: w.blobs[0].0.clone() }]
+                } else {
+                    []
+                }
+                let is_beta = dst_http_snapshot(srv)?.catalog.threads.any({ c => c.target == target && dst_is_beta_sel(c.next_selection) })
+                let has_bp = w.last_beta_prompt.contains(target.thread)
+                let p_mode = t.pick(7u64)
+                let prompt = if has_bp && !is_beta && !w.hits.contains("aba_incremental_handoff") {
+                    "aba-return-$step_idx"
+                } else if is_beta && p_mode < 3u64 {
+                    "dst-hold-$step_idx"
+                } else {
+                    match p_mode {
+                        0u64 => "dst-hold-$step_idx"
+                        1u64 => "dst-collide-$step_idx"
+                        2u64 => "dst-race-$step_idx"
+                        3u64 => "dst-ask-$step_idx"
+                        4u64 => "dst-complete-msg-$step_idx"
+                        _ => "work-$step_idx"
+                    }
+                }
+                let smode = dst_pick_steer_mode(mut t, faults, !w.hits.contains("delayed_steer_single_frame"))
+                acp_state.set_steer_mode(target, smode)
+                let rep = dst_issue(mut w, srv, .Send { thread: target.thread, prompt, attachments: atts }, check_retry, check_conflict, drop_flaky)?
+                if (rep.disposition is .Some(.Steering(_))) && smode == .Hang {
+                    dst_advance_hang_timeout(state, drv, acp_state, mut w, srv, drop_flaky)?
+                }
+            }
+        }
+        2u64 => {
+            if !w.bots.is_empty() {
+                let bot = w.bots[0]
+                let bsnap = dst_http_snapshot(srv)?
+                let bot_cwd = bsnap.catalog.directory(bot)
+                let bot_harness = "alpha"
+                for c in bsnap.catalog.threads {
+                    if c.target == bot {
+                        let eff = bsnap.agents.effective_selection(c.next_selection)
+                        if eff.harness is .Some(h) { bot_harness = "${h.value}" }
+                        break
+                    }
+                }
+                let bot_busy = bsnap.turns.any({ tr => tr.target == bot && (tr.status is .Accepted | .Running | .Stopping) })
+                    || bsnap.queue.any({ qi => qi.target == bot })
+                let delivered_mem = drv.with_mutex { d =>
+                    match d.pool.find_index(bot) {
+                        .Some(idx) => d.pool.runner_view(idx).core.instructions_delivered
+                        .None => false
+                    }
+                }
+                let delivered_db = match (try viz.runtime.previous(bot, bot_harness, bot_cwd)).ok().unwrap_or(.None) {
+                    .Some(b) => b.instructions_delivered
+                    .None => false
+                }
+                let delivered = delivered_mem || delivered_db
+                let prompt = if !bot_busy && !w.hits.contains("slash_preserves_instructions") && !delivered {
+                    w.expected_slash_bot = .Some(bot)
+                    "/review"
+                } else if !bot_busy && !w.hits.contains("posix_path_delivers_instructions") && !delivered {
+                    w.expected_posix_bot = .Some(bot)
+                    "/tmp/path/report.txt"
+                } else {
+                    "bot-work-$step_idx"
+                }
+                let sent_slash = prompt == "/review"
+                let _ = dst_issue(mut w, srv, .Send { thread: bot.thread, prompt }, false, false, drop_flaky)?
+                if sent_slash && !w.hits.contains("posix_path_delivers_instructions") {
+                    dst_pump_steps(5u64, state, drv, acp_state, mut w, srv, drop_flaky)?
+                    if dst_check_invariants(mut w, srv, drv, acp_state) is .Some(e) { return .Err(e) }
+                    w.expected_posix_bot = .Some(bot)
+                    let _ = dst_issue(mut w, srv, .Send { thread: bot.thread, prompt: "/tmp/path/report.txt" }, false, false, drop_flaky)?
+                }
+            }
+        }
+        3u64 => {
+            if dst_pick_thread(w, t.pick(8u64)) is .Some(picked) {
+                let target = picked
+                let mode = t.pick(4u64)
+                if !w.hits.contains("aba_incremental_handoff") {
+                    let found_return: Option<viz.core.Target> = for th in w.threads {
+                        if w.last_beta_prompt.contains(th.thread) && (try viz.runtime.previous(th, "alpha", "/dst")).ok().unwrap_or(.None).is_some() {
+                            break .Some(th)
+                        }
+                    } else { .None }
+                    if found_return is .Some(at) {
+                        target = at; mode = 2u64
+                    } else if t.pick(2u64) == 0u64 {
+                        for th in w.threads {
+                            if !w.last_beta_prompt.contains(th.thread) && (try viz.runtime.previous(th, "alpha", "/dst")).ok().unwrap_or(.None).is_some() {
+                                target = th; mode = 0u64; break
+                            }
+                        }
+                    }
+                }
+                let has_bp = w.last_beta_prompt.contains(target.thread)
+                let sel = match mode {
+                    0u64 => viz.core.AgentSelection {
+                        harness: (try viz.core.HarnessName.parse("beta")).ok(),
+                        effort: (try viz.core.EffortLevel.parse("high")).ok(),
+                    }
+                    1u64 => viz.core.AgentSelection {
+                        harness: (try viz.core.HarnessName.parse("alpha")).ok(),
+                        model: (try viz.core.ModelName.parse("a2")).ok(),
+                        effort: (try viz.core.EffortLevel.parse("high")).ok(),
+                    }
+                    2u64 => viz.core.AgentSelection {
+                        harness: (try viz.core.HarnessName.parse("alpha")).ok(),
+                        model: (try viz.core.ModelName.parse("a1")).ok(),
+                        effort: (try viz.core.EffortLevel.parse("low")).ok(),
+                    }
+                    _ => viz.core.AgentSelection {
+                        harness: (try viz.core.HarnessName.parse("beta")).ok(),
+                        effort: (try viz.core.EffortLevel.parse("low")).ok(),
+                    }
+                }
+                if faults.enabled(DST_FAULT_PARTIAL_CONFIG) && mode == 1u64 {
+                    acp_state.inner.with_mutex { mut st =>
+                        st.partial_config_next = true
+                        for p in mut st.procs { if !p.closed && p.target == target { p.agent.partial_config_reset = true } }
+                    }
+                }
+                if faults.enabled(DST_FAULT_SESSION_LOST) && mode == 2u64 && !has_bp {
+                    acp_state.inner.with_mutex { mut st => st.force_resume_lost_next = true }
+                }
+                let _ = dst_issue(mut w, srv, .Select { thread: target.thread, selection: sel }, false, false, drop_flaky)?
+            }
+        }
+        4u64 => {
+            if dst_pick_thread(w, t.pick(8u64)) is .Some(target) {
+                let _ = dst_issue(mut w, srv, .Queue { thread: target.thread, prompt: "queued-$step_idx" }, check_retry, false, drop_flaky)?
+            }
+        }
+        5u64 => {
+            let snap = dst_http_snapshot(srv)?
+            let beta_pick: Option<(viz.core.Target, viz.core.QueueId)> = for qi in snap.queue {
+                if qi.state.is_editable() && dst_is_running_beta(snap, qi.target) { break .Some((qi.target, qi.id)) }
+            } else { .None }
+            let smode = dst_pick_steer_mode(mut t, faults, !w.hits.contains("delayed_steer_single_frame"))
+            let beta_running: Option<viz.core.Target> = for tr in snap.turns { if dst_is_running_beta(snap, tr.target) { break .Some(tr.target) } } else { .None }
+            let any_pick: Option<(viz.core.Target, viz.core.QueueId)> = for qi in snap.queue { if qi.state.is_editable() { break .Some((qi.target, qi.id)) } } else { .None }
+            if beta_pick is .Some((target, qid)) {
+                acp_state.set_steer_mode(target, smode)
+                let _ = dst_issue(mut w, srv, .Promote { thread: target.thread, id: .Some(qid) }, false, false, drop_flaky)?
+                if smode == .Hang { dst_advance_hang_timeout(state, drv, acp_state, mut w, srv, drop_flaky)? }
+            } else if beta_running is .Some(target) {
+                let qrep = dst_issue(mut w, srv, .Queue { thread: target.thread, prompt: "steer-q-$step_idx" }, false, false, drop_flaky)?
+                if qrep.disposition is .Some(.Queued(qid)) {
+                    acp_state.set_steer_mode(target, smode)
+                    let _ = dst_issue(mut w, srv, .Promote { thread: target.thread, id: .Some(qid) }, false, false, drop_flaky)?
+                    if smode == .Hang { dst_advance_hang_timeout(state, drv, acp_state, mut w, srv, drop_flaky)? }
+                }
+            } else if any_pick is .Some((target, qid)) {
+                let _ = dst_issue(mut w, srv, .Promote { thread: target.thread, id: .Some(qid) }, false, false, drop_flaky)?
+            } else {
+                for c in snap.catalog.threads {
+                    if dst_is_beta_sel(c.next_selection) && !c.archived && !snap.turns.any({ tr => tr.target == c.target && (tr.status is .Accepted | .Running | .Stopping) }) {
+                        let _ = dst_issue(mut w, srv, .Send { thread: c.target.thread, prompt: "dst-hold-steer-$step_idx" }, false, false, drop_flaky)?
+                        break
+                    }
+                }
+            }
+        }
+        6u64 => {
+            for qi in dst_http_snapshot(srv)?.queue {
+                if qi.state.is_editable() {
+                    let _ = dst_issue(mut w, srv, .EditQueue { thread: qi.target.thread, id: qi.id, prompt: "edited-$step_idx" }, false, false, drop_flaky)?
+                    break
+                }
+            }
+        }
+        7u64 => {
+            if dst_pick_thread(w, t.pick(8u64)) is .Some(target) {
+                let _ = dst_issue(mut w, srv, .TakeBack { thread: target.thread, id: .None }, false, false, drop_flaky)?
+            }
+        }
+        8u64 => {
+            if dst_pick_thread(w, t.pick(8u64)) is .Some(target) {
+                let intent: viz.core.Intent = if t.pick(2u64) == 0u64 { .Stop { thread: target.thread } } else { .StopTree(target.thread) }
+                let _ = dst_issue(mut w, srv, move intent, false, false, drop_flaky)?
+            }
+        }
+        9u64 => {
+            let qsnap = dst_http_snapshot(srv)?
+            if qsnap.questions.is_empty() && !w.hits.contains("question_answered") {
+                for c in qsnap.catalog.threads {
+                    if !c.archived && !qsnap.turns.any({ tr => tr.target == c.target && (tr.status is .Accepted | .Running | .Stopping) }) {
+                        let _ = dst_issue(mut w, srv, .Send { thread: c.target.thread, prompt: "dst-ask-$step_idx" }, false, false, drop_flaky)?
+                        break
+                    }
+                }
+            } else {
+                for q in qsnap.questions {
+                    if w.c_live.answer(q.target, q.id, .AllowOption("yes")) is .Some(cmd) {
+                        let rep = dst_http_submit(mut w, srv, cmd, check_retry, false, drop_flaky)?
+                        w.c_live.receive(rep.clone())
+                        if rep.result is .Accepted(_) { let _ = w.hits.insert("question_answered") }
+                        break
+                    }
+                }
+            }
+        }
+        10u64 => {
+            let withdrew = acp_state.inner.with_mutex { mut st =>
+                for p in mut st.procs {
+                    if !p.closed && (try p.agent.emit_withdraw_question()) is .Ok(frames) && !frames.is_empty() {
+                        p.push_stdout_frames(frames.view_of())
+                        return true
+                    }
+                }
+                false
+            }
+            if withdrew {
+                dst_pump_steps(2u64, state, drv, acp_state, mut w, srv, drop_flaky)?
+                if dst_http_snapshot(srv)?.questions.is_empty() {
+                    let _ = w.hits.insert("question_withdrawn")
+                }
+            }
+        }
+        11u64 => {
+            let snap = dst_http_snapshot(srv)?
+            if snap.tasks.any({ tk => tk.id.value == "shared-1" && tk.kind == .Tool }) && snap.tasks.any({ tk => tk.id.value == "shared-1" && tk.kind == .Terminal }) {
+                let _ = w.hits.insert("colliding_tool_and_terminal_ids")
+            }
+            let found_cancellable = false
+            for tk in snap.tasks {
+                if tk.status == .Running && tk.cancellable {
+                    found_cancellable = true
+                    let cmode: DstCancelMode = if tk.id.value == "race-1" {
+                        .RaceComplete
+                    } else {
+                        match t.pick(3u64) {
+                            0u64 => .Succeed
+                            1u64 => .Refuse
+                            _ => if faults.enabled(DST_FAULT_HANG_RPC) { .Hang } else { .Succeed }
+                        }
+                    }
+                    acp_state.set_cancel_mode(tk.target, cmode)
+                    let _ = dst_issue(mut w, srv, .CancelTask { thread: tk.target.thread, task: .Exact { kind: tk.kind, id: tk.id.clone() } }, false, false, drop_flaky)?
+                    if cmode == .RaceComplete {
+                        dst_pump_steps(3u64, state, drv, acp_state, mut w, srv, drop_flaky)?
+                        let post = dst_http_snapshot(srv)?
+                        if post.tasks.any({ t2 => t2.id.value == "race-1" && t2.status == .Completed && !t2.cancellable }) {
+                            let _ = w.hits.insert("complete_races_cancel")
+                        }
+                    }
+                    break
+                }
+            }
+            if !found_cancellable && !w.hits.contains("complete_races_cancel") {
+                for c in snap.catalog.threads {
+                    if !dst_is_beta_sel(c.next_selection) && !c.archived && !snap.turns.any({ tr => tr.target == c.target && (tr.status is .Accepted | .Running | .Stopping) }) {
+                        let _ = dst_issue(mut w, srv, .Send { thread: c.target.thread, prompt: "dst-race-$step_idx" }, false, false, drop_flaky)?
+                        break
+                    }
+                }
+            }
+        }
+        12u64 => {
+            let complete = t.pick(2u64) == 0u64
+            acp_state.inner.with_mutex { mut st =>
+                for p in mut st.procs {
+                    if !p.closed && p.agent.held_prompt.is_some() {
+                        let frames: Vec<str> = if complete {
+                            (try p.agent.emit_complete_held(" done-$step_idx")).ok() ?? []
+                        } else if (try dst_chunk(p.agent.active_session, " mid-$step_idx")) is .Ok(c) {
+                            [c]
+                        } else { [] }
+                        p.push_stdout_frames(frames.view_of())
+                        break
+                    }
+                }
+            }
+        }
+        13u64 => {
+            let lost_target: Option<viz.core.Target> = acp_state.inner.with_mutex { mut st =>
+                if faults.enabled(DST_FAULT_SESSION_LOST) {
+                    for p in mut st.procs {
+                        if !p.closed && (try p.agent.emit_mid_turn_session_lost()) is .Ok(frames) && !frames.is_empty() {
+                            p.push_stdout_frames(frames.view_of())
+                            return .Some(p.target)
+                        }
+                    }
+                }
+                for p in mut st.procs {
+                    if !p.closed && !p.agent.active_session.is_empty() && p.agent.held_prompt.is_none() {
+                        if (try dst_chunk(p.agent.active_session, "bg-note-$step_idx")) is .Ok(c) {
+                            p.push_stdout_frames([c])
+                            break
+                        }
+                    }
+                }
+                .None
+            }
+            if lost_target is .Some(tgt) {
+                dst_pump_steps(5u64, state, drv, acp_state, mut w, srv, drop_flaky)?
+                if (try viz.runtime.previous(tgt, "beta", "/dst")).ok().unwrap_or(.None).is_some() {
+                    let _ = w.hits.insert("mid_turn_session_lost_persisted")
+                }
+            }
+        }
+        14u64 => {
+            if dst_pick_thread(w, t.pick(8u64)) is .Some(target) {
+                let due = viz.core.Timestamp { value: dst_wall_ts().value + 10u64 * DST_SEC_NS }
+                let intent: viz.core.Intent = if t.pick(2u64) == 0u64 && (try viz.core.ScheduleName.parse("tick")) is .Ok(nm) {
+                    .SetRepeatingTimer { thread: target.thread, name: nm, cron: "* * * * *", tz: "UTC", prompt: "rep-timer-$step_idx" }
+                } else {
+                    .AddTimerOnce { thread: target.thread, due_at: due, prompt: "once-timer-$step_idx" }
+                }
+                let _ = dst_issue(mut w, srv, move intent, false, false, drop_flaky)?
+            }
+        }
+        15u64 => {
+            let sb = dst_http_snapshot(srv)?
+            let had_p = sb.timers.any({ tm => (tm.kind is .Once { .. }) && w.paused_threads.contains(tm.target.thread) })
+            let had_h = sb.timers.any({ tm => (tm.kind is .Once { .. }) && sb.catalog.threads.any({ c => c.target == tm.target && c.halted && !c.paused }) })
+            let had_r = sb.timers.any({ tm => tm.kind is .Repeating { .. } })
+            let had_n = sb.timers.any({ tm => (tm.kind is .Once { .. }) && sb.catalog.threads.any({ c => c.target == tm.target && !c.halted && !c.paused }) })
+            let dt_sec = match t.pick(3u64) { 0u64 => 6u64, 1u64 => 35u64, _ => 65u64 }
+            std.sim.ClockCtrl.advance(dt_sec * DST_SEC_NS)
+            dst_step_production_and_publish(state, drv, acp_state, mut w, srv, drop_flaky)?
+            let sa = dst_http_snapshot(srv)?
+            if had_p && !sa.timers.any({ tm => (tm.kind is .Once { .. }) && w.paused_threads.contains(tm.target.thread) }) { let _ = w.hits.insert("timer_once_paused_suppressed") }
+            if had_h && sa.timers.any({ tm => (tm.kind is .Once { .. }) && sa.catalog.threads.any({ c => c.target == tm.target && c.halted && !c.paused }) }) { let _ = w.hits.insert("timer_once_halted_deferred") }
+            if had_n && dt_sec >= 10u64 && !sa.timers.any({ tm => (tm.kind is .Once { .. }) && sa.catalog.threads.any({ c => c.target == tm.target && !c.halted && !c.paused }) }) { let _ = w.hits.insert("timer_once_fired") }
+            if had_r && dt_sec >= 60u64 && sa.timers.any({ tm => (tm.kind is .Repeating { .. }) && tm.last_fired.is_some() }) { let _ = w.hits.insert("timer_repeating_fired") }
+        }
+        16u64 => {
+            if dst_pick_thread(w, t.pick(8u64)) is .Some(target) {
+                let is_p = w.paused_threads.contains(target.thread)
+                let rep = dst_issue(mut w, srv, if is_p { .Resume(target.thread) } else { .Pause(target.thread) }, false, false, drop_flaky)?
+                if rep.result is .Accepted(_) {
+                    if is_p { let _ = w.paused_threads.remove(target.thread); let _ = w.resumed_just_now.insert(target.thread) }
+                    else { let _ = w.paused_threads.insert(target.thread) }
+                }
+            }
+        }
+        17u64 => {
+            if w.threads.len() >= 3u64 {
+                let mode: viz.core.WatchMode = if t.pick(2u64) == 0u64 { .All } else { .Any }
+                let targets: Vec<viz.core.Thread> = if mode == .All { [w.threads[1].thread, w.threads[2].thread] } else { [w.threads[1].thread] }
+                let rep = dst_issue(mut w, srv, .AddWatch { subscriber: w.threads[0].thread, mode, targets }, false, false, drop_flaky)?
+                if rep.allocated is .Some(.Watch(wid)) {
+                    w.watches.push(DstWatchTracker { id: wid, mode, targets: if mode == .All { [w.threads[1], w.threads[2]] } else { [w.threads[1]] } })
+                }
+            }
+        }
+        18u64 => {
+            if w.threads.len() >= 2u64 {
+                // Prefer relaying to a paused thread when one exists so paused_wakeup_suppressed is exercised.
+                let dest = w.threads[1]
+                for th in w.threads {
+                    if th != w.threads[0] && w.paused_threads.contains(th.thread) {
+                        dest = th
+                        break
+                    }
+                }
+                let rep = dst_issue(mut w, srv, .RelayMessage { from: w.threads[0].thread, to: dest.thread, body: "ping-$step_idx" }, false, false, drop_flaky)?
+                if rep.result is .Accepted(_) && w.paused_threads.contains(dest.thread) { let _ = w.hits.insert("paused_wakeup_suppressed") }
+            }
+        }
+        19u64 => {
+            if dst_pick_thread(w, t.pick(8u64)) is .Some(target) && t.pick(3u64) == 0u64 {
+                let rep = dst_issue(mut w, srv, .Wipe(target.thread), false, false, drop_flaky)?
+                if rep.result is .Accepted(_) {
+                    let _ = w.last_beta_prompt.remove(target.thread)
+                }
+            }
+        }
+        20u64 => {
+            if w.threads.len() > 3u64 {
+                let target = w.threads[w.threads.len() - 1u64]
+                let rep = dst_issue(mut w, srv, .Delete { target: .Thread(target.thread), seen: dst_http_snapshot(srv)?.revision }, false, false, drop_flaky)?
+                if rep.result is .Accepted(_) {
+                    w.threads = w.threads.filter { x => x != target }
+                    w.bots = w.bots.filter { x => x != target }
+                    let _ = w.paused_threads.remove(target.thread)
+                }
+            }
+        }
+        21u64 => dst_probe_http_endpoints(mut w, srv, drop_flaky)?
+        22u64 => {
+            if faults.enabled(DST_FAULT_FLAKY_DISCONNECT) && !w.flaky_disconnected {
+                // Alternate between transient SSE stream drop (tests incremental replay without /v1/snapshot!)
+                // and full Client.disconnect() (tests hard reconnect + snapshot resync).
+                if t.pick(2u64) == 0u64 {
+                    w.c_flaky.disconnect()
+                    w.flaky_hard_disconnected = true
+                }
+                dst_close_sse(router, DST_FLAKY_CONN, std.sys.Clock.now())
+                w.flaky_disconnected = true
+            }
+        }
+        23u64 => {
+            if faults.enabled(DST_FAULT_RING_OVERFLOW) && !w.threads.is_empty() {
+                if !w.flaky_disconnected {
+                    dst_close_sse(router, DST_FLAKY_CONN, std.sys.Clock.now())
+                    w.flaky_disconnected = true
+                }
+                let ov: Option<()> = try { provide { DstOverflowHook(w.threads[0]) } { state.run_hook()? } }
+                if ov.is_none() { return .Err(DstErr { kind: "overflow_hook_failed", detail: "overflow hook failed" }) }
+                viz.runtime.publish_pending_events(state)
+                let _ = dst_drain_sse(mut w, srv, false)?
+            }
+        }
+        24u64 => {
+            let stale_inc = !w.hits.contains("flaky_incarnation_resync") && t.pick(3u64) == 0u64
+            dst_resync_flaky(mut w, srv, router, stale_inc)?
+        }
+        25u64 => {
+            let snap = dst_http_snapshot(srv)?
+            let collided: Option<viz.core.Target> = for tk in snap.tasks {
+                if tk.id.value == "shared-1" && tk.kind == .Tool && tk.status == .Running && tk.cancellable
+                    && snap.tasks.any({ t2 => t2.target == tk.target && t2.id.value == "shared-1" && t2.kind == .Terminal && t2.status == .Running && t2.cancellable }) {
+                    break .Some(tk.target)
+                }
+            } else { .None }
+            if collided.is_none() {
+                for c in snap.catalog.threads {
+                    if !dst_is_beta_sel(c.next_selection) && !c.archived && !snap.turns.any({ tr => tr.target == c.target && (tr.status is .Accepted | .Running | .Stopping) }) {
+                        let _ = dst_issue(mut w, srv, .Send { thread: c.target.thread, prompt: "dst-collide-$step_idx" }, false, false, drop_flaky)?
+                        dst_pump_steps(4u64, state, drv, acp_state, mut w, srv, drop_flaky)?
+                        let post = dst_http_snapshot(srv)?
+                        if post.tasks.any({ tk => tk.target == c.target && tk.id.value == "shared-1" && tk.kind == .Tool && tk.status == .Running && tk.cancellable })
+                            && post.tasks.any({ t2 => t2.target == c.target && t2.id.value == "shared-1" && t2.kind == .Terminal && t2.status == .Running && t2.cancellable }) {
+                            collided = .Some(c.target)
+                        }
+                        break
+                    }
+                }
+            }
+            if collided is .Some(target) {
+                let _ = w.hits.insert("colliding_tool_and_terminal_ids")
+                acp_state.set_cancel_mode(target, .Succeed, true)
+                if (try viz.core.TaskId.parse("shared-1")) is .Ok(tid) {
+                    let _ = dst_issue(mut w, srv, .CancelTask { thread: target.thread, task: .Exact { kind: .Tool, id: tid.clone() } }, false, false, drop_flaky)?
+                    let _ = dst_issue(mut w, srv, .CancelTask { thread: target.thread, task: .Exact { kind: .Terminal, id: tid } }, false, false, drop_flaky)?
+                }
+            }
+        }
+        26u64 => {
+            let snap = dst_http_snapshot(srv)?
+            let cand = dst_find_idle_task(snap)
+            if cand.is_none() {
+                let active_t: Option<viz.core.Target> = for tk in snap.tasks { if tk.status == .Running && tk.cancellable { break .Some(tk.target) } } else { .None }
+                if active_t is .Some(at) {
+                    acp_state.inner.with_mutex { mut st =>
+                        for p in mut st.procs {
+                            if !p.closed && p.target == at && p.agent.held_prompt.is_some() {
+                                if (try p.agent.emit_complete_held(" bg-still-running")) is .Ok(fs) { p.push_stdout_frames(fs.view_of()) }
+                                break
+                            }
+                        }
+                    }
+                    dst_pump_steps(3u64, state, drv, acp_state, mut w, srv, drop_flaky)?
+                    cand = dst_find_idle_task(dst_http_snapshot(srv)?)
+                }
+            }
+            if cand is .Some((target, kind, tid)) {
+                acp_state.set_cancel_mode(target, .Hang)
+                let _ = dst_issue(mut w, srv, .CancelTask { thread: target.thread, task: .Exact { kind, id: tid } }, false, false, drop_flaky)?
+                dst_advance_hang_timeout(state, drv, acp_state, mut w, srv, drop_flaky)?
+            }
+        }
+        27u64 => {
+            if dst_pick_thread(w, t.pick(8u64)) is .Some(target) && t.pick(3u64) == 0u64 {
+                let _ = dst_issue(mut w, srv, .MoveThread { thread: target.thread, cwd: .Some(if step_idx % 2u64 == 0u64 { "/dst-alt" } else { "/dst" }) }, false, false, drop_flaky)?
+            }
+        }
+        28u64 => {
+            if step_idx < 25u64 || t.pick(3u64) != 0u64 {
+                std.sim.ClockCtrl.advance(100_000_000u64)
+            } else {
+                drv.with_mutex { mut d =>
+                    let old_pool = std.mem.replace<viz.runtime.AcpPool>(mut d.pool, viz.runtime.AcpPool.new(DST_IDLE_TTL_NS))
+                    let _ = viz.runtime.AcpPool.close_all(move old_pool)
+                }
+                let rec: Option<()> = try { provide { DstRecoverHook } { state.run_hook()? } }
+                if rec.is_none() { return .Err(DstErr { kind: "recover_failed", detail: "Runtime.recover failed" }) }
+                viz.runtime.publish_pending_events(state)
+                let _ = dst_drain_sse(mut w, srv, false)?
+                let post = dst_http_snapshot(srv)?
+                let chunks = (try sql"SELECT COUNT(*) FROM turn_chunks".scalar<u64>()).ok() ?? 1u64
+                if !post.questions.is_empty() || chunks != 0u64 || post.queue.any({ q => q.state == .Steering }) {
+                    return .Err(DstErr { kind: "recover_dirty", detail: "Runtime.recover left dirty state" })
+                }
+            }
+        }
+        _ => std.sim.ClockCtrl.advance(100_000_000u64)
+    }
+
+    dst_pump_steps(3u64, state, drv, acp_state, mut w, srv, drop_flaky)
+}
+
+/// Heal-and-drain liveness tail: heals all faults, completes held work, drains to quiescence,
+/// verifies unconditional client convergence, and verifies clean idle eviction.
+priv fn dst_heal_and_drain(
+    state: viz.runtime.VizServerState,
+    drv: std.sync.Shared<std.sync.Mutex<DstRuntimeDriver>>,
+    acp_state: DstAcpState,
+    mut w: DstWorld,
+    srv: http.TestServer,
+    router: http.Router,
+) -> Result<(), DstErr> needs { viz.runtime.AcpTransport, sql.Db, std.sys.Fs, std.sys.Clock, std.sim.ClockCtrl, std.sys.Env, std.Log, http.SseHub, http.Exchange } {
+    acp_state.heal_all()
+    dst_resync_flaky(mut w, srv, router, false)?
+
+    // Cancel repeating/pending timers so advancing the clock past idle TTL checks clean eviction
+    // without a `* * * * *` repeating timer firing mid-eviction.
+    let init_heal_snap = dst_http_snapshot(srv)?
+    for tm in init_heal_snap.timers {
+        let _ = dst_issue(mut w, srv, .CancelTimer { thread: tm.target.thread, id: tm.id }, false, false, false)?
+    }
+
+    for _ in 0u64..12u64 {
+        let snap = dst_http_snapshot(srv)?
+        for q in snap.questions {
+            if w.c_live.answer(q.target, q.id, .AllowOption("yes")) is .Some(cmd) {
+                let rep = dst_http_submit(mut w, srv, cmd, false, false, false)?
+                w.c_live.receive(rep)
+            }
+        }
+        let _ = acp_state.complete_all_held(" heal-done")
+        dst_pump_steps(4u64, state, drv, acp_state, mut w, srv, false)?
+        let post = dst_http_snapshot(srv)?
+        let any_active = post.turns.any({ tr => tr.status is .Accepted | .Running | .Stopping })
+        let any_waiting = post.queue.any({ qi => qi.state == .Waiting && post.catalog.threads.any({ c => c.target == qi.target && !c.halted && !c.archived }) })
+        if !any_active && !any_waiting && post.questions.is_empty() { break }
+        std.sim.ClockCtrl.advance(6u64 * DST_SEC_NS)
+    }
+
+    if dst_check_invariants(mut w, srv, drv, acp_state) is .Some(err) { return .Err(err) }
+
+    // Advance past idle TTL and verify clean AcpPool eviction!
+    std.sim.ClockCtrl.advance(DST_IDLE_TTL_NS + DST_SEC_NS)
+    dst_pump_steps(2u64, state, drv, acp_state, mut w, srv, false)?
+    let remaining = drv.with_mutex { d => d.pool.len() }
+    if remaining != 0u64 {
+        return .Err(DstErr { kind: "heal_eviction_leaked", detail: "AcpPool retained $remaining idle runner(s) past TTL after heal-and-drain" })
+    }
+    if dst_check_invariants(mut w, srv, drv, acp_state) is .Some(err) { return .Err(err) }
+    .Ok(())
+}
+
+// ============================================================================
+// Campaign 1: Full-System Memory DST (Real Production Loop + Heal-and-Drain)
+// ============================================================================
+
+priv fn dst_run_memory_tape(
+    mut t: std.Tape,
+    mut rt: verify.ReachTracker,
+    mutant: DstMutant = .None,
+) -> verify.Check needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sim.ClockCtrl, std.sys.Random, std.Log, std.sys.Env } {
+    std.sim.ClockCtrl.reset()
+    std.sim.ClockCtrl.set_wall_base(DST_BASE_WALL_NS)
+    std.sim.ClockCtrl.set_mono(DST_BASE_MONO_NS)
+    let ops_opt: Option<viz.runtime.ServerOps> = try dst_setup_config("/dst-state", "/dst-state/config.toml")
+    let .Some(ops) = ops_opt else {
+        return dst_fail(mut rt, "config_setup_failed", "ServerOps.from_file failed")
+    }
+    if (try dst_reset_mem_db()).is_err() { return dst_fail(mut rt, "reset_db_failed", "reset DB failed") }
+
+    let faults = if mutant == .None {
+        verify.swarm_fault_mask(mut t, DST_FAULT_COUNT)
+    } else {
+        verify.SwarmMask.all(DST_FAULT_COUNT)
+    }
+    let .Ok(runtime) = try viz.runtime.Runtime.open_memory(DST_MACHINE, "/dst", "/dst-state/blobs", ops.config.agents) else {
+        return dst_fail(mut rt, "runtime_open_failed", "Runtime.open_memory failed")
+    }
+    let state = viz.runtime.VizServerState.new(move runtime, .None)
+    defer { provide { viz.runtime.DiscordTransport.None } { state.release() } }
+
+    let acp_state = DstAcpState.new(mutant)
+    defer acp_state.release()
+
+    provide { DstAcpTransport(acp_state) } {
+        let drv = std.sync.Shared.new_mutex(DstRuntimeDriver {
+            pool: viz.runtime.AcpPool.new(ops.config.idle_timeout_ns),
+            ops,
+            mutant,
+        })
+        defer std.sync.Shared.release_mutex_with(move drv) { move d =>
+            let DstRuntimeDriver { pool, .. } = move d
+            let _ = viz.runtime.AcpPool.close_all(move pool)
+        }
+
+        provide {
+            http.SseHub.MemoryWithKey(viz.runtime.make_sse_hub_key(), http.SseHubConfig { max_pending_per_conn: 1024u64 }),
+            viz.runtime.VizExchange(state),
+        } {
+            let .Ok(srv) = try http.TestServer.new(http.Config { max_body: std.u64.MAX, max_chunked_wire: std.u64.MAX }) else {
+                return dst_fail(mut rt, "test_server_failed", "TestServer.new failed")
+            }
+            let .Ok(router) = try http.compile_exchange() else {
+                return dst_fail(mut rt, "router_compile_failed", "compile_exchange failed")
+            }
+            let w = DstWorld.new(1u64, mutant)
+            let .Ok(init_snap) = dst_http_snapshot(srv) else { return dst_fail(mut rt, "init_snapshot_failed", "init snapshot failed") }
+            w.c_live.observe(init_snap.clone())
+            w.c_flaky.observe(init_snap.clone())
+
+            // Subscribe both clients through REAL VizExchange.handle + on_send!
+            if dst_open_sse(router, DST_LIVE_CONN, .Some(init_snap.sync_seq), .Some(init_snap.incarnation), 1u64, std.sys.Clock.now()) is .Err(e) {
+                return dst_fail(mut rt, e.kind, e.detail)
+            }
+            if dst_open_sse(router, DST_FLAKY_CONN, .Some(init_snap.sync_seq), .Some(init_snap.incarnation), 2u64, std.sys.Clock.now()) is .Err(e) {
+                return dst_fail(mut rt, e.kind, e.detail)
+            }
+            w.next_sse_req_id = 3u64
+            if dst_drain_sse(mut w, srv, false) is .Err(e) { return dst_fail(mut rt, e.kind, e.detail) }
+
+            // For targeted mutants, seed minimal deterministic scenario so mutant always executes cleanly.
+            if mutant != .None {
+                let seed_res: Result<(), DstErr> = try {
+                    let rep_t = dst_issue(mut w, srv, .StartThread {
+                        title: "MutBeta", cwd: .Some("/dst"),
+                        selection: .Some(viz.core.AgentSelection { harness: (try viz.core.HarnessName.parse("beta")).ok() }),
+                    }, true, false, false)?
+                    let .Some(.Thread(tb)) = rep_t.allocated else { fail DstErr { kind: "seed_alloc", detail: "no thread allocated" } }
+                    w.threads.push(tb)
+                    let _ = dst_issue(mut w, srv, .Send { thread: tb.thread, prompt: "dst-hold-mut" }, true, false, false)?
+                    dst_pump_steps(4u64, state, drv, acp_state, mut w, srv, false)?
+                    let _ = dst_issue(mut w, srv, .Send { thread: tb.thread, prompt: "mut-steer-1" }, true, false, false)?
+                    dst_pump_steps(4u64, state, drv, acp_state, mut w, srv, false)?
+                }
+                if seed_res is .Err(err) { return dst_fail(mut rt, err.kind, err.detail) }
+                if dst_check_invariants(mut w, srv, drv, acp_state) is .Some(err) { return dst_fail(mut rt, err.kind, err.detail) }
+            }
+
+            let steps = if mutant != .None { 12u64 } else { DST_STEPS }
+            for step_idx in 0u64..steps {
+                if dst_execute_op(t.pick(DST_OP_COUNT), step_idx, mut t, faults, mut w, state, drv, acp_state, srv, router) is .Err(err) {
+                    return dst_fail(mut rt, err.kind, "${err.detail} at step $step_idx")
+                }
+                if dst_check_invariants(mut w, srv, drv, acp_state) is .Some(err) {
+                    return dst_fail(mut rt, err.kind, "${err.detail} at step $step_idx")
+                }
+            }
+
+            if dst_heal_and_drain(state, drv, acp_state, mut w, srv, router) is .Err(err) {
+                return dst_fail(mut rt, err.kind, "heal-and-drain: ${err.detail}")
+            }
+
+            let both_versions = w.acp_v1_turns > 0u64 && w.acp_v2_turns > 0u64
+            let _ = rt.always("no_invariant_violation", true)
+            for site in DST_MEM_SITES {
+                let reached = if site == "acp_v1_and_v2_turns" { both_versions } else { w.hits.contains(site) }
+                let _ = rt.sometimes(site, reached)
+            }
+            .Pass
+        }
+    }
+}
+
+// ============================================================================
+// Campaign 2: Real SimDisk Crash/Power-Loss Durability (Zero Bypass!)
+// ============================================================================
+
+priv struct DstPreCrashExpectations {
+    priv store_id: viz.core.StoreId
+    priv completed_turns: Vec<(viz.core.Operation, str)>
+    priv active_turn_chunks: Vec<(viz.core.Operation, str)>
+    priv non_steering_queue_ids: Vec<viz.core.QueueId>
+    priv steering_queue_ids: Vec<viz.core.QueueId>
+    priv timer_ids: Vec<viz.core.TimerId>
+    priv watch_ids: Vec<viz.core.SubscriptionId>
+    priv had_pending_questions: bool
+    priv blobs: Vec<(viz.core.BlobRef, Vec<u8>)>
+    priv receipts: Vec<(viz.core.Command, viz.core.Reply)>
+    priv sessions_count: u64
+}
+
+priv fn dst_verify_simdisk_post_crash(
+    srv2: http.TestServer,
+    post_snap: view viz.core.Snapshot,
+    post_store_id: viz.core.StoreId,
+    pre: DstPreCrashExpectations,
+) -> Option<DstErr> needs { http.Exchange, sql.Db } {
+    if post_store_id != pre.store_id {
+        return .Some(DstErr { kind: "sd_store_id_changed", detail: "StoreId changed across crash/restart" })
+    }
+    if !post_snap.questions.is_empty() { return .Some(DstErr { kind: "sd_questions_survived", detail: "pending questions survived recovery" }) }
+    let leftover = (try sql"SELECT COUNT(*) FROM turn_chunks".scalar<u64>()).ok() ?? 1u64
+    if leftover != 0u64 { return .Some(DstErr { kind: "sd_leftover_chunks", detail: "turn_chunks not flushed" }) }
+    if post_snap.queue.any({ q => q.state == .Steering }) { return .Some(DstErr { kind: "sd_steering_leftover", detail: "steering item not halted" }) }
+
+    for (op_id, expected_out) in pre.completed_turns {
+        let s = "${op_id.session.value}"; let q = "${op_id.sequence}"
+        if ((try sql"SELECT status FROM turns WHERE session=$s AND sequence=$q".scalar_opt<str>()).ok() ?? .None) != .Some("completed") {
+            return .Some(DstErr { kind: "sd_lost_completed_turn", detail: "completed turn ${op_id.sequence} lost" })
+        }
+        if ((try sql"SELECT body FROM entries WHERE session=$s AND sequence=$q AND kind='assistant'".scalar_opt<str>()).ok() ?? .None) != .Some(expected_out.clone()) {
+            return .Some(DstErr { kind: "sd_lost_completed_output", detail: "completed turn output mismatch" })
+        }
+    }
+    for (op_id, chunk_text) in pre.active_turn_chunks {
+        let s = "${op_id.session.value}"; let q = "${op_id.sequence}"
+        let got_st = (try sql"SELECT status FROM turns WHERE session=$s AND sequence=$q".scalar_opt<str>()).ok() ?? .None
+        if got_st != .Some("interrupted") {
+            let label = got_st ?? "<missing>"
+            let total_turns = (try sql"SELECT COUNT(*) FROM turns".scalar<u64>()).ok() ?? 0u64
+            return .Some(DstErr {
+                kind: "sd_active_not_interrupted",
+                detail: "active turn (${op_id.session.value}:${op_id.sequence}) status='$label' total_turns=$total_turns comp_checked=${pre.completed_turns.len()} post_rev=${post_snap.revision.value}",
+            })
+        }
+        if !chunk_text.is_empty() && ((try sql"SELECT body FROM entries WHERE session=$s AND sequence=$q AND kind='assistant'".scalar_opt<str>()).ok() ?? .None) != .Some(chunk_text.clone()) {
+            return .Some(DstErr { kind: "sd_chunks_not_flushed", detail: "turn_chunks not flushed to entries" })
+        }
+    }
+    for qid in pre.non_steering_queue_ids { if !post_snap.queue.any({ q => q.id == qid }) { return .Some(DstErr { kind: "sd_lost_queue_item", detail: "queue item lost" }) } }
+    for qid in pre.steering_queue_ids { if !post_snap.queue.any({ q => q.id == qid && q.state == .Halted }) { return .Some(DstErr { kind: "sd_steer_not_halted", detail: "steering item not halted" }) } }
+    for tid in pre.timer_ids { if !post_snap.timers.any({ tm => tm.id == tid }) { return .Some(DstErr { kind: "sd_lost_timer", detail: "timer lost" }) } }
+    for wid in pre.watch_ids { if !post_snap.watches.any({ wt => wt.id == wid }) { return .Some(DstErr { kind: "sd_lost_watch", detail: "watch lost" }) } }
+    for (bref, expected_bytes) in pre.blobs {
+        let g = srv2.get("/v1/blobs/${bref.digest.value}")
+        if g.status != 200u16 || g.body != expected_bytes { return .Some(DstErr { kind: "sd_lost_blob", detail: "blob lost or corrupted after crash" }) }
+    }
+    for (rcmd, rrep) in pre.receipts {
+        let rr = srv2.post_json("/v1/commands", rcmd)
+        let got_opt: Option<viz.core.Reply> = try rr.json<viz.core.Reply>()
+        let .Some(got) = got_opt else { return .Some(DstErr { kind: "sd_receipt_decode", detail: "receipt decode failed" }) }
+        if rr.status != 200u16 || !dst_same_semantic_reply(got, rrep) {
+            return .Some(DstErr { kind: "sd_receipt_mismatch", detail: "receipt replay diverged after crash" })
+        }
+    }
+    if ((try sql"SELECT COUNT(*) FROM sessions".scalar<u64>()).ok() ?? 0u64) < pre.sessions_count {
+        return .Some(DstErr { kind: "sd_lost_sessions", detail: "saved sessions lost" })
+    }
+    .None
+}
+
+priv fn dst_sync_simdisk_dirs(state_dir: str) needs { std.sys.Fs } {
+    for dir in ["/", state_dir.clone(), "/dst", "/dst-alt"] {
+        let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))
+    }
+}
+
+priv layer CutAfterCrashDisk(cut: std.sync.Shared<std.sync.Mutex<bool>>): std.sim.Disk needs { std.sim.Disk } {
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        if cut.with_mutex({ c => c }) {
+            fail std.sys.IoError { kind: .Other { code: std.sim.CUT_ERRNO }, path: "" }
+        }
+        std.sim.Disk.run(op)?
+    }
+    ..
+}
+
+/// Deterministic counter-backed Random so Boot 1 and Boot 2 ALWAYS mint distinct StoreIds
+/// if a database were ever recreated — making the StoreId survival check 100% non-vacuous!
+priv layer DstRandom(counter: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let seq = counter.with_mutex { mut c => c += 1u64; c }
+        let out = Vec.with_capacity<u8>(n)
+        for i in 0u64..n {
+            out.push(((seq * 31u64 + i * 17u64 + 7u64) % 251u64).to_u8())
+        }
+        out
+    }
+}
+
+priv fn dst_run_simdisk_tape(
+    mut t: std.Tape,
+    mut rt: verify.ReachTracker,
+    mutant: DstMutant = .None,
+    force_power_loss: bool = false,
+) -> verify.Check needs { std.Log, std.sys.Random, std.sys.Clock, std.sim.ClockCtrl, std.sim.Disk, std.sys.Fs, std.sys.Env } {
+    std.sim.ClockCtrl.reset()
+    std.sim.ClockCtrl.set_wall_base(DST_BASE_WALL_NS)
+    std.sim.ClockCtrl.set_mono(DST_BASE_MONO_NS)
+    let state_dir = "/dst-sd"
+    let db_path = "/dst-sd/viz.db"
+    let cfg_path = "/dst-sd/config.toml"
+    let _ = try std.sys.Fs.remove_tree(state_dir)
+    let ops1_opt: Option<viz.runtime.ServerOps> = try dst_setup_config(state_dir, cfg_path)
+    let .Some(ops1) = ops1_opt else {
+        return dst_fail(mut rt, "sd_config_failed", "SimDisk config setup failed")
+    }
+    dst_sync_simdisk_dirs(state_dir)
+    let faults = verify.swarm_fault_mask(mut t, DST_FAULT_COUNT)
+    let sse_key = viz.runtime.make_sse_hub_key()
+    let did_disk_crash = force_power_loss || (t.pick(2u64) == 0u64)
+
+    // Boot 1: drive real production stack over SQLite WAL (`synchronous = FULL`, `fullfsync = ON`) on SimDisk.
+    // On simulated power loss, `SimDisk.crash_from` runs BEFORE SQLite scope teardown and `CutAfterCrashDisk`
+    // freezes disk writes so `pool_close` cannot unlink or checkpoint `viz.db-wal` post-crash!
+    let pre_opt: Option<DstPreCrashExpectations> = .None
+    let power_cut = std.sync.Shared.new_mutex<bool>(false)
+    defer std.sync.Shared.release_mutex(move power_cut)
+    let boot1_err: Option<DstErr> = provide { CutAfterCrashDisk(power_cut) } {
+        provide { std.sys.SimFs } {
+            let lock_opt: Option<viz.runtime.StoreLock> = try viz.runtime.StoreLock.acquire(db_path)
+            let .Some(lock) = lock_opt else { return dst_fail(mut rt, "simdisk_lock_failed", "StoreLock acquire failed") }
+            defer viz.runtime.StoreLock.release(move lock)
+            try {
+                provide { sql.sqlite.Open(db_path, .{ busy_ms: 0u64, trusted: true }) } {
+                let .Ok(runtime) = try viz.runtime.Runtime.open(lock, state_dir, DST_MACHINE, ops1.config.agents) else {
+                    return dst_fail(mut rt, "simdisk_open_failed", "Runtime.open failed")
+                }
+                // Set synchronous=FULL + fullfsync=ON AFTER Runtime.open (Store.open sets NORMAL),
+                // so EVERY subsequent WAL commit is fsynced before returning and survives sudden power loss!
+                sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+                sql.sqlite.Sqlite.pragma_exec("fullfsync = ON")?
+                // Checkpoint initial DB header (WAL mode + schema + head/StoreId) durably to `viz.db`
+                // so subsequent uncheckpointed WAL transactions survive sudden power loss!
+                let _ = sql.sqlite.Sqlite.wal_checkpoint_mode(.Full)?
+                dst_sync_simdisk_dirs(state_dir)
+                let store_id = runtime.instance()
+                let state = viz.runtime.VizServerState.new(move runtime, .None)
+                defer { provide { viz.runtime.DiscordTransport.None } { state.release() } }
+                let acp_state = DstAcpState.new()
+                defer acp_state.release()
+                provide { DstAcpTransport(acp_state) } {
+                    let drv = std.sync.Shared.new_mutex(DstRuntimeDriver {
+                        pool: viz.runtime.AcpPool.new(ops1.config.idle_timeout_ns),
+                        ops: ops1,
+                    })
+                    defer std.sync.Shared.release_mutex_with(move drv) { move d =>
+                        let DstRuntimeDriver { pool, .. } = move d
+                        let _ = viz.runtime.AcpPool.close_all(move pool)
+                    }
+                    provide {
+                        http.SseHub.MemoryWithKey(sse_key, http.SseHubConfig { max_pending_per_conn: 1024u64 }),
+                        viz.runtime.VizExchange(state),
+                    } {
+                        let .Ok(srv) = try http.TestServer.new(http.Config { max_body: std.u64.MAX, max_chunked_wire: std.u64.MAX }) else {
+                            return dst_fail(mut rt, "sd_test_srv", "TestServer.new failed")
+                        }
+                        let .Ok(router) = try http.compile_exchange() else {
+                            return dst_fail(mut rt, "sd_router", "compile_exchange failed")
+                        }
+                        let w = DstWorld.new(1u64)
+                        let .Ok(init_snap) = dst_http_snapshot(srv) else { return dst_fail(mut rt, "sd_init_snap", "init snapshot failed") }
+                        w.c_live.observe(init_snap.clone()); w.c_flaky.observe(init_snap.clone())
+                        let _ = dst_open_sse(router, DST_LIVE_CONN, .Some(init_snap.sync_seq), .Some(init_snap.incarnation), 1u64, std.sys.Clock.now())
+                        let _ = dst_open_sse(router, DST_FLAKY_CONN, .Some(init_snap.sync_seq), .Some(init_snap.incarnation), 2u64, std.sys.Clock.now())
+                        w.next_sse_req_id = 3u64
+                        let _ = dst_drain_sse(mut w, srv, false)
+
+                        if dst_probe_http_endpoints(mut w, srv, false) is .Err(e) { return dst_fail(mut rt, e.kind, e.detail) }
+                        for s_i in 0u64..3u64 {
+                            match dst_issue(mut w, srv, .StartThread { title: "SD-$s_i", cwd: .Some("/dst") }) {
+                                .Ok(rep) => { if rep.allocated is .Some(.Thread(th)) { w.threads.push(th) } }
+                                .Err(e) => return dst_fail(mut rt, e.kind, e.detail)
+                            }
+                        }
+                        let att: Vec<viz.core.AttachmentSlot> = if !w.blobs.is_empty() { [viz.core.AttachmentSlot { position: 0u64, blob: w.blobs[0].0.clone() }] } else { [] }
+                        if dst_issue(mut w, srv, .Send { thread: w.threads[0].thread, prompt: "sd-done", attachments: att }, true) is .Err(e) { return dst_fail(mut rt, e.kind, e.detail) }
+                        if dst_pump_steps(8u64, state, drv, acp_state, mut w, srv, false) is .Err(e) { return dst_fail(mut rt, e.kind, e.detail) }
+
+                        if mutant == .None {
+                            for step_idx in 0u64..(DST_SIMDISK_STEPS / 2u64) {
+                                if dst_execute_op(t.pick(18u64), step_idx, mut t, faults, mut w, state, drv, acp_state, srv, router) is .Err(e) {
+                                    return dst_fail(mut rt, e.kind, "SimDisk boot1: ${e.detail}")
+                                }
+                                if dst_check_invariants(mut w, srv, drv, acp_state) is .Some(e) {
+                                    return dst_fail(mut rt, e.kind, "SimDisk boot1: ${e.detail}")
+                                }
+                            }
+                        }
+
+                        // Ensure fresh pre-crash active turn chunks, pending question, queue, timer, and watch
+                        // exist immediately before the crash point!
+                        let hold_t = match dst_issue(mut w, srv, .StartThread { title: "SD-Hold", cwd: .Some("/dst") }) {
+                            .Ok(rep) => match rep.allocated { .Some(.Thread(th)) => th, _ => w.threads[1] }
+                            .Err(e) => return dst_fail(mut rt, e.kind, e.detail)
+                        }
+                        let ask_t = match dst_issue(mut w, srv, .StartThread { title: "SD-Ask", cwd: .Some("/dst") }) {
+                            .Ok(rep) => match rep.allocated { .Some(.Thread(th)) => th, _ => w.threads[2] }
+                            .Err(e) => return dst_fail(mut rt, e.kind, e.detail)
+                        }
+                        if dst_issue(mut w, srv, .Send { thread: hold_t.thread, prompt: "dst-hold-crash" }) is .Err(e) { return dst_fail(mut rt, e.kind, e.detail) }
+                        if dst_issue(mut w, srv, .Send { thread: ask_t.thread, prompt: "dst-ask-crash" }) is .Err(e) { return dst_fail(mut rt, e.kind, e.detail) }
+                        if dst_pump_steps(6u64, state, drv, acp_state, mut w, srv, false) is .Err(e) { return dst_fail(mut rt, e.kind, e.detail) }
+
+                        if dst_issue(mut w, srv, .Queue { thread: hold_t.thread, prompt: "sd-queued" }) is .Err(e) { return dst_fail(mut rt, e.kind, e.detail) }
+                        let due = viz.core.Timestamp { value: dst_wall_ts().value + 600u64 * DST_SEC_NS }
+                        if dst_issue(mut w, srv, .AddTimerOnce { thread: w.threads[0].thread, due_at: due, prompt: "sd-timer" }) is .Err(e) { return dst_fail(mut rt, e.kind, e.detail) }
+                        if dst_issue(mut w, srv, .AddWatch { subscriber: w.threads[0].thread, mode: .All, targets: [hold_t.thread, ask_t.thread] }) is .Err(e) { return dst_fail(mut rt, e.kind, e.detail) }
+
+                        // Ensure newly created DB/WAL/config directory entries are synced before power loss.
+                        dst_sync_simdisk_dirs(state_dir)
+                        let .Ok(pre_snap) = dst_http_snapshot(srv) else { return dst_fail(mut rt, "sd_pre_snap", "pre snapshot failed") }
+                        let comp: Vec<(viz.core.Operation, str)> = []
+                        let chunks: Vec<(viz.core.Operation, str)> = []
+                        for tr in pre_snap.turns {
+                            if tr.status == .Completed { comp.push((tr.id, tr.output.clone())) }
+                            else if tr.status is .Running | .Stopping { chunks.push((tr.id, tr.output.clone())) }
+                        }
+                        let ns_q: Vec<viz.core.QueueId> = []; let st_q: Vec<viz.core.QueueId> = []
+                        for qi in pre_snap.queue { if qi.state == .Steering { st_q.push(qi.id) } else { ns_q.push(qi.id) } }
+                        pre_opt = .Some(DstPreCrashExpectations {
+                            store_id,
+                            completed_turns: comp,
+                            active_turn_chunks: chunks,
+                            non_steering_queue_ids: ns_q,
+                            steering_queue_ids: st_q,
+                            timer_ids: [tm.id for tm in pre_snap.timers],
+                            watch_ids: [wt.id for wt in pre_snap.watches],
+                            had_pending_questions: !pre_snap.questions.is_empty(),
+                            blobs: w.blobs.clone(),
+                            receipts: w.recorded_cmds.clone(),
+                            sessions_count: (try sql"SELECT COUNT(*) FROM sessions".scalar<u64>()).ok() ?? 0u64,
+                        })
+
+                        // REAL power-loss cut BEFORE clean SQLite scope teardown: crash SimDisk, then
+                        // freeze all subsequent disk writes so pool_close cannot checkpoint/unlink WAL!
+                        if did_disk_crash {
+                            std.sim.Disk.crash_from(mut t)
+                            power_cut.with_mutex { mut c => c = true }
+                        }
+                        .None
+                    }
+                }
+            }
+        } catch { _ => .Some(DstErr { kind: "simdisk_sql_open_failed", detail: "boot1 SQLite open failed" }) }
+        }
+    }
+    if boot1_err is .Some(err) { return dst_fail(mut rt, err.kind, "SimDisk boot1: ${err.detail}") }
+    let .Some(pre) = pre_opt else { return dst_fail(mut rt, "sd_missing_pre", "missing pre snapshot") }
+
+    // Mutation-gate hook: corrupt the first durable blob file on disk before Boot 2 verification!
+    if mutant == .CorruptPostCrashBlob && !pre.blobs.is_empty() {
+        let d = pre.blobs[0].0.digest
+        let bpath = std.path.join(std.path.join(std.path.join(state_dir, "blobs"), d.shard()), d.value.clone())
+        let _ = try std.sys.Fs.write(bpath, std.bytes.of_str("CORRUPTED-BY-MUTANT"))
+    }
+
+    // Boot 2: reopen SQLite on SimDisk, verify integrity_check + StoreId + durability + fresh Boot-2 SessionId!
+    let ops2_opt: Option<viz.runtime.ServerOps> = try dst_setup_config(state_dir, cfg_path)
+    let .Some(ops2) = ops2_opt else {
+        return dst_fail(mut rt, "sd_b2_config", "Boot 2 config reload failed")
+    }
+    let lock2_opt: Option<viz.runtime.StoreLock> = try viz.runtime.StoreLock.acquire(db_path)
+    let .Some(lock2) = lock2_opt else { return dst_fail(mut rt, "simdisk_relock_failed", "relock failed") }
+    defer viz.runtime.StoreLock.release(move lock2)
+    let boot2_did_fresh_mutation = false
+    let boot2_err: Option<DstErr> = try {
+        provide { sql.sqlite.Open(db_path, .{ busy_ms: 0u64 }) } {
+            let ic = (try sql"PRAGMA integrity_check".scalar<str>()).ok() ?? "error"
+            if ic != "ok" { return dst_fail(mut rt, "simdisk_integrity_failed", "integrity_check -> $ic") }
+            let .Ok(runtime2) = try viz.runtime.Runtime.open(lock2, state_dir, DST_MACHINE, ops2.config.agents) else {
+                return dst_fail(mut rt, "simdisk_reopen_failed", "Runtime.open failed after crash")
+            }
+            let post_store_id = runtime2.instance()
+            if (try runtime2.recover(dst_wall_ts())).is_err() { return dst_fail(mut rt, "simdisk_recover_failed", "Runtime.recover failed") }
+            let state2 = viz.runtime.VizServerState.new(move runtime2, .None)
+            defer { provide { viz.runtime.DiscordTransport.None } { state2.release() } }
+            let acp_state2 = DstAcpState.new()
+            defer acp_state2.release()
+            provide { DstAcpTransport(acp_state2) } {
+                let drv2 = std.sync.Shared.new_mutex(DstRuntimeDriver {
+                    pool: viz.runtime.AcpPool.new(ops2.config.idle_timeout_ns),
+                    ops: ops2,
+                })
+                defer std.sync.Shared.release_mutex_with(move drv2) { move d =>
+                    let DstRuntimeDriver { pool, .. } = move d
+                    let _ = viz.runtime.AcpPool.close_all(move pool)
+                }
+                provide {
+                    http.SseHub.MemoryWithKey(sse_key, http.SseHubConfig { max_pending_per_conn: 1024u64 }),
+                    viz.runtime.VizExchange(state2),
+                } {
+                    let .Ok(srv2) = try http.TestServer.new(http.Config { max_body: std.u64.MAX, max_chunked_wire: std.u64.MAX }) else {
+                        return dst_fail(mut rt, "sd_b2_srv", "boot2 TestServer failed")
+                    }
+                    let .Ok(router2) = try http.compile_exchange() else {
+                        return dst_fail(mut rt, "sd_b2_router", "boot2 router failed")
+                    }
+                    let .Ok(post_snap) = dst_http_snapshot(srv2) else { return dst_fail(mut rt, "sd_post_snap", "post snapshot failed") }
+                    // UNCONDITIONAL durability check — ZERO `if did_disk_crash` bypass!
+                    if dst_verify_simdisk_post_crash(srv2, post_snap, post_store_id, pre.clone()) is .Some(err) {
+                        return dst_fail(mut rt, err.kind, err.detail)
+                    }
+                    // Fresh deterministic SessionId per boot (boot_id = 2 -> SessionId 201/202)!
+                    let w2 = DstWorld.new(2u64)
+                    let .Ok(after_receipt_snap) = dst_http_snapshot(srv2) else { return dst_fail(mut rt, "sd_b2_snap", "boot2 snap failed") }
+                    let rev_before_b2 = after_receipt_snap.revision.value
+                    w2.c_live.observe(after_receipt_snap.clone())
+                    w2.c_flaky.observe(after_receipt_snap.clone())
+                    let _ = dst_open_sse(router2, DST_LIVE_CONN, .Some(after_receipt_snap.sync_seq), .Some(after_receipt_snap.incarnation), 1u64, std.sys.Clock.now())
+                    let _ = dst_open_sse(router2, DST_FLAKY_CONN, .Some(after_receipt_snap.sync_seq), .Some(after_receipt_snap.incarnation), 2u64, std.sys.Clock.now())
+                    w2.next_sse_req_id = 3u64
+                    let _ = dst_drain_sse(mut w2, srv2, false)
+                    for conv in after_receipt_snap.catalog.threads { w2.threads.push(conv.target) }
+                    for tr in after_receipt_snap.turns {
+                        if tr.status == .Completed { let _ = w2.completed_turn_ops.insert(tr.id) }
+                    }
+
+                    // Issue genuine NEW post-crash mutation and verify revision advances!
+                    let fresh_rep = match dst_issue(mut w2, srv2, .StartThread { title: "Boot2Fresh", cwd: .Some("/dst") }) {
+                        .Ok(r) => r
+                        .Err(e) => return dst_fail(mut rt, e.kind, "Boot2 fresh thread: ${e.detail}")
+                    }
+                    if !(fresh_rep.result is .Accepted(new_rev) && new_rev.value > rev_before_b2) {
+                        return dst_fail(mut rt, "sd_b2_no_advance", "Boot2 fresh mutation did not advance Store revision")
+                    }
+                    if fresh_rep.allocated is .Some(.Thread(th)) { w2.threads.push(th) }
+                    boot2_did_fresh_mutation = true
+
+                    for step_idx in 0u64..(DST_SIMDISK_STEPS / 2u64) {
+                        if dst_execute_op(t.pick(12u64), 100u64 + step_idx, mut t, faults, mut w2, state2, drv2, acp_state2, srv2, router2) is .Err(e) {
+                            return dst_fail(mut rt, e.kind, "SimDisk boot2: ${e.detail}")
+                        }
+                        if dst_check_invariants(mut w2, srv2, drv2, acp_state2) is .Some(e) {
+                            return dst_fail(mut rt, e.kind, "SimDisk boot2: ${e.detail}")
+                        }
+                    }
+                    if dst_heal_and_drain(state2, drv2, acp_state2, mut w2, srv2, router2) is .Err(e) {
+                        return dst_fail(mut rt, e.kind, "SimDisk boot2 heal: ${e.detail}")
+                    }
+                    .None
+                }
+            }
+        }
+    } catch { _ => .Some(DstErr { kind: "simdisk_sql_reopen_failed", detail: "boot2 SQLite open failed" }) }
+    if boot2_err is .Some(err) { return dst_fail(mut rt, err.kind, "SimDisk boot2: ${err.detail}") }
+
+    let _ = rt.always("no_invariant_violation", true)
+    if !force_power_loss {
+        let _ = rt.sometimes("simdisk_process_crash_recovered", !did_disk_crash && !pre.active_turn_chunks.is_empty() && pre.had_pending_questions)
+    }
+    let _ = rt.sometimes("simdisk_power_loss_recovered", did_disk_crash)
+    let _ = rt.sometimes("simdisk_blobs_and_receipts_survived", !pre.blobs.is_empty() && !pre.receipts.is_empty())
+    let _ = rt.sometimes("simdisk_boot2_fresh_mutations", boot2_did_fresh_mutation)
+    .Pass
+}
+
+// ============================================================================
+// Test 1: Pinned Minimal Deterministic Regressions (Run BEFORE Random Swarm!)
+// ============================================================================
+
+test "DST pinned regressions: delayed steer, premature Ended, complete agent_message, incarnation resync, mid-turn Select, AcpPool busy-idle, SimDisk crash" {
+    let fixed_env = std.sys.EnvMap.from([("PATH", "/usr/bin")])?
+    provide { std.Log.Null, std.sim.SimClockStore(), std.sim.SimClock, std.sys.Random.Fixed, std.sys.MemFs, std.sys.Env.Fixed(fixed_env.clone()), sql.sqlite.Memory } {
+        std.sim.ClockCtrl.reset()
+        std.sim.ClockCtrl.set_wall_base(DST_BASE_WALL_NS)
+        std.sim.ClockCtrl.set_mono(DST_BASE_MONO_NS)
+        let ops = dst_setup_config("/dst-pin", "/dst-pin/config.toml")?
+        dst_reset_mem_db()?
+        let runtime = viz.runtime.Runtime.open_memory(DST_MACHINE, "/dst", "/dst-pin/blobs", ops.config.agents)?
+        let state = viz.runtime.VizServerState.new(move runtime, .None)
+        defer { provide { viz.runtime.DiscordTransport.None } { state.release() } }
+        let acp_state = DstAcpState.new()
+        defer acp_state.release()
+
+        provide { DstAcpTransport(acp_state) } {
+            let drv = std.sync.Shared.new_mutex(DstRuntimeDriver {
+                pool: viz.runtime.AcpPool.new(ops.config.idle_timeout_ns),
+                ops,
+            })
+            defer std.sync.Shared.release_mutex_with(move drv) { move d =>
+                let DstRuntimeDriver { pool, .. } = move d
+                let _ = viz.runtime.AcpPool.close_all(move pool)
+            }
+            provide {
+                http.SseHub.MemoryWithKey(viz.runtime.make_sse_hub_key(), http.SseHubConfig { max_pending_per_conn: 1024u64 }),
+                viz.runtime.VizExchange(state),
+            } {
+                let srv = http.TestServer.new(http.Config { max_body: std.u64.MAX, max_chunked_wire: std.u64.MAX })?
+                let router = http.compile_exchange()?
+                let w = DstWorld.new(1u64)
+                let .Ok(init_snap) = dst_http_snapshot(srv) else { assert false; return }
+                w.c_live.observe(init_snap.clone())
+                w.c_flaky.observe(init_snap.clone())
+                assert dst_open_sse(router, DST_LIVE_CONN, .Some(init_snap.sync_seq), .Some(init_snap.incarnation), 1u64, std.sys.Clock.now()) == .Ok(200u16)
+                assert dst_open_sse(router, DST_FLAKY_CONN, .Some(init_snap.sync_seq), .Some(init_snap.incarnation), 2u64, std.sys.Clock.now()) == .Ok(200u16)
+                w.next_sse_req_id = 3u64
+                assert dst_drain_sse(mut w, srv, false).is_ok()
+
+                // Regression 1: Duplicate steering under delayed multi-tick ack -> EXACT 1 outbound ACP frame + exact indexed entry!
+                let .Ok(r_beta) = dst_issue(mut w, srv, .StartThread {
+                    title: "PinBeta", cwd: .Some("/dst"),
+                    selection: .Some(viz.core.AgentSelection { harness: (try viz.core.HarnessName.parse("beta")).ok() }),
+                }) else { assert false; return }
+                let .Some(.Thread(tb)) = r_beta.allocated else { assert false; return }
+                w.threads.push(tb)
+                assert dst_issue(mut w, srv, .Send { thread: tb.thread, prompt: "dst-hold-pin1" }).is_ok()
+                assert dst_pump_steps(4u64, state, drv, acp_state, mut w, srv, false).is_ok()
+                acp_state.set_steer_mode(tb, .DelayedConfirm)
+                assert dst_issue(mut w, srv, .Send { thread: tb.thread, prompt: "pin-delayed-steer" }).is_ok()
+                // Pump across 5 ticks while delayed ack is held for 2 ticks -> MUST emit exactly 1 steer frame!
+                assert dst_pump_steps(5u64, state, drv, acp_state, mut w, srv, false).is_ok()
+                assert acp_state.steer_frame_count(tb, "pin-delayed-steer") == 1u64
+                assert dst_check_invariants(mut w, srv, drv, acp_state).is_none()
+                let _ = acp_state.complete_all_held(" pin1-done")
+                assert dst_pump_steps(3u64, state, drv, acp_state, mut w, srv, false).is_ok()
+
+                // Regression 2: Premature .Ended while turn_status is .Accepted (e.g., partial stdin write stalled on WouldBlock)
+                // -> clean .Mismatch recovery without crashing Store!
+                let .Ok(r_early) = dst_issue(mut w, srv, .StartThread { title: "PinEarly", cwd: .Some("/dst") }) else { assert false; return }
+                let .Some(.Thread(te)) = r_early.allocated else { assert false; return }
+                w.threads.push(te)
+                // Warm up thread `te` first so the runner is already ready.
+                assert dst_issue(mut w, srv, .Send { thread: te.thread, prompt: "pin-early-warm" }).is_ok()
+                assert dst_pump_steps(5u64, state, drv, acp_state, mut w, srv, false).is_ok()
+                // Submit turn and run 1 tick so dispatch calls AcpRunner.begin (turn is now .Accepted with prompt in write buffer),
+                // THEN arm partial write stall + inject premature V2 [messageId, state_update: idle] before .Started!
+                assert dst_issue(mut w, srv, .Send { thread: te.thread, prompt: "pin-early-ended" }).is_ok()
+                assert dst_step_production_and_publish(state, drv, acp_state, mut w, srv, false).is_ok()
+                let early_req_id = drv.with_mutex { d =>
+                    match d.pool.find_index(te) {
+                        .Some(idx) => match d.pool.runner_view(idx).core.request {
+                            .Some(rid) => rid.value
+                            .None => 0i64
+                        }
+                        .None => 0i64
+                    }
+                }
+                assert early_req_id > 0i64
+                acp_state.inner.with_mutex { mut st =>
+                    st.chunked_io = true
+                    for p in mut st.procs {
+                        if p.target == te {
+                            p.write_stall_count = 4u64
+                            if (try dst_rpc_ok(jsonrpc.Id.int(early_req_id), "{\"messageId\":\"u-early\"}")) is .Ok(m) {
+                                if (try dst_upd(p.agent.active_session, "{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"stopReason\":\"end_turn\"}")) is .Ok(f) {
+                                    p.push_stdout_frames([m, f])
+                                }
+                            }
+                        }
+                    }
+                }
+                assert dst_pump_steps(4u64, state, drv, acp_state, mut w, srv, false).is_ok()
+                acp_state.inner.with_mutex { mut st => st.chunked_io = false }
+                let .Ok(s_early) = dst_http_snapshot(srv) else { assert false; return }
+                assert s_early.turns.any({ tr => tr.target == te && tr.status == .Interrupted })
+                assert dst_check_invariants(mut w, srv, drv, acp_state).is_none()
+
+                // Regression 3: Complete agent_message without agent_message_chunk!
+                let .Ok(r_alpha) = dst_issue(mut w, srv, .StartThread { title: "PinAlpha", cwd: .Some("/dst") }) else { assert false; return }
+                let .Some(.Thread(ta)) = r_alpha.allocated else { assert false; return }
+                w.threads.push(ta)
+                assert dst_issue(mut w, srv, .Send { thread: ta.thread, prompt: "dst-complete-msg-pin3" }).is_ok()
+                assert dst_pump_steps(5u64, state, drv, acp_state, mut w, srv, false).is_ok()
+                let .Ok(s_cm) = dst_http_snapshot(srv) else { assert false; return }
+                assert s_cm.turns.any({ tr => tr.target == ta && tr.status == .Completed && tr.output == "complete(alpha):dst-complete-msg-pin3" })
+                assert dst_check_invariants(mut w, srv, drv, acp_state).is_none()
+
+                // Regression 4: EventIncarnation mismatch forces resync through real VizExchange.on_send!
+                assert dst_resync_flaky(mut w, srv, router, true).is_ok()
+                assert w.hits.contains("flaky_incarnation_resync")
+                assert dst_check_invariants(mut w, srv, drv, acp_state).is_none()
+
+                // Regression 5: Mid-turn Intent.Select retires warm runner on turn completion!
+                assert dst_issue(mut w, srv, .Send { thread: ta.thread, prompt: "dst-hold-select" }).is_ok()
+                assert dst_pump_steps(4u64, state, drv, acp_state, mut w, srv, false).is_ok()
+                assert dst_issue(mut w, srv, .Select {
+                    thread: ta.thread,
+                    selection: viz.core.AgentSelection { harness: (try viz.core.HarnessName.parse("beta")).ok() },
+                }).is_ok()
+                let _ = acp_state.complete_all_held(" select-done")
+                assert dst_pump_steps(3u64, state, drv, acp_state, mut w, srv, false).is_ok()
+                assert drv.with_mutex { d => d.pool.find_index(ta).is_none() }
+                assert dst_check_invariants(mut w, srv, drv, acp_state).is_none()
+
+                // Regression 6: AcpPool busy-idle protection — active turn never evicted past TTL; idle runner evicted once TTL elapsed!
+                assert dst_issue(mut w, srv, .Send { thread: ta.thread, prompt: "dst-hold-busy-ttl" }).is_ok()
+                assert dst_pump_steps(4u64, state, drv, acp_state, mut w, srv, false).is_ok()
+                std.sim.ClockCtrl.advance(DST_IDLE_TTL_NS + DST_SEC_NS)
+                assert dst_pump_steps(2u64, state, drv, acp_state, mut w, srv, false).is_ok()
+                assert drv.with_mutex { d => d.pool.find_index(ta).is_some() }
+                let _ = acp_state.complete_all_held(" ttl-done")
+                assert dst_pump_steps(3u64, state, drv, acp_state, mut w, srv, false).is_ok()
+                std.sim.ClockCtrl.advance(DST_IDLE_TTL_NS + DST_SEC_NS)
+                assert dst_pump_steps(2u64, state, drv, acp_state, mut w, srv, false).is_ok()
+                assert drv.with_mutex { d => d.pool.find_index(ta).is_none() }
+                assert dst_check_invariants(mut w, srv, drv, acp_state).is_none()
+            }
+        }
+    }
+
+    // Regression 7: Pinned deterministic SimDisk power-loss survival (zero bypasses, real WAL + StoreId + blob survival).
+    let pin_rng = std.sync.Shared.new_mutex<u64>(77u64)
+    defer std.sync.Shared.release_mutex(move pin_rng)
+    provide { std.Log.Null, DstRandom(pin_rng), std.sim.SimClockStore(), std.sim.SimClock, std.sim.SimDisk(), std.sys.Env.Fixed(move fixed_env) } {
+        provide { std.sys.SimFs } {
+            let pin_rt = verify.ReachTracker.new()
+            let pin_proof = verify.simulate_with(
+                "pin_simdisk_power_loss",
+                verify.CampaignOptions { seed: 777u64, trials: 1u64, max_steps: 4u64, shrink_replays: 1u64 },
+                mut pin_rt,
+                { mut t, mut rt => dst_run_simdisk_tape(mut t, mut rt, .None, true) },
+            )
+            pin_proof.assert_ok()
+        }
+    }
+}
+
+// ============================================================================
+// Test 2: Mutation Gate (`verify.breaks` + `verify.all_break` across 5 mutants)
+// ============================================================================
+
+test "DST mutation gate: 5 intentional mutants caught by verify.breaks + verify.all_break" {
+    let fixed_env = std.sys.EnvMap.from([("PATH", "/usr/bin")])?
+    let checks: Vec<verify.BreakVerdict> = []
+
+    provide { std.Log.Null, std.sim.SimClockStore(), std.sim.SimClock, std.sys.Random.Fixed, std.sys.MemFs, std.sys.Env.Fixed(fixed_env.clone()), sql.sqlite.Memory } {
+        let m1_rt = verify.ReachTracker.new()
+        let p1 = verify.simulate_with(
+            "mutant_drop_live_delta",
+            verify.CampaignOptions { seed: 11u64, trials: 4u64, max_steps: 12u64, shrink_replays: 4u64 },
+            mut m1_rt,
+            { mut t, mut rt => dst_run_memory_tape(mut t, mut rt, .DropLiveDelta) },
+        )
+        checks.push(verify.breaks("drop_live_delta", p1, verify.BreakOptions { op: .Some("c_live_drift"), kind: .None }))
+
+        let m2_rt = verify.ReachTracker.new()
+        let p2 = verify.simulate_with(
+            "mutant_dup_steer_frame",
+            verify.CampaignOptions { seed: 22u64, trials: 4u64, max_steps: 12u64, shrink_replays: 4u64 },
+            mut m2_rt,
+            { mut t, mut rt => dst_run_memory_tape(mut t, mut rt, .DuplicateSteerFrame) },
+        )
+        checks.push(verify.breaks("duplicate_steer_frame", p2, verify.BreakOptions { op: .Some("steer_frame_count"), kind: .None }))
+
+        let m3_rt = verify.ReachTracker.new()
+        let p3 = verify.simulate_with(
+            "mutant_corrupt_receipt",
+            verify.CampaignOptions { seed: 33u64, trials: 4u64, max_steps: 12u64, shrink_replays: 4u64 },
+            mut m3_rt,
+            { mut t, mut rt => dst_run_memory_tape(mut t, mut rt, .CorruptReceiptReply) },
+        )
+        checks.push(verify.breaks("corrupt_receipt_reply", p3, verify.BreakOptions { op: .Some("idempotent_retry_mismatch"), kind: .None }))
+
+        let m4_rt = verify.ReachTracker.new()
+        let p4 = verify.simulate_with(
+            "mutant_mismatch_tick_probe",
+            verify.CampaignOptions { seed: 44u64, trials: 4u64, max_steps: 12u64, shrink_replays: 4u64 },
+            mut m4_rt,
+            { mut t, mut rt => dst_run_memory_tape(mut t, mut rt, .MismatchTickProbe) },
+        )
+        checks.push(verify.breaks("mismatch_tick_probe", p4, verify.BreakOptions { op: .Some("tick_probe_mismatch"), kind: .None }))
+    }
+
+    // Mutant 5: post-crash SimDisk blob corruption proves SimDisk durability oracle is non-vacuous!
+    let m5_rng = std.sync.Shared.new_mutex<u64>(55u64)
+    defer std.sync.Shared.release_mutex(move m5_rng)
+    provide { std.Log.Null, DstRandom(m5_rng), std.sim.SimClockStore(), std.sim.SimClock, std.sim.SimDisk(), std.sys.Env.Fixed(move fixed_env) } {
+        provide { std.sys.SimFs } {
+            let m5_rt = verify.ReachTracker.new()
+            let p5 = verify.simulate_with(
+                "mutant_corrupt_simdisk_blob",
+                verify.CampaignOptions { seed: 55u64, trials: 2u64, max_steps: 8u64, shrink_replays: 2u64 },
+                mut m5_rt,
+                { mut t, mut rt => dst_run_simdisk_tape(mut t, mut rt, .CorruptPostCrashBlob, true) },
+            )
+            checks.push(verify.breaks("corrupt_simdisk_blob", p5, verify.BreakOptions { op: .Some("sd_lost_blob"), kind: .None }))
+        }
+    }
+
+    match verify.all_break(checks) {
+        .Ok(caught) => assert caught == 5u64
+        .Err(why) => std.r#test.fail_msg("DST mutation gate failed: $why")
+    }
+}
+
+// ============================================================================
+// Test 3: Full-System Memory DST Campaign
+// ============================================================================
+
+@timeout(ms: 180_000)
+test "DST: full-system deterministic simulator (production Runtime + AcpPool + AcpRunner + VizExchange + SseHub + Clients)" {
+    let seed = provide { std.sys.SystemEnv } { dst_env_seed(DST_SEED) }
+    let replay_tok = provide { std.sys.SystemEnv } { std.sys.Env.var("VIZ_DST_REPLAY") ?? "" }
+    let fixed_env = std.sys.EnvMap.from([("PATH", "/usr/bin")])?
+    provide { std.Log.Null, std.sim.SimClockStore(), std.sim.SimClock, std.sys.Random.Fixed, std.sys.MemFs, std.sys.Env.Fixed(move fixed_env), sql.sqlite.Memory } {
+        if !replay_tok.is_empty() {
+            let rrt = verify.ReachTracker.new()
+            match verify.replay_simulate(replay_tok, mut rrt, { mut t, mut rt => dst_run_memory_tape(mut t, mut rt) }) {
+                .Ok(.Pass) => return
+                .Ok(.Reject) => { std.r#test.fail_msg("VIZ_DST_REPLAY=$replay_tok rejected"); return }
+                .Ok(.Fail { op, detail, .. }) => { std.r#test.fail_msg("VIZ_DST_REPLAY=$replay_tok failed ($op: $detail)"); return }
+                .Err(why) => { std.r#test.fail_msg("VIZ_DST_REPLAY=$replay_tok error: $why"); return }
+            }
+        }
+        let rt = verify.ReachTracker.new()
+        rt.expect(.Always, "no_invariant_violation")
+        for site in DST_MEM_SITES { rt.expect(.Sometimes, site) }
+
+        let proof = verify.simulate_with(
+            "viz_dst_full_system",
+            verify.CampaignOptions { seed, trials: DST_TRIALS, max_steps: DST_STEPS, shrink_replays: 64u64 },
+            mut rt,
+            { mut t, mut rt => dst_run_memory_tape(mut t, mut rt) },
+        )
+        match proof {
+            .Sampled { .. } | .Proved { .. } => rt.assert_all()
+            .Violated { detail, .. } => {
+                let tok = verify.Proof.token(proof) ?? ""
+                std.r#test.fail_msg("DST failed: $detail\n${rt.summary()}\nreplay with VIZ_DST_REPLAY=$tok")
+            }
+            .Bounded { .. } | .Unknown { .. } => proof.assert_ok()
+        }
+        assert(proof is .Sampled { .. } | .Proved { .. })
+    }
+}
+
+// ============================================================================
+// Test 4: Real SimDisk Crash/Power-Loss Durability Campaign
+// ============================================================================
+
+@tag("host")
+@timeout(ms: 180_000)
+test "DST SimDisk: power-loss & crash durability across real SimDisk + SQLite WAL + production Runtime + AcpPool" {
+    let seed = provide { std.sys.SystemEnv } { dst_env_seed(DST_SIMDISK_SEED) }
+    let replay_tok = provide { std.sys.SystemEnv } { std.sys.Env.var("VIZ_DST_SIMDISK_REPLAY") ?? "" }
+    let fixed_env = std.sys.EnvMap.from([("PATH", "/usr/bin")])?
+    let sd_rng = std.sync.Shared.new_mutex<u64>(seed)
+    defer std.sync.Shared.release_mutex(move sd_rng)
+    provide { std.Log.Null, DstRandom(sd_rng), std.sim.SimClockStore(), std.sim.SimClock, std.sim.SimDisk(), std.sys.Env.Fixed(move fixed_env) } {
+        provide { std.sys.SimFs } {
+            if !replay_tok.is_empty() {
+                let rrt = verify.ReachTracker.new()
+                match verify.replay_simulate(replay_tok, mut rrt, { mut t, mut rt => dst_run_simdisk_tape(mut t, mut rt) }) {
+                    .Ok(.Pass) => return
+                    .Ok(.Reject) => { std.r#test.fail_msg("VIZ_DST_SIMDISK_REPLAY=$replay_tok rejected"); return }
+                    .Ok(.Fail { op, detail, .. }) => { std.r#test.fail_msg("VIZ_DST_SIMDISK_REPLAY=$replay_tok failed ($op: $detail)"); return }
+                    .Err(why) => { std.r#test.fail_msg("VIZ_DST_SIMDISK_REPLAY=$replay_tok error: $why"); return }
+                }
+            }
+            let rt = verify.ReachTracker.new()
+            rt.expect(.Always, "no_invariant_violation")
+            for site in DST_SD_SITES { rt.expect(.Sometimes, site) }
+
+            let proof = verify.simulate_with(
+                "viz_dst_simdisk_crash",
+                verify.CampaignOptions { seed, trials: DST_SIMDISK_TRIALS, max_steps: DST_SIMDISK_STEPS, shrink_replays: 32u64 },
+                mut rt,
+                { mut t, mut rt => dst_run_simdisk_tape(mut t, mut rt) },
+            )
+            match proof {
+                .Sampled { .. } | .Proved { .. } => rt.assert_all()
+                .Violated { detail, .. } => {
+                    let tok = verify.Proof.token(proof) ?? ""
+                    std.r#test.fail_msg("DST SimDisk failed: $detail\n${rt.summary()}\nreplay with VIZ_DST_SIMDISK_REPLAY=$tok")
+                }
+                .Bounded { .. } | .Unknown { .. } => proof.assert_ok()
+            }
+            assert(proof is .Sampled { .. } | .Proved { .. })
+        }
+    }
+}

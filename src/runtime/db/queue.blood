@@ -815,23 +815,6 @@ pub fn Store.next_steering_work(s: Store, target: viz.core.Target) -> Option<viz
     })?
 }
 
-pub fn Store.next_queued_work(s: Store, target: viz.core.Target) -> Option<viz.core.QueueId> needs { sql.Db } fails { sql.Error } {
-    let _ = s.machine
-    if !valid_sql_id(target.thread.value) { return .None }
-    sql.tx(|mut tx: sql.Tx| -> Option<viz.core.QueueId> {
-        let .Some(flags) = thread_flags_tx(mut tx, target)? else { return .None }
-        if flags.archived == 1 || flags.halted == 1 { return .None }
-        let tid = target.thread.value
-        if active_turn_status_tx(mut tx, tid)?.is_some()
-            || has_queue_state_tx(mut tx, tid, "steering")?
-            || has_pending_question_tx(mut tx, target)?
-        {
-            return .None
-        }
-        tx.scalar_opt<u64>(sql"SELECT id FROM queue WHERE state='waiting' AND thread_id=$tid ORDER BY position ASC, id ASC LIMIT 1")?.map { move id => viz.core.QueueId { value: id } }
-    })?
-}
-
 pub fn Store.ready_queued_work(s: Store) -> Vec<(viz.core.Target, viz.core.QueueId)> needs { sql.Db } fails { sql.Error } {
     let _ = s.machine
     let rows = sql"""
@@ -854,11 +837,6 @@ ORDER BY q.thread_id ASC, q.position ASC, q.id ASC
         }
     }
     out
-}
-
-pub fn Store.next_queue_id(s: Store) -> u64 needs { sql.Db } fails { sql.Error } {
-    let _ = s.machine
-    sql"SELECT next_queue FROM head WHERE singleton=1".scalar<u64>()?
 }
 
 pub fn Store.dispatch_queued(

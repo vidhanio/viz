@@ -113,16 +113,17 @@ pub fn Runtime.thread_runtime_meta(r: Runtime, target: viz.core.Target) -> Optio
 pub fn Runtime.ready_unattempted_turns(r: Runtime) -> Vec<ReadyTurnDispatch> needs { sql.Db } fails { Error } {
     r.store.ready_unattempted_turns() catch { _ => fail Error.Storage }
 }
+
+pub fn Runtime.tick_probe(r: Runtime, now: viz.core.Timestamp) -> TickProbe needs { sql.Db } fails { Error } {
+    r.store.tick_probe(now) catch { _ => fail Error.Storage }
+}
+
 pub fn Runtime.blobs_clone(r: Runtime) -> BlobStore { r.blobs.clone() }
 pub fn Runtime.agents_view(r: Runtime) -> view viz.core.AgentCatalog from { r } { r.store.agents_view() }
 
 @inline
 pub fn Runtime.with_store<T>(mut r: Runtime, body: |mut Store| -> T from { body } fails E) -> T fails E {
     body(mut r.store)?
-}
-
-pub fn Runtime.take_pending_wipes(mut r: Runtime) -> Vec<viz.core.Target> {
-    std.mem.replace(mut r.pending_wipes, [])
 }
 
 pub fn Runtime.events_since(r: Runtime, since: viz.core.SyncSeq) -> Option<(viz.core.SyncSeq, Vec<viz.core.Delta>)> {
@@ -134,14 +135,6 @@ pub fn Runtime.find_thread_for_connector(
     binding: viz.core.ConnectorRef,
 ) -> Option<(viz.core.Target, bool)> needs { sql.Db } {
     (try r.store.find_thread_for_connector(binding)).ok().unwrap_or(.None)
-}
-
-pub fn Runtime.find_connector_for_thread(
-    r: Runtime,
-    thread: viz.core.Thread,
-    kind: viz.core.ConnectorKind,
-) -> Option<viz.core.ConnectorProfile> needs { sql.Db } {
-    (try r.store.find_connector_for_thread(thread, kind)).ok().unwrap_or(.None)
 }
 
 priv fn compute_repeating_due(
@@ -203,10 +196,6 @@ pub fn Runtime.record_usage(
     move report: UsageReport,
 ) -> bool needs { sql.Db } fails { Error } {
     r.store.record_usage(target, move report) catch { _ => fail Error.Storage }
-}
-
-pub fn Runtime.next_timer_due(r: Runtime) -> Option<viz.core.Timestamp> needs { sql.Db } {
-    (try r.store.next_timer_due()).ok().unwrap_or(.None)
 }
 
 pub fn Runtime.tick_timers(

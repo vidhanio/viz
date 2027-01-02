@@ -154,8 +154,9 @@ token_env = "VIZ_API_TOKEN"
             assert(gc.removed == 1u64 && gc.retained == 0u64)
 
             // 6. TcpProxyExchange opens upstream Unix SSE BEFORE writing response head:
-            //    invalid `?since=abc` returns HTTP 400 directly instead of 200 text/event-stream!
-            let bad_sse_req = http.ClientRequest.new(.Get, "$url/v1/events?since=abc")
+            //    invalid `?since=notanumber` returns HTTP 400 immediately instead of hanging 200 text/event-stream!
+            let bad_sse_timer = std.time.Timer.start()
+            let bad_sse_req = http.ClientRequest.new(.Get, "$url/v1/events?since=notanumber")
                 .with_header("Authorization", "Bearer $HFED_TOKEN")?
             let bad_sse_cfg = http.StreamConfig {
                 allow_http: true,
@@ -168,10 +169,42 @@ token_env = "VIZ_API_TOKEN"
             let bad_status = bad_sse.status()
             http.HttpStream.close(move bad_sse)
             assert(bad_status == 400u16)
+            assert(bad_sse_timer.elapsed_ms() < 5_000u64)
 
             server
         }
-        proc_shutdown_server(move srv, cfg)?
+
+        // 7. TCP proxy SSE stream closes promptly (EOF/disconnect, NOT zombie keepalive timeout) when daemon stops!
+        let close_link = viz.runtime.HttpClient.open_http(url, .Some(std.Redacted.new(HFED_TOKEN.clone())))
+        defer viz.runtime.HttpClient.close(move close_link)
+        let (srv_to_stop, close_es) = {
+            errdefer proc_abort_server(move srv)
+            let es_open = close_link.open_events(.None, 5_000u64)?
+            errdefer viz.runtime.EventStream.close(move es_open)
+            let .Some(.Hello(_)) = es_open.next_event()? else { assert(false); proc_abort_server(move srv); viz.runtime.EventStream.close(move es_open); return }
+            (move srv, move es_open)
+        }
+        defer viz.runtime.EventStream.close(move close_es)
+
+        proc_shutdown_server(move srv_to_stop, cfg)?
+
+        let close_timer = std.time.Timer.start()
+        let saw_closed = false
+        loop {
+            match (try close_es.next_event()) {
+                .Ok(.Some(_)) => {
+                    if close_timer.elapsed_ms() >= 4_000u64 { break }
+                }
+                .Ok(.None) => break
+                .Err(.Transport(_)) => {
+                    saw_closed = true
+                    break
+                }
+                .Err(_) => break
+            }
+        }
+        assert(saw_closed)
+        assert(close_timer.elapsed_ms() < 4_000u64)
     }
 }
 

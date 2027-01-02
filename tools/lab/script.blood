@@ -300,6 +300,11 @@ priv fn Script.play(mut a: Script, frame: str) -> Vec<str> fails { jsonrpc.Error
                 frames.push(jsonrpc.encode_request(jsonrpc.Request.with_params_raw(jsonrpc.Id.str("question"), move method, move body)?)?)
             } else if verb == "hold" {
                 a.held = .Some(id)
+            } else if verb == "burst" {
+                for i in 0u64..250u64 {
+                    frames.push(chunk(" b$i")?)
+                }
+                frames.push(a.stop(id, "end_turn")?)
             } else {
                 let version = if a.v2 { "v2" } else { "v1" }
                 let opened = a.opened.clone()

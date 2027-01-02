@@ -225,24 +225,27 @@ test "Runtime.drive isolates worker usage persistence failures without aborting 
                     instructions: "", pinned: .Some(.V2),
                 }
             }
-            let workers = Vec.new_linear<Worker>()
-            defer std.Vec.drain_with(move workers) { move worker => Worker.close(move worker) }
-            let w1 = Worker.launch(mk_job(t1, r.store.thread_directory(t1)?, 10u64, alpha_h.clone()), viz.core.SessionGen { value: 1 }, acp.Version.V2, .None, WorkerRoutingEnv {})?
-            workers.push_linear(move w1)
-            let w2 = Worker.launch(mk_job(t2, r.store.thread_directory(t2)?, 11u64, alpha_h), viz.core.SessionGen { value: 2 }, acp.Version.V2, .None, WorkerRoutingEnv {})?
-            workers.push_linear(move w2)
-            workers[0].core.record_tokens(acp.Tokens {
-                total_tokens: 15, input_tokens: .Some(10), output_tokens: .Some(5),
-                thought_tokens: .None, cached_read_tokens: .None, cached_write_tokens: .None,
-            })
-            let pool = WarmPool.new(60_000_000_000u64)
+            let acp_state = ProcessAcpState.new()
+            defer acp_state.release()
+            provide { ProcessAcpTransport(acp_state) } {
+                let pool = AcpPool.new(60_000_000_000u64)
+                defer { let _ = AcpPool.close_all(move pool) }
+                let w1 = AcpRunner.launch(mk_job(t1, r.store.thread_directory(t1)?, 10u64, alpha_h.clone()), viz.core.SessionGen { value: 1 }, acp.Version.V2, .None, AcpRoutingEnv {})?
+                pool.push(move w1)
+                let w2 = AcpRunner.launch(mk_job(t2, r.store.thread_directory(t2)?, 11u64, alpha_h), viz.core.SessionGen { value: 2 }, acp.Version.V2, .None, AcpRoutingEnv {})?
+                pool.push(move w2)
+                pool.runners[0].core.record_tokens(acp.Tokens {
+                    total_tokens: 15, input_tokens: .Some(10), output_tokens: .Some(5),
+                    thought_tokens: .None, cached_read_tokens: .None, cached_write_tokens: .None,
+                })
 
-            sql"DROP TABLE thread_usage".exec()?
-            let _ = r.drive(mut workers, mut pool, 1_000u64, viz.core.Timestamp { value: 10 }, mut ops)?
-            assert(workers.len_linear() == 2u64)
+                sql"DROP TABLE thread_usage".exec()?
+                let _ = r.drive(mut pool, 1_000u64, viz.core.Timestamp { value: 10 }, mut ops)?
+                assert(pool.len() == 2u64)
 
-            let t1_logs = read_thread_logs(state_dir, t1.thread, 10u64)?
-            assert(t1_logs.any({ rec => rec.event == "usage_persist_failed" && rec.level == .Warn }))
+                let t1_logs = read_thread_logs(state_dir, t1.thread, 10u64)?
+                assert(t1_logs.any({ rec => rec.event == "usage_persist_failed" && rec.level == .Warn }))
+            }
         }
     }
 }

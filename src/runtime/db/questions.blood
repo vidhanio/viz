@@ -52,47 +52,6 @@ fn has_pending_question_tx(mut tx: sql.Tx, target: viz.core.Target) -> bool need
     tx.scalar_opt<u64>(sql"SELECT 1 FROM questions WHERE status='pending' AND thread_id=$tid LIMIT 1")?.is_some()
 }
 
-pub fn Store.has_pending_question(s: Store, target: viz.core.Target) -> bool needs { sql.Db } fails { sql.Error } {
-    let _ = s.machine
-    if !valid_sql_id(target.thread.value) { return false }
-    let tid = target.thread.value
-    sql"SELECT 1 FROM questions WHERE status='pending' AND thread_id=$tid LIMIT 1".scalar_opt<u64>()?.is_some()
-}
-
-pub fn Store.next_question_id(s: Store) -> u64 needs { sql.Db } fails { sql.Error } {
-    let _ = s.machine
-    sql"SELECT next_question FROM head WHERE singleton=1".scalar<u64>()?
-}
-
-pub fn Store.question_by_id(s: Store, id: viz.core.QuestionId) -> Option<viz.core.PendingQuestion> needs { sql.Db } fails { sql.Error } {
-    let _ = s.machine
-    if !valid_sql_id(id.value) { return .None }
-    sql.tx(|mut tx: sql.Tx| -> Option<viz.core.PendingQuestion> {
-        let qid = id.value
-        let .Some(row) = tx.query_opt<QuestionRow>(sql"SELECT q.id, t.project_id, q.thread_id, q.kind, q.prompt, q.detail, q.created_at FROM questions q JOIN threads t ON t.id = q.thread_id WHERE q.id=$qid AND q.status='pending'")? else {
-            return .None
-        }
-        let kind: viz.core.QuestionKind = match row.kind {
-            "permission" => {
-                let options: Vec<viz.core.PermissionChoice> = []
-                for c in (tx.query_as<QuestionChoiceRow>(sql"SELECT question_id, choice_id, label FROM question_choices WHERE question_id=$qid ORDER BY position ASC")?) {
-                    options.push(viz.core.PermissionChoice { id: c.choice_id.clone(), label: c.label.clone() })
-                }
-                .Permission { title: row.prompt, options }
-            }
-            "form" => .Form { message: row.prompt, schema_summary: row.detail }
-            "url" => .Url { message: row.prompt, url: row.detail }
-            _ => fail .Decode
-        }
-        .Some(viz.core.PendingQuestion {
-            id,
-            target: target_from_cols(row.project_id, row.thread_id),
-            kind,
-            created_at: viz.core.Timestamp { value: row.created_at },
-        })
-    })?
-}
-
 priv fn tx_answer_question(
     mut tx: sql.Tx,
     thread: viz.core.Thread,

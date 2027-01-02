@@ -39,8 +39,8 @@ pub fn ServerOps.from_file(
     }
 }
 
-priv fn ServerOps.routing_env(ops: ServerOps) -> WorkerRoutingEnv {
-    WorkerRoutingEnv.from_paths(ops.state_dir, ops.config_path)
+priv fn ServerOps.routing_env(ops: ServerOps) -> AcpRoutingEnv {
+    AcpRoutingEnv.from_paths(ops.state_dir, ops.config_path)
 }
 
 priv fn ServerOps.enable_ambient_server_log(mut ops: ServerOps) {
@@ -246,15 +246,11 @@ pub fn begin_server_shutdown(mut ops: ServerOps) needs { std.Log, std.sys.Fs, st
     })
 }
 
-priv fn shutdown_workers_and_children(
+priv fn shutdown_acp_pool(
     ops: ServerOps,
-    move workers: Vec<Worker>,
-) needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    let active_targets: Vec<viz.core.Target> = []
-    for i in 0..workers.len_linear() {
-        active_targets.push(workers[i].core.target)
-    }
-    std.Vec.drain_with(move workers) { move worker => Worker.close(move worker) }
+    move pool: AcpPool,
+) needs { AcpTransport, std.Log, std.sys.Fs, std.sys.Clock } {
+    let active_targets = AcpPool.close_all(move pool)
     for target in active_targets {
         ops.log_worker_evicted(target, "shutdown")
     }
@@ -337,63 +333,58 @@ priv fn retire_all_target_tasks(mut r: Runtime, target: viz.core.Target, wall_no
     r.store.retire_all_target_tasks(target, wall_now)
 }
 
-fn Runtime.evict_worker(
+fn Runtime.evict_runner(
     mut r: Runtime,
-    mut workers: Vec<Worker>,
-    mut pool: WarmPool,
+    mut pool: AcpPool,
     mut ops: ServerOps,
     index: u64,
-    retire_reason: RetireReason,
     reason_label: str,
     wall_now: viz.core.Timestamp,
-) needs { sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
-    if index >= workers.len_linear() { fail .Unavailable }
-    let target = workers[index].core.target
-    let ticket_qids = workers[index].core.drain_ticket_ids()
+) needs { AcpTransport, sql.Db, std.Log, std.sys.Fs, std.sys.Clock } fails { Error } {
+    if index >= pool.len() { fail .Unavailable }
+    let target = pool.runners[index].core.target
+    let ticket_qids = pool.runners[index].core.drain_ticket_ids()
     retire_all_target_tasks(mut r, target, wall_now)
     r.store.clear_commands(target)
     r.drop_pending_controls_for(target)
-    let _ = pool.retire(target, retire_reason)
-    let .Ok(stale) = try workers.swap_remove(index) else { fail .Unavailable }
+    let .Some(stale) = pool.remove_at(index) else { fail .Unavailable }
     ops.log_worker_evicted(target, reason_label)
-    Worker.close(move stale)
+    AcpRunner.close(move stale)
     for qid in ticket_qids {
         r.withdraw_question(target, qid)?
     }
 }
 
-priv fn Runtime.evict_worker_for_target(
+priv fn Runtime.evict_runner_for_target(
     mut r: Runtime,
-    mut workers: Vec<Worker>,
-    mut pool: WarmPool,
+    mut pool: AcpPool,
     mut ops: ServerOps,
     target: viz.core.Target,
-    retire_reason: RetireReason,
     reason_label: str,
     wall_now: viz.core.Timestamp,
-) needs { sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
-    for i in 0..workers.len_linear() {
-        if workers[i].core.target == target {
-            r.evict_worker(mut workers, mut pool, mut ops, i, retire_reason, reason_label, wall_now)?
-            return
-        }
+) needs { AcpTransport, sql.Db, std.Log, std.sys.Fs, std.sys.Clock } fails { Error } {
+    if pool.find_index(target) is .Some(index) {
+        r.evict_runner(mut pool, mut ops, index, reason_label, wall_now)?
+        return
     }
     r.store.clear_commands(target)
     r.drop_pending_controls_for(target)
-    let _ = pool.retire(target, retire_reason)
+    pool.clear_unsolicited_output(target)
 }
 
-priv fn Runtime.close_retired(
+/// Evicts all idle, evictable runners whose idle TTL has elapsed and returns their targets.
+pub fn Runtime.evict_idle(
     mut r: Runtime,
-    mut workers: Vec<Worker>,
-    mut pool: WarmPool,
-    retired: [Retired],
+    mut pool: AcpPool,
+    now_ns: u64,
     mut ops: ServerOps,
     wall_now: viz.core.Timestamp,
-) needs { sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
-    for ret in retired {
-        r.evict_worker_for_target(mut workers, mut pool, mut ops, ret.target, ret.reason, std.text.show(ret.reason), wall_now)?
+) -> Vec<viz.core.Target> needs { AcpTransport, sql.Db, std.Log, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let expired = pool.sweep_idle(now_ns)
+    for target in expired {
+        r.evict_runner_for_target(mut pool, mut ops, target, "IdleTimeout", wall_now)?
     }
+    expired
 }
 
 pub fn build_pending_handoff(
@@ -432,34 +423,24 @@ priv fn load_attachment_bytes(blobs: BlobStore, attachments: [viz.core.Attachmen
     loaded
 }
 
-fn Runtime.dispatch(
+pub fn Runtime.dispatch(
     mut r: Runtime,
-    mut workers: Vec<Worker>,
-    mut pool: WarmPool,
+    mut pool: AcpPool,
     wall_now: viz.core.Timestamp,
     mut next_session_gen: u64,
     mut ops: ServerOps,
-) -> bool needs { sql.Db, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error } {
+) -> bool needs { AcpTransport, sql.Db, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { Error } {
     let ready: Vec<PlannedDispatch> = []
     {
-        let s = r.snapshot()?
-        let seen_targets = Set.new<viz.core.Target>()
-        let pending_by_target = Map.new<viz.core.Target, (viz.core.Operation, viz.core.Revision)>()
-        for turn in s.turns {
-            if seen_targets.contains(turn.target) { continue }
-            if !(turn.status is .Accepted | .Running | .Stopping) { continue }
-            if !r.has_pending(turn.id)? { continue }
-            let _ = seen_targets.insert(turn.target)
-            if r.attempted(turn.id)? { continue }
-            pending_by_target.insert(turn.target, (turn.id, turn.revision))
-        }
-        if !pending_by_target.is_empty() {
-            for conv in s.catalog.threads {
-                let .Some((id, revision)) = pending_by_target.lookup(conv.target) else { continue }
-                let target = conv.target
-                let sel = conv.next_selection.clone()
-                let context_since = conv.context_since
-                let instructions = if conv.kind is .Bot | .Lead { conv.instructions.trim().clone() } else { "" }
+        let pending_rows = r.ready_unattempted_turns()?
+        if !pending_rows.is_empty() {
+            let agents = r.agents_view()
+            let seen_targets = Set.new<viz.core.Target>()
+            for row in move pending_rows {
+                if !seen_targets.insert(row.target) { continue }
+                let target = row.target
+                let sel = row.selection.clone()
+                let instructions = if row.kind is .Bot | .Lead { row.instructions.trim().clone() } else { "" }
                 let ep = match (try ops.config.resolve_endpoint(sel)) {
                     .Ok(found) => found
                     .Err(_) => {
@@ -467,11 +448,11 @@ fn Runtime.dispatch(
                             .Some(h) => h.value.clone()
                             .None => "default"
                         }
-                        ready.push(.Unavailable { target, id, missing_harness })
+                        ready.push(.Unavailable { target, id: row.id, missing_harness })
                         continue
                     }
                 }
-                let eff = s.agents.effective_selection(sel)
+                let eff = agents.effective_selection(sel)
                 let harness_name: str = match eff.harness {
                     .Some(h) => h.value.clone()
                     .None => ep.program.clone()
@@ -479,11 +460,20 @@ fn Runtime.dispatch(
                 let model_name: Option<str> = eff.model.clone().map { move m => m.value }
                 let effort_name: Option<str> = eff.effort.clone().map { move e => e.value }
                 ready.push(.Launch(DispatchJob {
-                    target, id, revision, context_since, cwd: s.catalog.directory(target),
-                    program: ep.program, args: ep.args, env: ep.env,
-                    harness_name, model_name, effort_name,
+                    target,
+                    id: row.id,
+                    revision: row.revision,
+                    context_since: row.context_since,
+                    cwd: row.cwd,
+                    program: ep.program,
+                    args: ep.args,
+                    env: ep.env,
+                    harness_name,
+                    model_name,
+                    effort_name,
                     effective_selection: eff,
-                    instructions, pinned: ep.version,
+                    instructions,
+                    pinned: ep.version,
                 }))
             }
         }
@@ -498,16 +488,13 @@ fn Runtime.dispatch(
                 progressed = true
                 let work = r.attempt(id)?
                 let job = Finished { machine: work.machine, target, id }
-                r.evict_worker_for_target(mut workers, mut pool, mut ops, target, .Stopped, "harness_unavailable", wall_now)?
+                r.evict_runner_for_target(mut pool, mut ops, target, "harness_unavailable", wall_now)?
                 r.progress(job, .Interrupted("configured harness '$missing_harness' is not available"), wall_now)?
                 ops.log_turn_finished(target, id, "interrupted")
                 continue
             }
         }
-        let index = workers.len_linear()
-        for i in 0..workers.len_linear() {
-            if workers[i].core.target == item.target { index = i }
-        }
+        let index_opt = pool.find_index(item.target)
         progressed = true
         let work = r.attempt(item.id)?
         let job = Finished { machine: work.machine, target: item.target, id: item.id }
@@ -521,72 +508,77 @@ fn Runtime.dispatch(
             load_attachment_bytes(r.blobs, attachments.view_of())
         }
         let session_switched = false
-        if index < workers.len_linear() {
-            match workers[index].core.compatibility(
+        if index_opt is .Some(idx) {
+            match pool.runners[idx].core.compatibility(
                 item.harness_name, item.program, item.cwd, item.pinned,
                 item.instructions, item.model_name, item.effort_name,
             ) {
                 .Evict(reason) => {
                     session_switched = true
-                    r.evict_worker(mut workers, mut pool, mut ops, index, .Stopped, reason, wall_now)?
-                    index = workers.len_linear()
+                    r.evict_runner(mut pool, mut ops, idx, reason, wall_now)?
+                    index_opt = .None
                 }
                 .Reuse { model_changed, effort_changed } => {
                     if model_changed {
-                        let old_gen = workers[index].core.session_gen
+                        let old_gen = pool.runners[idx].core.session_gen
                         r.store.retire_session_tasks(item.target, old_gen, wall_now)
-                        workers[index].core.session_gen = viz.core.SessionGen { value: next_session_gen }
+                        pool.runners[idx].core.session_gen = viz.core.SessionGen { value: next_session_gen }
                         next_session_gen += 1
                         session_switched = true
                     }
                     if model_changed || effort_changed {
-                        workers[index].core.model_name = item.model_name.clone()
-                        workers[index].core.effort_name = item.effort_name.clone()
+                        pool.runners[idx].core.model_name = item.model_name.clone()
+                        pool.runners[idx].core.effort_name = item.effort_name.clone()
                     }
-                    workers[index].core.dispatched_selection = item.effective_selection.clone()
+                    pool.runners[idx].core.dispatched_selection = item.effective_selection.clone()
                 }
             }
         }
-        let warm_out = pool.take_warm_output(item.target)
+        let warm_out = pool.take_unsolicited_output(item.target)
         let begin_warm = if session_switched { "" } else { warm_out }
-        if index == workers.len_linear() {
-            let offer = item.pinned ?? acp.Version.V2
-            let .Ok(raw_saved) = try previous(item.target, item.harness_name, item.cwd) else { fail .Storage }
-            let saved: Option<Binding> = match raw_saved {
-                .Some(b) if b.program == item.program => .Some(b)
-                _ => .None
-            }
-            let from_harness: Option<str> = (try latest_session_harness(item.target, item.harness_name)).ok().unwrap_or(.None)
-            let pending_handoff: Option<HandoffSummary> = match saved {
-                .Some(b) => build_pending_handoff(
-                    item.target, item.revision, item.context_since, b.last_turn, true,
-                    .HarnessSwitch, from_harness, item.harness_name,
-                )
-                .None => {
-                    let reason: HandoffReason = if from_harness.is_some() { .HarnessSwitch } else { .SessionLost }
-                    build_pending_handoff(
-                        item.target, item.revision, item.context_since, 0u64, false,
-                        reason, from_harness, item.harness_name,
-                    )
+        let index: u64 = match index_opt {
+            .Some(idx) => idx
+            .None => {
+                let offer = item.pinned ?? acp.Version.V2
+                let .Ok(raw_saved) = try previous(item.target, item.harness_name, item.cwd) else { fail .Storage }
+                let saved: Option<Binding> = match raw_saved {
+                    .Some(b) if b.program == item.program => .Some(b)
+                    _ => .None
                 }
+                let from_harness: Option<str> = (try latest_session_harness(item.target, item.harness_name)).ok().unwrap_or(.None)
+                let pending_handoff: Option<HandoffSummary> = match saved {
+                    .Some(b) => build_pending_handoff(
+                        item.target, item.revision, item.context_since, b.last_turn, true,
+                        .HarnessSwitch, from_harness, item.harness_name,
+                    )
+                    .None => {
+                        let reason: HandoffReason = if from_harness.is_some() { .HarnessSwitch } else { .SessionLost }
+                        build_pending_handoff(
+                            item.target, item.revision, item.context_since, 0u64, false,
+                            reason, from_harness, item.harness_name,
+                        )
+                    }
+                }
+                let gen = viz.core.SessionGen { value: next_session_gen }
+                next_session_gen += 1
+                let .Ok(runner) = try AcpRunner.launch(item, gen, offer, move saved, routing, move pending_handoff) else {
+                    r.progress(job, .Interrupted("agent launch failed"), wall_now)?
+                    ops.log_turn_finished(item.target, item.id, "interrupted")
+                    continue
+                }
+                let pid = runner.pid
+                ops.log_worker_spawned(item.target, item.harness_name, gen.value, pid)
+                let new_idx = pool.len()
+                pool.push(move runner)
+                new_idx
             }
-            let gen = viz.core.SessionGen { value: next_session_gen }
-            next_session_gen += 1
-            let .Ok(worker) = try Worker.launch(item, gen, offer, move saved, routing, move pending_handoff) else {
-                r.progress(job, .Interrupted("agent launch failed"), wall_now)?
-                ops.log_turn_finished(item.target, item.id, "interrupted")
-                continue
-            }
-            let pid = worker.child.pid()
-            ops.log_worker_spawned(item.target, item.harness_name, gen.value, pid)
-            workers.push_linear(move worker)
         }
-        if (try Worker.begin(mut workers[index], job, move prompt, item.revision.value, begin_warm, move attachments, move blob_bytes)).is_err() {
-            r.evict_worker(mut workers, mut pool, mut ops, index, .Stopped, "begin_failed", wall_now)?
+        if (try AcpRunner.begin(mut pool.runners[index], job, move prompt, item.revision.value, begin_warm, move attachments, move blob_bytes)).is_err() {
+            r.evict_runner(mut pool, mut ops, index, "begin_failed", wall_now)?
             r.progress(job, .Interrupted("cannot begin prompt"), wall_now)?
             ops.log_turn_finished(item.target, item.id, "interrupted")
         } else {
-            pool.mark_active(item.target)
+            pool.mark_active(index)
         }
     }
     progressed
@@ -645,18 +637,17 @@ pub fn Runtime.drop_pending_controls_for(mut r: Runtime, target: viz.core.Target
     r.pending_cancels = r.pending_cancels.filter { p => p.0 != target }
 }
 
-priv fn Runtime.evict_wiped_workers(
+pub fn Runtime.evict_wiped(
     mut r: Runtime,
-    mut workers: Vec<Worker>,
-    mut pool: WarmPool,
+    mut pool: AcpPool,
     mut ops: ServerOps,
     wall_now: viz.core.Timestamp,
-) -> bool needs { sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
+) -> bool needs { AcpTransport, sql.Db, std.Log, std.sys.Fs, std.sys.Clock } fails { Error } {
     if r.pending_wipes.is_empty() { return false }
     let wiped = std.mem.replace(mut r.pending_wipes, [])
     for target in wiped {
-        let _ = pool.take_warm_output(target)
-        r.evict_worker_for_target(mut workers, mut pool, mut ops, target, .Stopped, "wiped", wall_now)?
+        pool.clear_unsolicited_output(target)
+        r.evict_runner_for_target(mut pool, mut ops, target, "wiped", wall_now)?
     }
     true
 }
@@ -677,21 +668,21 @@ pub fn Runtime.resolve_steering_if_active(
     }
 }
 
-priv fn Runtime.drive_worker_controls(
+priv fn Runtime.drive_runner_controls(
     mut r: Runtime,
-    mut worker: Worker,
+    mut runner: AcpRunner,
     dest: viz.core.Target,
     active: Option<Finished>,
     now: u64,
     wall_now: viz.core.Timestamp,
 ) -> bool needs { sql.Db, std.sys.Fs } fails { Error } {
     let did_work = false
-    let harness_opt = worker.core.dispatched_selection.harness.clone()
-    let model_opt = worker.core.dispatched_selection.model.clone()
-    if !worker.has_pending_write() {
+    let harness_opt = runner.core.dispatched_selection.harness.clone()
+    let model_opt = runner.core.dispatched_selection.model.clone()
+    if !runner.has_pending_write() {
         if r.take_pending_answer_for(dest) is .Some((qid, val)) {
             did_work = true
-            match (try Worker.respond_question(mut worker, qid, val)) {
+            match (try AcpRunner.respond_question(mut runner, qid, val)) {
                 .Ok(true) => {}
                 .Ok(false) => {
                     r.store.record_notice(viz.core.NoticeEntry {
@@ -700,7 +691,7 @@ priv fn Runtime.drive_worker_controls(
                         title: "answer for question #${qid.value} could not be delivered: agent inquiry ticket is no longer active",
                         harness: harness_opt.clone(),
                         model: model_opt.clone(),
-                        session_gen: worker.core.session_gen,
+                        session_gen: runner.core.session_gen,
                         background: false,
                         created_at: wall_now,
                     }) catch { _ => fail Error.Storage }
@@ -712,7 +703,7 @@ priv fn Runtime.drive_worker_controls(
                         title: "failed to deliver answer for question #${qid.value} (${std.text.show(err)})",
                         harness: harness_opt.clone(),
                         model: model_opt.clone(),
-                        session_gen: worker.core.session_gen,
+                        session_gen: runner.core.session_gen,
                         background: false,
                         created_at: wall_now,
                     }) catch { _ => fail Error.Storage }
@@ -720,19 +711,19 @@ priv fn Runtime.drive_worker_controls(
             }
         }
     }
-    if !worker.has_pending_write() && worker.core.ready {
+    if !runner.has_pending_write() && runner.core.ready {
         if r.take_pending_cancel_for(dest) is .Some((task_id, kind, cancel_gen)) {
             did_work = true
-            if worker.core.session_gen == cancel_gen {
-                if (try Worker.cancel_task(mut worker, task_id, kind, now)).is_err() {
-                    r.store.resolve_task_cancel(dest, kind, task_id, cancel_gen, .Reverted { cancellable: worker.core.version == .V2 }, wall_now)
+            if runner.core.session_gen == cancel_gen {
+                if (try AcpRunner.cancel_task(mut runner, task_id, kind, now)).is_err() {
+                    r.store.resolve_task_cancel(dest, kind, task_id, cancel_gen, .Reverted { cancellable: runner.core.version == .V2 }, wall_now)
                     r.store.record_notice(viz.core.NoticeEntry {
                         target: dest,
                         severity: .Warning,
                         title: "failed to cancel task ${task_id.value}",
                         harness: harness_opt.clone(),
                         model: model_opt.clone(),
-                        session_gen: worker.core.session_gen,
+                        session_gen: runner.core.session_gen,
                         background: false,
                         created_at: wall_now,
                     }) catch { _ => fail Error.Storage }
@@ -745,18 +736,18 @@ priv fn Runtime.drive_worker_controls(
                     title: "task ${task_id.value} belongs to superseded session ${cancel_gen.value}; cancel aborted",
                     harness: harness_opt.clone(),
                     model: model_opt.clone(),
-                    session_gen: worker.core.session_gen,
+                    session_gen: runner.core.session_gen,
                     background: false,
                     created_at: wall_now,
                 }) catch { _ => fail Error.Storage }
             }
         }
     }
-    if active.is_some() && !worker.core.stopping && !worker.has_pending_write() && worker.core.ready && !worker.core.has_in_flight_steer() {
+    if active.is_some() && runner.core.request.is_some() && !runner.core.stopping && !runner.has_pending_write() && runner.core.ready && !runner.core.has_in_flight_steer() {
         let next_steer = r.store.next_steering_work(dest) catch { _ => fail Error.Storage }
-        if next_steer is .Some(item) && !worker.core.is_steering_in_flight(item.id) {
+        if next_steer is .Some(item) && !runner.core.is_steering_in_flight(item.id) {
             did_work = true
-            if worker.core.caps_steering {
+            if runner.core.caps_steering {
                 let steer_text = if item.attachments.is_empty() {
                     item.prompt.clone()
                 } else {
@@ -769,14 +760,14 @@ priv fn Runtime.drive_worker_controls(
                             title: notice.clone(),
                             harness: harness_opt.clone(),
                             model: model_opt.clone(),
-                            session_gen: worker.core.session_gen,
+                            session_gen: runner.core.session_gen,
                             background: false,
                             created_at: wall_now,
                         }) catch { _ => fail Error.Storage }
                     }
                     plain
                 }
-                if (try Worker.steer(mut worker, item.id, steer_text, now)).is_err() {
+                if (try AcpRunner.steer(mut runner, item.id, steer_text, now)).is_err() {
                     let _ = r.resolve_steering_if_active(dest, item.id, .Halted, "cannot send steering request; outcome unknown")?
                 }
             } else {
@@ -787,30 +778,24 @@ priv fn Runtime.drive_worker_controls(
     did_work
 }
 
-priv fn idle_worker_retire_reason(
-    core: WorkerSession,
-    s: view viz.core.Snapshot,
+priv fn thread_meta_instructions(meta: ThreadRuntimeMeta) -> str {
+    if meta.kind is .Bot | .Lead { meta.instructions.trim().clone() } else { "" }
+}
+
+priv fn idle_runner_retire_reason(
+    core: AcpSession,
+    meta_opt: Option<ThreadRuntimeMeta>,
+    agents: view viz.core.AgentCatalog,
     cfg: LoadedConfig,
-) -> Option<(RetireReason, str)> {
-    let dest = core.target
-    if !s.catalog.has_thread(dest) {
-        return .Some((.Deleted, "Deleted"))
+) -> Option<str> {
+    let .Some(meta) = meta_opt else { return .Some("Deleted") }
+    if meta.cwd != core.cwd {
+        return .Some("Moved")
     }
-    let current_cwd = s.catalog.directory(dest)
-    if current_cwd != core.cwd {
-        return .Some((.Moved, "Moved"))
-    }
-    let (sel, expected_instructions) = for t in s.catalog.threads {
-        if t.target == dest {
-            let instr = if t.kind is .Bot | .Lead { t.instructions.trim().clone() } else { "" }
-            break (t.next_selection.clone(), instr)
-        }
-    } else {
-        (viz.core.AgentSelection {}, "")
-    }
-    match (try cfg.resolve_endpoint(sel)) {
+    let expected_instructions = thread_meta_instructions(meta)
+    match (try cfg.resolve_endpoint(meta.selection)) {
         .Ok(ep) => {
-            let eff = s.agents.effective_selection(sel)
+            let eff = agents.effective_selection(meta.selection)
             let expected_harness: str = match eff.harness {
                 .Some(h) => h.value.clone()
                 .None => ep.program.clone()
@@ -818,65 +803,61 @@ priv fn idle_worker_retire_reason(
             let expected_model: Option<str> = eff.model.clone().map { move m => m.value }
             let expected_effort: Option<str> = eff.effort.clone().map { move e => e.value }
             if core.compatibility(
-                expected_harness, ep.program, current_cwd, ep.version,
+                expected_harness, ep.program, meta.cwd, ep.version,
                 expected_instructions, expected_model, expected_effort,
             ) is .Evict(reason) {
-                return .Some((.Stopped, reason))
+                return .Some(reason)
             }
         }
-        .Err(_) => return .Some((.Stopped, "harness_unavailable"))
+        .Err(_) => return .Some("harness_unavailable")
     }
     .None
 }
 
-fn Runtime.drive(
+pub fn Runtime.drive(
     mut r: Runtime,
-    mut workers: Vec<Worker>,
-    mut pool: WarmPool,
+    mut pool: AcpPool,
     now: u64,
     wall_now: viz.core.Timestamp,
     mut ops: ServerOps,
-) -> bool needs { sql.Db, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Error } {
+) -> bool needs { AcpTransport, sql.Db, std.Log, std.sys.Clock, std.sys.Fs } fails { Error } {
+    if pool.is_empty() { return false }
     let did_work = false
-    let count = workers.len_linear()
+    let current_rev = r.revision()?
+    let rev_changed = pool.last_checked_rev != .Some(current_rev)
+    let discovered_updated = false
+    let count = pool.len()
     for n in 0..count {
         let index = count - 1 - n
-        let active = workers[index].core.active
-        let dest = workers[index].core.target
-        let retire_reason: Option<(RetireReason, str)> = .None
+        let active = pool.runners[index].core.active
+        let dest = pool.runners[index].core.target
+        let retire_label: Option<str> = .None
         let turn_status: Option<viz.core.Status> = .None
-        let turn_revision: Option<viz.core.Revision> = .None
-        {
-            let s = r.snapshot()?
-            if active.is_none() {
-                retire_reason = idle_worker_retire_reason(workers[index].core, s, ops.config)
-            } else if active is .Some(job) {
-                for item in s.turns {
-                    if item.id == job.id {
-                        turn_status = .Some(item.status)
-                        turn_revision = .Some(item.revision)
-                        break
-                    }
-                }
+        if active.is_none() {
+            if rev_changed {
+                let meta_opt = r.thread_runtime_meta(dest)?
+                retire_label = idle_runner_retire_reason(pool.runners[index].core, meta_opt, r.agents_view(), ops.config)
             }
+        } else if active is .Some(job) {
+            turn_status = r.active_turn_status(job.id)?
         }
-        if retire_reason is .Some((reason, label)) {
+        if retire_label is .Some(label) {
             did_work = true
-            r.evict_worker(mut workers, mut pool, mut ops, index, reason, label, wall_now)?
+            r.evict_runner(mut pool, mut ops, index, label, wall_now)?
             continue
         }
 
-        let (events, coalesced_chunk, failure) = Worker.drain_events(mut workers[index], turn_status, now)
+        let (events, coalesced_chunk, failure) = AcpRunner.drain_events(mut pool.runners[index], turn_status, now)
         if !events.is_empty() || !coalesced_chunk.is_empty() || !failure.is_empty() {
             did_work = true
         }
         let failed = !failure.is_empty()
 
-        let harness_tag = workers[index].core.harness_name.clone()
-        let harness_opt = workers[index].core.dispatched_selection.harness.clone()
-        let model_opt = workers[index].core.dispatched_selection.model.clone()
-        let session_gen = workers[index].core.session_gen
-        let is_v2 = workers[index].core.version == .V2
+        let harness_tag = pool.runners[index].core.harness_name.clone()
+        let harness_opt = pool.runners[index].core.dispatched_selection.harness.clone()
+        let model_opt = pool.runners[index].core.dispatched_selection.model.clone()
+        let session_gen = pool.runners[index].core.session_gen
+        let is_v2 = pool.runners[index].core.version == .V2
         let session_lost = false
         let final_event: Option<Progress> = .None
         let bg_text = ""
@@ -885,15 +866,13 @@ fn Runtime.drive(
             match move ev {
                 .SessionOpened => {
                     r.store.clear_commands(dest)
-                    if workers[index].core.needs_binding_save {
-                        let cat = r.catalog()?
-                        let current_instr = for conv in cat.threads {
-                            if conv.target == dest { break if conv.kind is .Bot | .Lead { conv.instructions.trim().clone() } else { "" } }
-                        } else {
-                            ""
+                    if pool.runners[index].core.needs_binding_save {
+                        let current_instr = match r.thread_runtime_meta(dest)? {
+                            .Some(meta) => thread_meta_instructions(meta)
+                            .None => ""
                         }
-                        if current_instr == workers[index].core.instructions {
-                            if workers[index].core.current_binding() is .Some(save_binding) {
+                        if current_instr == pool.runners[index].core.instructions {
+                            if pool.runners[index].core.current_binding() is .Some(save_binding) {
                                 let ver = r.store.version() catch { _ => fail Error.Storage }
                                 let saved: Result<(), sql.Error> = try {
                                     sql.tx_write(|mut tx: sql.Tx| {
@@ -901,16 +880,18 @@ fn Runtime.drive(
                                     })?
                                 }
                                 if saved.is_err() { fail .Storage }
-                                workers[index].core.needs_binding_save = false
+                                pool.runners[index].core.needs_binding_save = false
                             }
                         }
                     }
                 }
                 .DiscoveredCaps { version, steering } => {
                     r.record_discovered_version(harness_tag, protocol_number(version), steering, [])
+                    discovered_updated = true
                 }
                 .ConfigOptions(opts) => {
-                    r.record_discovered_version(harness_tag, protocol_number(workers[index].core.version), workers[index].core.caps_steering, opts.view_of())
+                    r.record_discovered_version(harness_tag, protocol_number(pool.runners[index].core.version), pool.runners[index].core.caps_steering, opts.view_of())
+                    discovered_updated = true
                 }
                 .Commands(cmds) => {
                     r.store.set_commands(dest, harness_opt, session_gen, cmds.view_of()) catch { _ => fail Error.Storage }
@@ -947,7 +928,7 @@ fn Runtime.drive(
                     }) catch { _ => fail Error.Storage }
                 }
                 .Withdrawal(ticket) => {
-                    if workers[index].core.take_question_for_ticket(ticket) is .Some(qid) {
+                    if pool.runners[index].core.take_question_for_ticket(ticket) is .Some(qid) {
                         r.withdraw_question(dest, qid)?
                     }
                 }
@@ -955,9 +936,9 @@ fn Runtime.drive(
                     if failed { continue }
                     match convert_inquiry(inq.question) {
                         .Some(kind) => match try r.ask_question(dest, kind, wall_now) {
-                            .Ok(qid) => workers[index].core.register_ticket(qid, inq.ticket)
+                            .Ok(qid) => pool.runners[index].core.register_ticket(qid, inq.ticket)
                             .Err(Error.Unavailable) => {
-                                let declined = (try Worker.decline_ticket(mut workers[index], inq.ticket)).is_ok()
+                                let declined = (try AcpRunner.decline_ticket(mut pool.runners[index], inq.ticket)).is_ok()
                                 r.store.record_notice(viz.core.NoticeEntry {
                                     target: dest,
                                     severity: .Warning,
@@ -971,7 +952,7 @@ fn Runtime.drive(
                             }
                             .Err(err) => fail err
                         }
-                        .None => if (try Worker.decline_ticket(mut workers[index], inq.ticket)).is_err() {
+                        .None => if (try AcpRunner.decline_ticket(mut pool.runners[index], inq.ticket)).is_err() {
                             r.store.record_notice(viz.core.NoticeEntry {
                                 target: dest,
                                 severity: .Warning,
@@ -1029,15 +1010,15 @@ fn Runtime.drive(
         }
 
         if !bg_text.is_empty() {
-            pool.push_warm_output(dest, bg_text)
+            pool.push_unsolicited_output(dest, bg_text)
             if active.is_none() && !failed {
-                pool.mark_background(dest, now)
+                pool.mark_background(index, now)
             }
         }
 
         if failed {
-            let diag_msg = if active.is_some() { Worker.diagnostic(mut workers[index], failure) } else { "" }
-            r.evict_worker(mut workers, mut pool, mut ops, index, .Stopped, "failed", wall_now)?
+            let diag_msg = if active.is_some() { AcpRunner.diagnostic(mut pool.runners[index], failure) } else { "" }
+            r.evict_runner(mut pool, mut ops, index, "failed", wall_now)?
             if active is .Some(job) {
                 if !coalesced_chunk.is_empty() { r.progress(job, .Chunk(coalesced_chunk), wall_now)? }
                 let _ = ops.log_event(LogEvent {
@@ -1054,10 +1035,10 @@ fn Runtime.drive(
             continue
         }
 
-        if r.drive_worker_controls(mut workers[index], dest, active, now, wall_now)? { did_work = true }
+        if r.drive_runner_controls(mut pool.runners[index], dest, active, now, wall_now)? { did_work = true }
         if session_lost {
             let .Some(job) = active else { fail .Unavailable }
-            let .Some(rev) = turn_revision else { fail .Unavailable }
+            let rev = viz.core.Revision { value: pool.runners[index].core.current_turn_rev }
             let work = r.work(job.id) catch {
                 NotFound {} => fail .Unavailable
                 err => fail err
@@ -1067,18 +1048,13 @@ fn Runtime.drive(
                 _ => fail .Unavailable
             }
             if !coalesced_chunk.is_empty() { r.progress(job, .Chunk(coalesced_chunk), wall_now)? }
-            let .Ok(_) = try delete_session(dest, workers[index].core.harness_name) else { fail .Storage }
-            let to_harness = workers[index].core.harness_name.clone()
-            let cat = r.catalog()?
-            let (ctx_since, conv_instr) = for conv in cat.threads {
-                if conv.target == dest {
-                    let instr = if conv.kind is .Bot | .Lead { conv.instructions.trim().clone() } else { "" }
-                    break (conv.context_since, instr)
-                }
-            } else {
-                (viz.core.EntryPos { value: 0 }, "")
+            let .Ok(_) = try delete_session(dest, pool.runners[index].core.harness_name) else { fail .Storage }
+            let to_harness = pool.runners[index].core.harness_name.clone()
+            let (ctx_since, conv_instr) = match r.thread_runtime_meta(dest)? {
+                .Some(meta) => (meta.context_since, thread_meta_instructions(meta))
+                .None => (viz.core.EntryPos { value: 0 }, "")
             }
-            workers[index].core.instructions = conv_instr
+            pool.runners[index].core.instructions = conv_instr
             let pending_handoff = build_pending_handoff(
                 dest, rev, ctx_since, 0u64, false, .SessionLost, .Some(to_harness.clone()), to_harness,
             )
@@ -1087,8 +1063,8 @@ fn Runtime.drive(
             } else {
                 load_attachment_bytes(r.blobs, full_attachments.view_of())
             }
-            if (try Worker.reopen_fresh(mut workers[index], move full_prompt, rev.value, move pending_handoff, move full_attachments, move blob_bytes)).is_err() {
-                r.evict_worker(mut workers, mut pool, mut ops, index, .Stopped, "recovery_failed", wall_now)?
+            if (try AcpRunner.reopen_fresh(mut pool.runners[index], move full_prompt, rev.value, move pending_handoff, move full_attachments, move blob_bytes)).is_err() {
+                r.evict_runner(mut pool, mut ops, index, "recovery_failed", wall_now)?
                 r.progress(job, .Interrupted("session recovery failed"), wall_now)?
                 ops.log_turn_finished(dest, job.id, "interrupted")
             }
@@ -1101,19 +1077,18 @@ fn Runtime.drive(
         if final_event is .Some(change) {
             let .Some(job) = active else { fail .Unavailable }
             if change is .Started {
-                let .Some(current_b) = workers[index].core.current_binding() else { fail .Unavailable }
-                let discovered_ver = protocol_number(workers[index].core.version)
-                let dispatched_sel = workers[index].core.dispatched_selection.clone()
-                let cat = r.catalog()?
-                let current_instr = for conv in cat.threads {
-                    if conv.target == dest { break if conv.kind is .Bot | .Lead { conv.instructions.trim().clone() } else { "" } }
-                } else {
-                    ""
+                let .Some(current_b) = pool.runners[index].core.current_binding() else { fail .Unavailable }
+                let discovered_ver = protocol_number(pool.runners[index].core.version)
+                let dispatched_sel = pool.runners[index].core.dispatched_selection.clone()
+                let current_instr = match r.thread_runtime_meta(dest)? {
+                    .Some(meta) => thread_meta_instructions(meta)
+                    .None => ""
                 }
-                let save_binding: Option<Binding> = if current_instr == workers[index].core.instructions { .Some(current_b) } else { .None }
+                let save_binding: Option<Binding> = if current_instr == pool.runners[index].core.instructions { .Some(current_b) } else { .None }
                 r.progress(job, change, wall_now, save_binding, .Some(dispatched_sel))?
-                if save_binding.is_some() { workers[index].core.needs_binding_save = false }
-                r.record_discovered_version(workers[index].core.harness_name, discovered_ver, workers[index].core.caps_steering, [])
+                if save_binding.is_some() { pool.runners[index].core.needs_binding_save = false }
+                r.record_discovered_version(pool.runners[index].core.harness_name, discovered_ver, pool.runners[index].core.caps_steering, [])
+                discovered_updated = true
                 ops.log_turn_started(dest, job.id, harness_tag)
             } else {
                 r.progress(job, change, wall_now)?
@@ -1125,24 +1100,26 @@ fn Runtime.drive(
                 }
             }
             if change is .Completed | .Cancelled {
-                workers[index].core.active = .None
-                let post_snap = r.snapshot()?
-                let current_instr = for conv in post_snap.catalog.threads {
-                    if conv.target == dest { break if conv.kind is .Bot | .Lead { conv.instructions.trim().clone() } else { "" } }
-                } else {
-                    ""
+                pool.runners[index].core.active = .None
+                let post_meta = r.thread_runtime_meta(dest)?
+                let (current_instr, current_cwd) = match post_meta.clone() {
+                    .Some(m) => (thread_meta_instructions(m), m.cwd)
+                    .None => ("", "")
                 }
-                let current_cwd = post_snap.catalog.directory(dest)
-                if workers[index].core.post_turn_evict_reason(current_instr, current_cwd) is .Some(evict_reason) {
-                    let evict_retire: RetireReason = if evict_reason == "moved" { .Moved } else { .Stopped }
-                    r.evict_worker(mut workers, mut pool, mut ops, index, evict_retire, evict_reason, wall_now)?
-                } else if idle_worker_retire_reason(workers[index].core, post_snap, ops.config) is .Some((evict_retire, evict_reason)) {
-                    r.evict_worker(mut workers, mut pool, mut ops, index, evict_retire, evict_reason, wall_now)?
+                if pool.runners[index].core.post_turn_evict_reason(current_instr, current_cwd) is .Some(evict_reason) {
+                    r.evict_runner(mut pool, mut ops, index, evict_reason, wall_now)?
+                } else if idle_runner_retire_reason(pool.runners[index].core, post_meta, r.agents_view(), ops.config) is .Some(evict_reason) {
+                    r.evict_runner(mut pool, mut ops, index, evict_reason, wall_now)?
                 } else {
-                    pool.mark_idle(dest, now)
+                    pool.mark_idle(index, now)
                 }
             }
         }
+    }
+    if discovered_updated {
+        pool.last_checked_rev = .None
+    } else {
+        pool.last_checked_rev = .Some(current_rev)
     }
     did_work
 }
@@ -1153,8 +1130,7 @@ priv const SERVER_TICK_MS: u64 = 5u64
 priv const SERVER_DRAIN_MS: u64 = 500u64
 
 priv linear struct TickerCore {
-    priv workers: Vec<Worker>
-    priv pool: WarmPool
+    priv pool: AcpPool
     priv ops: ServerOps
     priv next_session_gen: u64 = 1u64
 }
@@ -1162,7 +1138,7 @@ priv linear struct TickerCore {
 priv layer VizTicker(
     state: VizServerState,
     ticker_core: std.sync.Shared<std.sync.Mutex<TickerCore>>,
-): http.Ticker needs { http.SseHub, DiscordTransport, sql.Db, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+): http.Ticker needs { AcpTransport, http.SseHub, DiscordTransport, sql.Db, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
     fn on_tick(_now_ms: u64) -> http.TickAction {
         let now = std.sys.Clock.now()
         let wall_now = clamped_wall_now()
@@ -1175,24 +1151,15 @@ priv layer VizTicker(
         let stop = state.inner.with_mutex { mut st =>
             ticker_core.with_mutex { mut tc =>
                 let step_res: Result<(), Error> = try {
-                    let busy_idle_targets: Vec<viz.core.Target> = []
-                    for i in 0..tc.workers.len_linear() {
-                        if !tc.workers[i].core.can_evict_idle() {
-                            busy_idle_targets.push(tc.workers[i].core.target)
-                        }
-                    }
-                    let swept = tc.pool.sweep(now, busy_idle_targets.view_of())
-                    if !swept.is_empty() {
-                        st.rt.close_retired(mut tc.workers, mut tc.pool, swept.view_of(), mut tc.ops, wall_now)?
-                    }
-                    let _ = st.rt.evict_wiped_workers(mut tc.workers, mut tc.pool, mut tc.ops, wall_now)?
-                    if !tc.workers.is_empty_linear() {
-                        let _ = st.rt.drive(mut tc.workers, mut tc.pool, now, wall_now, mut tc.ops)?
+                    let _ = st.rt.evict_idle(mut tc.pool, now, mut tc.ops, wall_now)?
+                    let _ = st.rt.evict_wiped(mut tc.pool, mut tc.ops, wall_now)?
+                    if !tc.pool.is_empty() {
+                        let _ = st.rt.drive(mut tc.pool, now, wall_now, mut tc.ops)?
                     }
                     if !st.connectors.is_empty_linear() {
                         let _ = st.connectors[0].step(mut st.rt, tc.ops, now, wall_now)?
                     }
-                    let probe = st.rt.store.tick_probe(wall_now) catch { _ => fail Error.Storage }
+                    let probe = st.rt.tick_probe(wall_now)?
                     if probe.has_due_timer != 0 {
                         let fired_timers = st.rt.tick_timers(wall_now, now)?
                         for (target, timer_id) in fired_timers {
@@ -1210,7 +1177,7 @@ priv layer VizTicker(
                     }
                     if probe.has_unattempted_turn != 0 || probe.has_due_timer != 0 || probe.has_wakeup != 0 || probe.has_waiting_queue != 0 {
                         if st.rt.pending_count()? > 0 {
-                            let _ = st.rt.dispatch(mut tc.workers, mut tc.pool, wall_now, mut tc.next_session_gen, mut tc.ops)?
+                            let _ = st.rt.dispatch(mut tc.pool, wall_now, mut tc.next_session_gen, mut tc.ops)?
                         }
                     }
                     .Ok(())
@@ -1317,13 +1284,14 @@ priv fn serve_loop(
     let sse_hub_cfg = http.SseHubConfig { max_pending_per_conn: 1024u64 }
     let sse_key = make_sse_hub_key()
     let state = VizServerState.new(r, .Some(move connectors))
+    let acp_state = ProcessAcpState.new()
+    defer acp_state.release()
     let ticker_core = std.sync.Shared.new_mutex(TickerCore {
-        workers: Vec.new_linear<Worker>(),
-        pool: WarmPool.new(ops.config.idle_timeout_ns),
+        pool: AcpPool.new(ops.config.idle_timeout_ns),
         ops,
     })
 
-    let run_exit: ServeExit = provide { http.SseHub.MemoryWithKey(sse_key, sse_hub_cfg), VizWorkerHandler(worker_hub) } {
+    let run_exit: ServeExit = provide { ProcessAcpTransport(acp_state), http.SseHub.MemoryWithKey(sse_key, sse_hub_cfg), VizWorkerHandler(worker_hub) } {
         let worker_pool = http.WorkerPool.new(http.WorkerConfig {
             offload: http.OffloadOptions { max_in_flight: 64u64 },
             workers: 0u64,
@@ -1337,8 +1305,8 @@ priv fn serve_loop(
                 }
                 state.release()
                 std.sync.Shared.release_mutex_with(move ticker_core) { move tc =>
-                    let TickerCore { workers, ops: final_ops, .. } = move tc
-                    shutdown_workers_and_children(final_ops, move workers)
+                    let TickerCore { pool, ops: final_ops, .. } = move tc
+                    shutdown_acp_pool(final_ops, move pool)
                 }
                 fail Error.Unavailable
             }
@@ -1413,10 +1381,12 @@ priv fn serve_loop(
     }
 
     let fatal_err = state.fatal_error()
-    std.sync.Shared.release_mutex_with(move ticker_core) { move tc =>
-        let TickerCore { workers, ops: final_ops, .. } = move tc
-        begin_server_shutdown(mut final_ops)
-        shutdown_workers_and_children(final_ops, move workers)
+    provide { ProcessAcpTransport(acp_state) } {
+        std.sync.Shared.release_mutex_with(move ticker_core) { move tc =>
+            let TickerCore { pool, ops: final_ops, .. } = move tc
+            begin_server_shutdown(mut final_ops)
+            shutdown_acp_pool(final_ops, move pool)
+        }
     }
     state.release()
 

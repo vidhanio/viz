@@ -97,10 +97,6 @@ pub fn Client.take_outcome(mut c: Client, id: viz.core.Operation) -> Option<viz.
     c.resolved.remove(id)
 }
 
-pub fn Client.resolved_count(c: Client) -> u64 {
-    c.resolved.len()
-}
-
 pub fn Client.outcome(c: Client, id: viz.core.Operation) -> Outcome {
     match c.resolved.get_view(id) {
         .Some(rec) => match rec.result {
@@ -108,13 +104,6 @@ pub fn Client.outcome(c: Client, id: viz.core.Operation) -> Outcome {
             .Refused(reason) => .Refused(reason)
         }
         .None => .Unknown
-    }
-}
-
-pub fn Client.sync_seq_of(c: Client, id: viz.core.Operation) -> Option<viz.core.SyncSeq> {
-    match c.resolved.get_view(id) {
-        .Some(rec) => .Some(rec.sync_seq)
-        .None => .None
     }
 }
 

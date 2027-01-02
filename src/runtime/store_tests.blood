@@ -13,22 +13,6 @@ priv fn submit_cmd(
     s.submit(canon_cmd, now, directory_ok, repeating_next_due, blobs, .Some(raw_hash))?.reply
 }
 
-priv fn same_durable_snapshot(a: view viz.core.Snapshot, b: view viz.core.Snapshot) -> bool {
-    let x = a.to_owned()
-    let y = b.to_owned()
-    x.sync_seq = viz.core.SyncSeq { value: 0 }
-    y.sync_seq = viz.core.SyncSeq { value: 0 }
-    x == y
-}
-
-priv fn same_durable_reply(a: viz.core.Reply, b: viz.core.Reply) -> bool {
-    let x = a.clone()
-    let y = b.clone()
-    x.sync_seq = viz.core.SyncSeq { value: 0 }
-    y.sync_seq = viz.core.SyncSeq { value: 0 }
-    x == y
-}
-
 priv fn send_test_cmd(mut store: Store, machine: viz.core.Machine, seq: u64, intent: viz.core.Intent) -> viz.core.Reply needs { sql.Db } fails { sql.Error } {
     let cmd = viz.core.Command {
         machine,

@@ -65,10 +65,6 @@ fn ThreadLogStore.use_ambient_server_log(mut store: ThreadLogStore) {
     store.server_via_ambient_log = true
 }
 
-pub fn ThreadLogStore.log_path(store: ThreadLogStore, thread_id: Option<viz.core.Thread>) -> str {
-    thread_log_path(store.state_dir, thread_id)
-}
-
 priv fn append_jsonl(path: str, bytes: [u8]) needs { std.sys.Fs } fails { LogError } {
     match (try std.sys.Fs.lstat(path)) {
         .Ok(st) => {

@@ -923,3 +923,82 @@ test "Phase R5b: real-process SIGKILL daemon crash recovery (stale socket, flush
         proc_shutdown_server(move srv2, cfg)?
     }
 }
+
+@tag("process")
+test "Phase R6-2b: fast steering confirmation, >8 MiB local payload, and continuous multi-frame ACP stdout burst" {
+    provide { ProcNetHost } {
+        let dir = std.r#test.TempDir.with_prefix("vr62b-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cfg = proc_make_env(dir.path())?
+        let bash = proc_bash()?
+
+        let steer_agent = std.path.join(cfg.root, "steer-agent")
+        proc_write_exec(steer_agent, "#!$bash\nexec \"${cfg.agent_bin}\" --steer\n")?
+        let enc_steer = std.json.encode(steer_agent)
+        std.sys.write_text(
+            cfg.config,
+            "default_harness = \"steerable\"\n\n[harnesses.steerable]\nprogram = $enc_steer\nacp_version = 1\n",
+        )?
+
+        let srv = {
+            let s = proc_start_server(cfg)?
+            errdefer proc_abort_server(move s)
+
+            // 1. Fast steering confirmation via `viz send` exits 0 (NEVER exit 6 "outcome unknown after resync")!
+            let t_steer = proc_cli(cfg, ["thread", "create", "FastSteer", "--harness", "steerable"])?.trim()
+            let holder_done = {
+                let holder = proc_follow(cfg, t_steer, "hold", "started")?
+                errdefer proc_abort_stream(move holder)
+                for i in 0u64..4u64 {
+                    let res = proc_cli_raw(cfg, ["send", t_steer.clone(), "fast-steer-$i"])?
+                    assert(!res.timed_out && res.status == .Code { code: 0u8 })
+                    assert(res.stdout.starts_with("steered"))
+                    assert(!res.stderr.contains("outcome unknown"))
+                }
+                let finish_res = proc_cli_raw(cfg, ["send", t_steer.clone(), "finish"])?
+                assert(!finish_res.timed_out && finish_res.status == .Code { code: 0u8 })
+                holder
+            }
+            proc_wait_stream_code(move holder_done, 0u8)?
+            let shown_steer = proc_cli(cfg, ["show", t_steer.clone()])?
+            assert(shown_steer.contains("[steered: fast-steer-0]") && shown_steer.contains("[steered: fast-steer-3]"))
+
+            // 2. Large local payload (> 8 MiB binary blob): upload via `--attach`, complete turn, and download intact!
+            let big_len = 9u64 * 1024u64 * 1024u64
+            let big_buf = std.bytes.Bytes.with_capacity(big_len)
+            let chunk_block = std.bytes.Bytes.with_capacity(4096u64)
+            for j in 0u64..4096u64 {
+                chunk_block.push_byte(((j * 37u64 + 13u64) % 256u64).to_u8())
+            }
+            let block_view = chunk_block.view_of()
+            for _ in 0u64..(big_len / 4096u64) {
+                big_buf.push_bytes(block_view)
+            }
+            let big_bytes = std.bytes.Bytes.into_vec(move big_buf)
+            assert(big_bytes.len() == big_len)
+            let big_digest = viz.core.BlobDigest.from_bytes(big_bytes.view_of())
+            let big_src = std.path.join(cfg.root, "large-9mib.bin")
+            std.sys.Fs.write(big_src, big_bytes)?
+
+            let t_big = proc_cli(cfg, ["thread", "create", "LargeAndBurst", "--harness", "steerable"])?.trim()
+            let big_send = proc_cli(cfg, ["send", t_big.clone(), "large-9mib-ok", "--attach", big_src.clone()])?
+            assert(big_send.contains("started large-9mib-ok"))
+            std.sys.Fs.remove(big_src)?
+
+            let big_out = std.path.join(cfg.root, "large-9mib-out.bin")
+            let _ = proc_cli(cfg, ["blob", "get", big_digest.value.clone(), "--out", big_out.clone(), "--json"])?
+            let got_big = std.sys.Fs.read(big_out)?
+            assert(got_big.len() == big_len)
+            assert(viz.core.BlobDigest.from_bytes(got_big.view_of()) == big_digest)
+
+            // 3. Continuous 250-frame ACP stdout burst completes rapidly without per-tick throttling or dropped frames!
+            let burst_timer = std.time.Timer.start()
+            let burst_out = proc_cli(cfg, ["send", t_big.clone(), "burst"])?
+            assert(burst_timer.elapsed_ms() < 5_000u64)
+            assert(burst_out.contains("started b0 b1") && burst_out.contains(" b124 ") && burst_out.contains(" b249"))
+
+            s
+        }
+        proc_shutdown_server(move srv, cfg)?
+    }
+}

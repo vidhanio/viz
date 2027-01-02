@@ -22,10 +22,10 @@ test "FrameQueue reassembles partial chunks, preserves NDJSON lines, and rejects
     assert (try trunc.finish()) is .Err(.Malformed)
 }
 
-test "merge_worker_env enforces safe baseline allowlist, injects owning server routing env, and forces VIZ_THREAD" {
+test "merge_acp_env enforces safe baseline allowlist, injects owning server routing env, and forces VIZ_THREAD" {
     let target = viz.core.Target { project: .None, thread: viz.core.Thread { value: 42 } }
-    let routing = WorkerRoutingEnv.from_paths("/srv/a/state/viz", "/etc/viz.toml")
-    let entries = merge_worker_env(
+    let routing = AcpRoutingEnv.from_paths("/srv/a/state/viz", "/etc/viz.toml")
+    let entries = merge_acp_env(
         [
             ("PATH", "/usr/bin"), ("HOME", "/home/alice"), ("USER", "alice"), ("LOGNAME", "alice"),
             ("SHELL", "/bin/sh"), ("LANG", "C.UTF-8"), ("LC_ALL", "C.UTF-8"), ("LC_CTYPE", "en_US.UTF-8"),
@@ -71,14 +71,14 @@ test "merge_worker_env enforces safe baseline allowlist, injects owning server r
 }
 
 test "StderrTail preserves split UTF-8 codepoints and retains last 512 bytes" {
-    let tail = StderrTail.new(WORKER_STDERR_TAIL_BYTES)
+    let tail = StderrTail.new(ACP_STDERR_TAIL_BYTES)
     tail.push(std.text.repeat("A", 600))
-    assert tail.text().len() == WORKER_STDERR_TAIL_BYTES
+    assert tail.text().len() == ACP_STDERR_TAIL_BYTES
     tail.push("FATAL: crash at end")
     let out2 = tail.text()
-    assert out2.len() == WORKER_STDERR_TAIL_BYTES && out2.ends_with("FATAL: crash at end")
+    assert out2.len() == ACP_STDERR_TAIL_BYTES && out2.ends_with("FATAL: crash at end")
 
-    let split_tail = StderrTail.new(WORKER_STDERR_TAIL_BYTES)
+    let split_tail = StderrTail.new(ACP_STDERR_TAIL_BYTES)
     split_tail.push([0x68u8, 0x69u8, 0x20u8, 0xF0u8, 0x9Fu8])
     split_tail.push([0x94u8, 0xA5u8, 0x21u8])
     assert split_tail.text() == "hi 🔥!"
@@ -91,16 +91,16 @@ test "WriteProgress enforces write-stall timeout, resets deadline on progress, a
     let t0: u64 = 1_000_000_000u64
 
     wp.on_write_result(0u64, t0)?
-    assert wp.deadline == t0 + WORKER_WRITE_TIMEOUT_NS
-    wp.on_write_result(0u64, t0 + WORKER_WRITE_TIMEOUT_NS)?
+    assert wp.deadline == t0 + ACP_WRITE_TIMEOUT_NS
+    wp.on_write_result(0u64, t0 + ACP_WRITE_TIMEOUT_NS)?
 
     let t1 = t0 + 2_000_000_000u64
     wp.on_write_result(3u64, t1)?
-    assert wp.offset == 3u64 && wp.deadline == t1 + WORKER_WRITE_TIMEOUT_NS
+    assert wp.offset == 3u64 && wp.deadline == t1 + ACP_WRITE_TIMEOUT_NS
 
     wp.enqueue("{\"id\":2}")
     assert wp.offset == 0u64 && wp.offset < wp.output.len()
-    assert (try wp.on_write_result(0u64, t1 + WORKER_WRITE_TIMEOUT_NS + 1u64)) is .Err(acp.Error.Transport)
+    assert (try wp.on_write_result(0u64, t1 + ACP_WRITE_TIMEOUT_NS + 1u64)) is .Err(acp.Error.Transport)
 
     let rem = wp.output.len() - wp.offset
     wp.on_write_result(rem, t1 + 1_000u64)?
@@ -121,7 +121,7 @@ test "encode_form_fields_json emits native JSON numbers, booleans, and strings" 
     assert c.field("note")?.as_str()? == "hi \"there\""
 }
 
-priv fn launch_dummy_usage_worker(cwd: str) -> Worker needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+priv fn launch_dummy_usage_runner(cwd: str) -> AcpRunner needs { AcpTransport, std.sys.Env } fails { std.sys.IoError } {
     let job = DispatchJob {
         target: viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } },
         id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 },
@@ -132,51 +132,55 @@ priv fn launch_dummy_usage_worker(cwd: str) -> Worker needs { std.sys.Process, s
         effective_selection: viz.core.AgentSelection { harness: (try viz.core.HarnessName.parse("alpha")).ok() },
         instructions: "", pinned: .None,
     }
-    Worker.launch(job, viz.core.SessionGen { value: 1 }, acp.Version.V2, .None, WorkerRoutingEnv {})?
+    AcpRunner.launch(job, viz.core.SessionGen { value: 1 }, acp.Version.V2, .None, AcpRoutingEnv {})?
 }
 
 @tag("host")
 test "usage fragmentation invariance: cost and token updates produce identical usage across single vs separate drains" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
-        let dir = std.r#test.TempDir.with_prefix("viz-usage-frag-")?
-        defer std.r#test.TempDir.close(move dir)?
+        let acp_state = ProcessAcpState.new()
+        defer acp_state.release()
+        provide { ProcessAcpTransport(acp_state) } {
+            let dir = std.r#test.TempDir.with_prefix("viz-usage-frag-")?
+            defer std.r#test.TempDir.close(move dir)?
 
-        let u_cost = acp.Usage { used: .Some(3), size: .Some(10), cost: .Some(acp.Cost { currency: "USD", amount: 0.42 }) }
-        let u_tok = acp.Tokens {
-            total_tokens: 150, input_tokens: .Some(100), output_tokens: .Some(50),
-            thought_tokens: .None, cached_read_tokens: .None, cached_write_tokens: .None,
+            let u_cost = acp.Usage { used: .Some(3), size: .Some(10), cost: .Some(acp.Cost { currency: "USD", amount: 0.42 }) }
+            let u_tok = acp.Tokens {
+                total_tokens: 150, input_tokens: .Some(100), output_tokens: .Some(50),
+                thought_tokens: .None, cached_read_tokens: .None, cached_write_tokens: .None,
+            }
+
+            let w_single = launch_dummy_usage_runner(dir.path())?
+            defer AcpRunner.close(move w_single)
+            w_single.core.record_usage(u_cost)
+            w_single.core.record_tokens(u_tok)
+            let (evs_a, _, fail_a) = AcpRunner.drain_events(mut w_single, .None, 0u64)
+            assert fail_a.is_empty() && evs_a.len() == 1
+            let .Usage(final_a) = evs_a[0] else { assert false; return }
+
+            let w_ct = launch_dummy_usage_runner(dir.path())?
+            defer AcpRunner.close(move w_ct)
+            w_ct.core.record_usage(u_cost)
+            let (evs_b1, _, _) = AcpRunner.drain_events(mut w_ct, .None, 0u64)
+            assert evs_b1.len() == 1
+            w_ct.core.record_tokens(u_tok)
+            let (evs_b2, _, _) = AcpRunner.drain_events(mut w_ct, .None, 0u64)
+            assert evs_b2.len() == 1
+            let .Usage(final_b) = evs_b2[0] else { assert false; return }
+
+            let w_tc = launch_dummy_usage_runner(dir.path())?
+            defer AcpRunner.close(move w_tc)
+            w_tc.core.record_tokens(u_tok)
+            let (evs_c1, _, _) = AcpRunner.drain_events(mut w_tc, .None, 0u64)
+            assert evs_c1.len() == 1
+            w_tc.core.record_usage(u_cost)
+            let (evs_c2, _, _) = AcpRunner.drain_events(mut w_tc, .None, 0u64)
+            assert evs_c2.len() == 1
+            let .Usage(final_c) = evs_c2[0] else { assert false; return }
+
+            assert final_a.input_tokens == 100 && final_a.output_tokens == 50 && final_a.cost == u_cost.cost
+            assert final_b.input_tokens == final_a.input_tokens && final_b.output_tokens == final_a.output_tokens && final_b.cost == final_a.cost
+            assert final_c.input_tokens == final_a.input_tokens && final_c.output_tokens == final_a.output_tokens && final_c.cost == final_a.cost
         }
-
-        let w_single = launch_dummy_usage_worker(dir.path())?
-        defer Worker.close(move w_single)
-        w_single.core.record_usage(u_cost)
-        w_single.core.record_tokens(u_tok)
-        let (evs_a, _, fail_a) = Worker.drain_events(mut w_single, .None, 0u64)
-        assert fail_a.is_empty() && evs_a.len() == 1
-        let .Usage(final_a) = evs_a[0] else { assert false; return }
-
-        let w_ct = launch_dummy_usage_worker(dir.path())?
-        defer Worker.close(move w_ct)
-        w_ct.core.record_usage(u_cost)
-        let (evs_b1, _, _) = Worker.drain_events(mut w_ct, .None, 0u64)
-        assert evs_b1.len() == 1
-        w_ct.core.record_tokens(u_tok)
-        let (evs_b2, _, _) = Worker.drain_events(mut w_ct, .None, 0u64)
-        assert evs_b2.len() == 1
-        let .Usage(final_b) = evs_b2[0] else { assert false; return }
-
-        let w_tc = launch_dummy_usage_worker(dir.path())?
-        defer Worker.close(move w_tc)
-        w_tc.core.record_tokens(u_tok)
-        let (evs_c1, _, _) = Worker.drain_events(mut w_tc, .None, 0u64)
-        assert evs_c1.len() == 1
-        w_tc.core.record_usage(u_cost)
-        let (evs_c2, _, _) = Worker.drain_events(mut w_tc, .None, 0u64)
-        assert evs_c2.len() == 1
-        let .Usage(final_c) = evs_c2[0] else { assert false; return }
-
-        assert final_a.input_tokens == 100 && final_a.output_tokens == 50 && final_a.cost == u_cost.cost
-        assert final_b.input_tokens == final_a.input_tokens && final_b.output_tokens == final_a.output_tokens && final_b.cost == final_a.cost
-        assert final_c.input_tokens == final_a.input_tokens && final_c.output_tokens == final_a.output_tokens && final_c.cost == final_a.cost
     }
 }

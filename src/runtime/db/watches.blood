@@ -279,16 +279,6 @@ priv fn tx_relay_message(
     }
 }
 
-pub fn Store.pending_wakeup_count(s: Store) -> u64 needs { sql.Db } fails { sql.Error } {
-    let _ = s.machine
-    sql"SELECT COUNT(DISTINCT subscriber_thread) FROM pending_wakeups".scalar<u64>()?
-}
-
-pub fn Store.delivered_wakeup_count(s: Store) -> u64 needs { sql.Db } fails { sql.Error } {
-    let _ = s.machine
-    sql"SELECT COUNT(*) FROM wakeup_deliveries".scalar<u64>()?
-}
-
 pub fn Store.has_pending_wakeups(s: Store) -> bool needs { sql.Db } fails { sql.Error } {
     let _ = s.machine
     sql"""

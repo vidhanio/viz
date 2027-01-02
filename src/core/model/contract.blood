@@ -371,15 +371,6 @@ pub struct Snapshot {
     pub watches: Vec<WatchInfo> = []
 }
 
-/// Returns all queued items for `target` in their current order.
-pub fn Snapshot.queue_for(s: Snapshot, target: Target) -> Vec<QueueItem> {
-    let out: Vec<QueueItem> = []
-    for item in s.queue {
-        if item.target == target { out.push(item.clone()) }
-    }
-    out
-}
-
 /// Ordering adjustment for an item-level `Delta.QueueUpdated`.
 @derive(Copy, Eq, std.Json)
 pub enum QueuePlacement { InPlace, Front, AfterSteering }
