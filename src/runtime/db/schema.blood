@@ -77,6 +77,7 @@ CREATE TABLE turn_chunks (
     turn_revision INTEGER NOT NULL REFERENCES turns(revision) ON DELETE CASCADE,
     body TEXT NOT NULL
 ) STRICT;
+CREATE INDEX turn_chunks_by_turn ON turn_chunks(turn_revision, id);
 CREATE TABLE queue (
     id INTEGER PRIMARY KEY,
     thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
