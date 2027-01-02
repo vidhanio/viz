@@ -138,12 +138,36 @@ test "MCP dual-era (2025-11-25 + 2026-07-28): Captain allowlist, metadata annota
                 if name == "message_user" {
                     assert(t.field("annotations")?.field("readOnlyHint")?.as_bool()? == true)
                     assert(t.field("_meta")?.field("anthropic/alwaysLoad")?.as_bool()? == true)
+                    let sch = t.field("inputSchema")?
+                    assert(sch.field("type")?.as_str()? == "object")
+                    assert(sch.field("required")?.index(0)?.as_str()? == "message")
+                    assert((try sch.field("required")?.index(1)).is_err())
+                    assert(sch.field("properties")?.field("message")?.field("type")?.as_str()? == "string")
+                    assert(!sch.field("properties")?.field("message")?.field("description")?.as_str()?.is_empty())
+                    assert(sch.field("properties")?.field("question")?.kind()? == .Object)
                     saw_msg_meta = true
                 }
                 if name == "set_status" {
                     assert(t.field("annotations")?.field("readOnlyHint")?.as_bool()? == true)
                     assert(t.field("_meta")?.field("anthropic/alwaysLoad")?.as_bool()? == true)
+                    assert(t.field("inputSchema")?.field("type")?.as_str()? == "object")
                     saw_status_meta = true
+                }
+                if name == "captain_thread" {
+                    let act = t.field("inputSchema")?.field("properties")?.field("action")?
+                    assert(act.field("enum")?.index(0)?.as_str()? == "take_over")
+                    assert(act.field("enum")?.index(1)?.as_str()? == "give_back")
+                }
+                if name == "pending_questions" {
+                    let props = t.field("inputSchema")?.field("properties")?
+                    assert(props.field("action")?.field("enum")?.index(2)?.as_str()? == "answer")
+                    assert(props.field("fields")?.kind()? == .Object)
+                }
+                if name == "platform_action" {
+                    let act = t.field("inputSchema")?.field("properties")?.field("action")?
+                    assert(act.field("enum")?.index(0)?.as_str()? == "read")
+                    assert(act.field("enum")?.index(1)?.as_str()? == "react")
+                    assert(act.field("enum")?.index(2)?.as_str()? == "send")
                 }
             }
             assert(cap_names.len() == 16u64)
@@ -345,11 +369,88 @@ test "MCP tools end-to-end: Captain tools, unread interlock, delegation, history
             // 16. Clear status
             let clr_st_raw = mcp_test_modern_call(srv, 37, "set_status", r#"{"status":""}"#, .Some(cap_thread))?
             assert(std.json.Cursor.new(clr_st_raw).field("result")?.field("content")?.index(0)?.field("text")?.as_str()? == "Status cleared.")
+
+            // 17. Bug A: message_user with platform="viz" targets native viz chat cleanly
+            let viz_plat_raw = mcp_test_modern_call(srv, 38, "message_user", r#"{"message":"Native viz reply","platform":"viz"}"#, .Some(cap_thread))?
+            assert(std.json.Cursor.new(viz_plat_raw).field("result")?.opt_bool("isError")? != .Some(true))
+            assert(std.json.Cursor.new(viz_plat_raw).field("result")?.field("content")?.index(0)?.field("text")?.as_str()?.contains("Sent to the user"))
+
+            // 18. Bug B: message_user rejects non-empty attach when targeting native viz chat
+            let att_native_raw = mcp_test_modern_call(srv, 39, "message_user", r#"{"message":"With file","attach":["/work/a.txt"]}"#, .Some(cap_thread))?
+            let att_native = std.json.Cursor.new(att_native_raw)
+            assert(att_native.field("result")?.field("isError")?.as_bool()? == true)
+            assert(att_native.field("result")?.field("content")?.index(0)?.field("text")?.as_str()? == "attach is only supported when targeting a bound external platform")
+
+            let att_viz_raw = mcp_test_modern_call(srv, 40, "message_user", r#"{"message":"With file","platform":"viz","attach":["/work/a.txt"]}"#, .Some(cap_thread))?
+            assert(std.json.Cursor.new(att_viz_raw).field("result")?.field("isError")?.as_bool()? == true)
+
+            // 19. pending_questions form fields decoding directly on PendingQuestionsArgs
+            let form_qid = state.inner.with_mutex { mut st =>
+                try st.rt.ask_question(child_target, .Form {
+                    message: "Configure release",
+                    schema_summary: "tag, retries, ratio, dry_run",
+                }, t0)
+            }?
+            let pq_form_raw = mcp_test_modern_call(
+                srv, 41, "pending_questions",
+                "{\"action\":\"answer\",\"question_id\":${form_qid.value},\"fields\":{\"tag\":\"v1.0\",\"retries\":3,\"ratio\":0.5,\"dry_run\":false}}",
+                .Some(cap_thread),
+            )?
+            assert(std.json.Cursor.new(pq_form_raw).field("result")?.opt_bool("isError")? != .Some(true))
+
+            // 20. Typed enum rejection on invalid action / mode values
+            let bad_cap_act = mcp_test_modern_call(srv, 42, "captain_thread", "{\"thread\":${orphan.thread.value},\"action\":\"steal\"}", .Some(cap_thread))?
+            assert(std.json.Cursor.new(bad_cap_act).field("result")?.field("isError")?.as_bool()? == true)
+
+            let bad_watch_act = mcp_test_modern_call(srv, 43, "watch_threads", r#"{"action":"pause"}"#, .Some(cap_thread))?
+            assert(std.json.Cursor.new(bad_watch_act).field("result")?.field("isError")?.as_bool()? == true)
+
+            let bad_watch_mode = mcp_test_modern_call(srv, 44, "watch_threads", "{\"action\":\"add\",\"targets\":[$child_tid],\"mode\":\"first\"}", .Some(cap_thread))?
+            assert(std.json.Cursor.new(bad_watch_mode).field("result")?.field("isError")?.as_bool()? == true)
+
+            let bad_plat_act = mcp_test_modern_call(srv, 45, "platform_action", r#"{"action":"delete","channel":"12345"}"#, .Some(cap_thread))?
+            assert(std.json.Cursor.new(bad_plat_act).field("result")?.field("isError")?.as_bool()? == true)
         }
 
         // Verify mutations advanced sync_seq cleanly for SSE subscribers.
         let seq_after = state.inner.with_mutex { st => st.rt.sync_seq() }
         assert(seq_after > seq_before)
+    }
+}
+
+test "MCP polish helpers: Discord question formatting, SSE initial buffer, and session TTL pruning" {
+    // 1. Bug C: format_external_message_with_question appends question + numbered choices
+    assert(format_external_message_with_question("Status update.", .None) == "Status update.")
+    assert(format_external_message_with_question(
+        "Ready to merge.",
+        .Some(viz.core.CaptainAskSpec { text: "Proceed now?", choices: [] }),
+    ) == "Ready to merge.\n\nProceed now?")
+    assert(format_external_message_with_question(
+        "Ready to merge.",
+        .Some(viz.core.CaptainAskSpec { text: "Ship tonight?", choices: ["Yes (Recommended)", "Tomorrow"] }),
+    ) == "Ready to merge.\n\nShip tonight?\n1. Yes (Recommended)\n2. Tomorrow")
+
+    // 2. Bug E: McpHostState pushes SSE initial bytes into PullPipe and prunes expired sessions (>30 min)
+    provide { std.sys.Random.Fixed } {
+        let host = McpHostState.new()
+        defer McpHostState.release(move host)
+
+        let init_bytes = std.bytes.of_str(": keepalive\n\n")
+        let (fid, pipe) = host.register_pull_flight(7u64, true, 99u64, init_bytes.view_of())
+        pipe.release()
+        host.finish_flight_bytes(fid, std.bytes.of_str("data: ok\n\n").view_of())
+        let out = std.bytes.Bytes.new()
+        assert(host.drain_flight(fid, mut out) == .More)
+        assert(out.to_str()? == ": keepalive\n\ndata: ok\n\n")
+        assert(host.drain_flight(fid, mut out) == .Done)
+
+        host.record_session("old-sess", true, 100u64)
+        host.record_session("fresh-sess", false, MCP_SESSION_TTL_NS)
+        // At MCP_SESSION_TTL_NS + 101, old-sess is older than 30 min and pruned on new session insert.
+        host.record_session("new-sess", true, MCP_SESSION_TTL_NS + 101u64)
+        assert(host.lookup_session_captain("old-sess", MCP_SESSION_TTL_NS + 101u64) is .None)
+        assert(host.lookup_session_captain("fresh-sess", MCP_SESSION_TTL_NS + 101u64) == .Some(false))
+        assert(host.lookup_session_captain("new-sess", MCP_SESSION_TTL_NS + 101u64) == .Some(true))
     }
 }
 

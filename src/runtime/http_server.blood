@@ -969,7 +969,7 @@ priv fn proxy_unix_once(
         }
         defer http.HttpStream.close(move stream)
         let status = stream.status()
-        let ct = stream.header("Content-Type") ?? "application/octet-stream"
+        let ct_opt = stream.header("Content-Type")
         let extra_headers: Vec<(str, str)> = []
         for hname in [
             "X-Viz-Digest", "X-Viz-Filename", "X-Viz-Size",
@@ -983,7 +983,11 @@ priv fn proxy_unix_once(
             .Ok(b) => move b
             .Err(_) => return .Reply(api_err_response(502u16, "bad_gateway", "upstream body read failed"))
         }
-        let resp = http.Response.bytes(status, move body).with_content_type(ct)
+        let resp = if body.is_empty() && ct_opt.is_none() {
+            http.Response.empty(status)
+        } else {
+            http.Response.bytes(status, move body).with_content_type(ct_opt ?? "application/octet-stream")
+        }
         for (k, v) in extra_headers {
             resp = resp.with_header(k, v)
         }

@@ -1,0 +1,1018 @@
+/// Curated 16-tool MCP catalog, derived JSON schemas, typed DTOs, and per-tool handlers.
+namespace viz.runtime
+
+const NOT_CAPTAIN_REFUSAL: str = "This thread is not a captain. Reply normally; the user sees your regular messages."
+
+struct ToolError { message: str }
+
+fn tool_err(message: str) -> ToolError { ToolError { message: message.clone() } }
+
+// --- Typed action/mode enums ---
+
+/// Captain thread ownership transition.
+@derive(Copy, Eq, std.Json, std.JsonSchema) @std.Json(rename_all: "snake_case")
+priv enum CaptainThreadAction { TakeOver, GiveBack }
+
+/// Crew rules operation.
+@derive(Copy, Eq, std.Json, std.JsonSchema) @std.Json(rename_all: "snake_case")
+priv enum CrewRulesAction { Get, Set }
+
+/// Watch subscription operation.
+@derive(Copy, Eq, std.Json, std.JsonSchema) @std.Json(rename_all: "snake_case")
+priv enum WatchAction { Add, List, Cancel }
+
+/// Watch wake mode.
+@derive(Copy, Eq, std.Json, std.JsonSchema) @std.Json(rename_all: "snake_case")
+priv enum WatchModeArg { All, Any }
+
+/// Schedule timer operation.
+@derive(Copy, Eq, std.Json, std.JsonSchema) @std.Json(rename_all: "snake_case")
+priv enum ScheduleAction { Add, Set, List, Cancel }
+
+/// Pending question operation.
+@derive(Copy, Eq, std.Json, std.JsonSchema) @std.Json(rename_all: "snake_case")
+priv enum QuestionAction { List, Read, Answer }
+
+/// External platform operation.
+@derive(Copy, Eq, std.Json, std.JsonSchema) @std.Json(rename_all: "snake_case")
+priv enum PlatformActionKind { Read, React, Send }
+
+// --- Typed JSON tool argument structs (with derived JSON Schema) ---
+
+/// Non-blocking question attached to a Captain user message.
+@derive(std.Json, std.JsonSchema)
+priv struct McpQuestionArg {
+    /// Standalone question text for the user.
+    priv text: str
+    /// Optional quick-pick choices (put recommendation first).
+    priv choices: Vec<str> = []
+}
+
+@derive(std.Json, std.JsonSchema)
+priv struct MessageUserArgs {
+    /// Message text to show the user.
+    priv message: str
+    /// Optional bound external platform (e.g. 'discord' or 'discord:ops'). Omit or pass 'viz' for native viz chat.
+    priv platform: Option<str> = .None
+    /// External platform channel ID (required when platform targets Discord).
+    priv channel: Option<str> = .None
+    /// Optional external message ID to reply to.
+    priv reply_to: Option<str> = .None
+    /// Optional local file paths to attach (supported when targeting a bound external platform).
+    priv attach: Vec<str> = []
+    /// Optional non-blocking question attached to this message.
+    priv question: Option<McpQuestionArg> = .None
+}
+
+@derive(std.Json, std.JsonSchema)
+priv struct SetStatusArgs {
+    /// Short standalone status line (target <= 35 chars, max 80 bytes), or empty string to clear.
+    priv status: Option<str> = .None
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+priv struct CaptainThreadArgs {
+    /// Target thread ID.
+    priv thread: u64
+    /// Whether to take over or give back the thread.
+    priv action: CaptainThreadAction
+}
+
+@derive(std.Json, std.JsonSchema)
+priv struct CrewRulesArgs {
+    /// Read ('get') or update ('set') crew rules.
+    priv action: CrewRulesAction
+    /// New standing crew instructions (required for action='set').
+    priv instructions: Option<str> = .None
+}
+
+@derive(std.Json, std.JsonSchema)
+priv struct DelegateArgs {
+    /// Complete task instructions, context, and verification criteria.
+    priv prompt: str
+    /// Short descriptive title for the worker thread.
+    priv title: Option<str> = .None
+    /// Optional project ID.
+    priv project: Option<u64> = .None
+    /// Optional absolute working directory (conflicts with worktree=true).
+    priv dir: Option<str> = .None
+    /// Create a fresh linked Git worktree for isolated edits.
+    priv worktree: Option<bool> = .None
+    /// Optional Git branch name when worktree=true.
+    priv branch: Option<str> = .None
+    /// Optional harness override.
+    priv harness: Option<str> = .None
+    /// Optional model override.
+    priv model: Option<str> = .None
+    /// Optional effort level override.
+    priv effort: Option<str> = .None
+    /// Optional configured preset name.
+    priv preset: Option<str> = .None
+    /// Optional local file paths to attach.
+    priv attach: Vec<str> = []
+}
+
+@derive(std.Json, std.JsonSchema)
+priv struct SendThreadArgs {
+    /// Target thread ID.
+    priv thread: u64
+    /// Follow-up prompt text.
+    priv prompt: str
+    /// Queue as a follow-up turn instead of steering.
+    priv queue: Option<bool> = .None
+    /// Optional local file paths to attach.
+    priv attach: Vec<str> = []
+}
+
+@derive(std.Json, std.JsonSchema)
+priv struct ReadThreadArgs {
+    /// Thread ID to read.
+    priv thread: u64
+    /// Maximum entries to return (default 24).
+    priv limit: Option<u64> = .None
+    /// Read entries strictly before this entry position.
+    priv before: Option<u64> = .None
+    /// Read entries strictly after this entry position.
+    priv after: Option<u64> = .None
+    /// Read entries for a specific acceptance turn revision.
+    priv turn: Option<u64> = .None
+    /// Include hidden internal assistant reasoning on Captain threads.
+    priv include_activity: Option<bool> = .None
+}
+
+@derive(std.Json, std.JsonSchema)
+priv struct SearchThreadsArgs {
+    /// Literal substring to search for.
+    priv term: str
+    /// Optional thread ID filter.
+    priv thread: Option<u64> = .None
+    /// Optional project ID filter.
+    priv project: Option<u64> = .None
+    /// Maximum matches to return (default 24).
+    priv limit: Option<u64> = .None
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+priv struct ListThreadsArgs {
+    /// Optional project ID filter.
+    priv project: Option<u64> = .None
+    /// Include archived threads (default false).
+    priv include_archived: Option<bool> = .None
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+priv struct CapabilitiesArgs {}
+
+@derive(Copy, std.Json, std.JsonSchema)
+priv struct StopThreadArgs {
+    /// Target thread ID.
+    priv thread: u64
+    /// Stop this thread and all descendants, halting queued dispatch.
+    priv tree: Option<bool> = .None
+}
+
+@derive(std.Json, std.JsonSchema)
+priv struct WatchThreadsArgs {
+    /// Watch action ('add', 'list', or 'cancel').
+    priv action: WatchAction
+    /// Target thread IDs (for action='add').
+    priv targets: Vec<u64> = []
+    /// Wake when 'all' targets settle (default) or when 'any' target settles.
+    priv mode: Option<WatchModeArg> = .None
+    /// Watch subscription ID (for action='cancel').
+    priv watch_id: Option<u64> = .None
+}
+
+@derive(std.Json, std.JsonSchema)
+priv struct ScheduleArgs {
+    /// Schedule action ('add', 'set', 'list', or 'cancel').
+    priv action: ScheduleAction
+    /// Target thread ID (defaults to caller thread).
+    priv thread: Option<u64> = .None
+    /// Prompt text to enqueue when timer fires.
+    priv prompt: Option<str> = .None
+    /// Relative duration for one-shot timer (e.g. '30s', '5m', '2h').
+    priv in_duration: Option<str> = .None
+    /// Absolute Unix epoch seconds or RFC 3339 timestamp for one-shot timer.
+    priv at: Option<str> = .None
+    /// 5-field cron expression for repeating schedule.
+    priv cron: Option<str> = .None
+    /// IANA timezone name for cron schedule (defaults to UTC).
+    priv tz: Option<str> = .None
+    /// Repeating schedule name (for 'set' or 'cancel').
+    priv name: Option<str> = .None
+    /// Numeric timer ID (for 'cancel').
+    priv timer_id: Option<u64> = .None
+}
+
+@derive(std.Json, std.JsonSchema)
+priv struct PendingQuestionsArgs {
+    /// Question action ('list', 'read', or 'answer').
+    priv action: QuestionAction
+    /// Optional thread ID.
+    priv thread: Option<u64> = .None
+    /// Question ID (for 'read' or 'answer').
+    priv question_id: Option<u64> = .None
+    /// Permission or choice option ID to select.
+    priv choose: Option<str> = .None
+    /// Form field key/value map to submit.
+    priv fields: Option<Map<str, std.json.Value>> = .None
+    /// Accept a URL question.
+    priv accept: Option<bool> = .None
+    /// Decline the pending question.
+    priv decline: Option<bool> = .None
+}
+
+@derive(std.Json, std.JsonSchema)
+priv struct PlatformActionArgs {
+    /// Platform operation ('read', 'react', or 'send').
+    priv action: PlatformActionKind
+    /// Optional platform profile (e.g. 'discord:ops', 'discord', or 'ops').
+    priv platform: Option<str> = .None
+    /// External channel ID.
+    priv channel: str
+    /// Target message ID (required for 'react').
+    priv message_id: Option<str> = .None
+    /// Emoji to react with (required for 'react').
+    priv emoji: Option<str> = .None
+    /// Message text (required for 'send').
+    priv text: Option<str> = .None
+    /// Optional message ID to reply to (for 'send').
+    priv reply_to: Option<str> = .None
+    /// Max messages to read (1-100, default 20).
+    priv limit: Option<u64> = .None
+    /// Read messages strictly before this message ID.
+    priv before: Option<str> = .None
+}
+
+@derive(std.Json, std.JsonSchema)
+priv struct MessageThreadArgs {
+    /// Recipient thread ID.
+    priv to: u64
+    /// Message text to deliver.
+    priv text: str
+}
+
+// --- Typed structured response payloads ---
+
+@derive(std.Json) priv struct McpCrewRulesReply { priv instructions: str }
+@derive(Copy, std.Json) priv struct McpWatchReply { priv watch_id: u64 }
+@derive(std.Json) priv struct McpWatchesReply { priv watches: Vec<viz.core.WatchInfo> }
+@derive(Copy, std.Json) priv struct McpTimerCreatedReply { priv timer_id: u64 }
+@derive(std.Json) priv struct McpTimersReply { priv timers: Vec<viz.core.TimerInfo> }
+@derive(std.Json) priv struct McpQuestionsReply { priv questions: Vec<viz.core.PendingQuestion> }
+@derive(std.Json) struct McpPlatformMessagesReply { messages: Vec<viz.core.DiscordMessage> }
+@derive(std.Json) struct McpPlatformSentReply { message_ids: Vec<viz.core.DiscordMessageId> }
+@derive(std.Json) priv struct McpListThreadsReply { priv threads: Vec<McpThreadSummary> }
+@derive(std.Json) struct McpDelegateReply { thread_id: u64, turn_id: str, @std.Json(omit_empty) worktree: Option<str> = .None, @std.Json(omit_empty) branch: Option<str> = .None }
+@derive(std.Json) priv struct McpSendThreadReply { priv thread_id: u64, priv disposition: str, @std.Json(omit_empty) priv turn_id: Option<str> = .None, @std.Json(omit_empty) priv queue_id: Option<u64> = .None }
+
+@derive(std.Json)
+priv struct McpThreadSummary {
+    priv thread_id: u64
+    @std.Json(omit_empty) priv project_id: Option<u64> = .None
+    priv title: str
+    priv kind: viz.core.ThreadKind
+    @std.Json(omit_empty) priv parent: Option<u64> = .None
+    priv cwd: str
+    priv status: str
+    @std.Json(omit_empty) priv status_text: Option<viz.core.StatusText> = .None
+    priv needs_attention: bool
+    priv pending_questions: u64
+    priv archived: bool
+    priv paused: bool
+    priv halted: bool
+}
+
+@derive(std.Json)
+priv struct McpCapabilitiesReply {
+    @std.Json(omit_empty) priv default_harness: Option<viz.core.HarnessName> = .None
+    priv harnesses: Vec<viz.core.HarnessSpec>
+    priv presets: Vec<viz.core.PresetSpec>
+    priv projects: Vec<viz.core.Workspace>
+    priv platforms: Vec<viz.core.PlatformInfo>
+}
+
+// --- Catalog builder (all 16 curated tools, derived via std.JsonSchema) ---
+
+priv fn tool_of<T: std.JsonSchema>(name: str, desc: str) -> mcp.Tool fails { mcp.Error } {
+    mcp.Tool.new(name.clone(), desc.clone(), mcp.Schema.from_value(std.JsonSchema.json_schema<T>())?)
+}
+
+priv fn ro_tool<T: std.JsonSchema>(name: str, desc: str) -> mcp.Tool fails { mcp.Error } {
+    tool_of<T>(name, desc)?.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(true) })
+}
+
+priv fn always_load_cap<T: std.JsonSchema>(name: str, desc: str, vis: mcp.Tool.Visibility) -> mcp.Tool fails { mcp.Error } {
+    let t = ro_tool<T>(name, desc)?.with_visibility(vis)
+    match (try mcp.JsonObject.parse(r#"{"anthropic/alwaysLoad":true}"#)) { .Ok(meta) => t.with_meta(meta), .Err(_) => t }
+}
+
+fn build_mcp_catalog(captain: bool) -> mcp.Catalog fails { mcp.Error } {
+    let cap_vis: mcp.Tool.Visibility = if captain { .Listed } else { .Unlisted }
+    let tools: Vec<mcp.Tool> = [
+        always_load_cap<MessageUserArgs>("message_user", "Send a visible message to the user. Captains MUST use this tool to speak to the user; regular assistant text is hidden internal activity. Optionally target a bound external platform (e.g. discord + channel) or attach a non-blocking question.", cap_vis)?,
+        always_load_cap<SetStatusArgs>("set_status", "Set or clear the Captain's concise standalone 1-line status (target <= 35 chars, max 80 bytes, plain text, no Markdown or thread counts). Omit or pass empty string to clear.", cap_vis)?,
+        tool_of<CaptainThreadArgs>("captain_thread", "Take over a thread under this Captain's management ('take_over') or return a managed thread to top-level ownership ('give_back').")?.with_visibility(cap_vis),
+        tool_of<CrewRulesArgs>("crew_rules", "Read ('get') or update ('set') this Captain's standing Crew Rules inherited automatically by active and future worker threads under its command.")?.with_visibility(cap_vis),
+        tool_of<DelegateArgs>("delegate", "Create a new worker thread (child of caller by default) and dispatch an initial task prompt immediately without blocking. Use worktree=true for isolated concurrent code edits.")?,
+        tool_of<SendThreadArgs>("send_thread", "Send a follow-up prompt to an existing thread (steers an active turn by default, or queues as a separate follow-up turn when queue=true).")?,
+        ro_tool<ReadThreadArgs>("read_thread", "Read a bounded page of transcript entries for a thread. Set include_activity=true to inspect internal assistant reasoning on Captain threads.")?,
+        ro_tool<SearchThreadsArgs>("search_threads", "Case-insensitive substring search across thread transcripts, optionally scoped to one thread or project.")?,
+        ro_tool<ListThreadsArgs>("list_threads", "List threads with kind, live status, parent, status_text, needs_attention flag, and pending question counts.")?,
+        ro_tool<CapabilitiesArgs>("capabilities", "Inspect configured harnesses, models, effort levels, presets, projects, and live external platforms.")?,
+        tool_of<StopThreadArgs>("stop_thread", "Stop a running turn or queued dispatch on a thread, or stop an entire thread subtree when tree=true.")?,
+        tool_of<WatchThreadsArgs>("watch_threads", "Register ('add'), list ('list'), or cancel ('cancel') durable reactive watches that wake this thread when target threads finish or ask a question.")?,
+        tool_of<ScheduleArgs>("schedule", "Manage one-shot reminders ('add') and named repeating cron schedules ('set'), or 'list' and 'cancel' timers.")?,
+        tool_of<PendingQuestionsArgs>("pending_questions", "List ('list'), inspect ('read'), or answer ('answer') pending agent questions. For Captains with no thread filter, 'list' returns questions across the entire descendant subtree.")?,
+        tool_of<PlatformActionArgs>("platform_action", "Interact with a configured external platform channel (currently Discord): 'read' recent messages, 'react' to a message, or 'send' a message.")?,
+        tool_of<MessageThreadArgs>("message_thread", "Send an attributed direct message from this thread to another thread, waking the recipient.")?,
+    ]
+    mcp.Catalog.new(mcp.Catalog.Spec { tools })?
+}
+
+// --- Shared validation, formatting, and storage helpers ---
+
+fn structured_result<T: std.Json>(value: T) -> mcp.Tool.Result {
+    mcp.Tool.Result.structured<T>(value) catch { mcp.Error { message, .. } => mcp.Tool.Result.error("failed to encode tool response: $message") }
+}
+
+fn refusal_msg(reason: viz.core.Refusal) -> str {
+    match reason {
+        .WrongMachine => "request targets wrong machine"
+        .AlreadyCreated => "resource or binding already exists"
+        .UnknownThread => "unknown thread or project"
+        .OperationConflict => "duplicate operation conflict"
+        .NotRunning => "thread has no running turn or matching item"
+        .Invalid => "invalid arguments or state transition"
+        .Busy => "thread is busy"
+        .Archived => "thread is archived"
+        .HasChildren => "thread has child threads"
+    }
+}
+
+priv fn decode_args<T: std.Json>(call: mcp.Tool.Call) -> T fails { ToolError } {
+    call.decode<T>() catch { bad => fail tool_err("invalid arguments: ${bad.format()}") }
+}
+
+priv fn require_captain(caller: Option<McpCaller>) -> viz.core.Target fails { ToolError } {
+    match caller { .Some(c) if c.is_captain => c.target, _ => fail tool_err(NOT_CAPTAIN_REFUSAL) }
+}
+
+priv fn require_pos(n: u64, label: str) -> u64 fails { ToolError } {
+    if n == 0u64 { fail tool_err("$label must be a positive integer") }
+    n
+}
+
+priv fn require_non_empty(raw: str, label: str) -> str fails { ToolError } {
+    if raw.trim().is_empty() || raw.contains("\0") { fail tool_err("$label must be non-empty") }
+    raw.clone()
+}
+
+priv fn opt_trimmed(raw: Option<str>) -> Option<str> {
+    match raw { .Some(s) if !s.trim().is_empty() => .Some(s.trim().clone()), _ => .None }
+}
+
+priv fn read_catalog(rt: Runtime) -> viz.core.Catalog needs { sql.Db } fails { ToolError } {
+    rt.catalog() catch { _ => fail tool_err("failed to read catalog") }
+}
+
+priv fn read_snapshot(rt: Runtime) -> viz.core.Snapshot needs { sql.Db } fails { ToolError } {
+    rt.snapshot() catch { _ => fail tool_err("failed to read snapshot") }
+}
+
+fn submit_mcp_intent(
+    mut rt: Runtime, mut mcp_state: McpHostState, move intent: viz.core.Intent, now: viz.core.Timestamp,
+) -> viz.core.Reply needs { sql.Db, std.sys.Fs } fails { ToolError } {
+    let cmd = viz.core.Command { id: mcp_state.next_op(), machine: rt.machine(), intent }
+    rt.submit_internal(cmd, now) catch { err => fail tool_err("storage error: ${std.text.show(err)}") }
+}
+
+priv fn submit_accepted(
+    mut st: VizServerInner, move intent: viz.core.Intent, now: viz.core.Timestamp, label: str,
+) -> viz.core.Reply needs { sql.Db, std.sys.Fs } fails { ToolError } {
+    let reply = submit_mcp_intent(mut st.rt, mut st.mcp, move intent, now)?
+    match reply.result {
+        .Accepted(_) => reply
+        .Refused(reason) => {
+            if reply.unread_user is .Some(unread_msg) { fail tool_err(unread_msg) }
+            fail tool_err("$label refused: ${refusal_msg(reason)}")
+        }
+    }
+}
+
+fn send_delegate_prompt(
+    mut st: VizServerInner, target: viz.core.Target, move prompt: str,
+    move attachments: Vec<viz.core.AttachmentSlot>, move worktree: Option<str>,
+    move branch: Option<str>, now: viz.core.Timestamp,
+) -> mcp.Tool.Result needs { sql.Db, std.sys.Fs } {
+    let send_op = st.mcp.next_op()
+    let send_cmd = viz.core.Command {
+        id: send_op, machine: st.rt.machine(),
+        intent: .Send { thread: target.thread, prompt, attachments, origin: .Agent },
+    }
+    let where_note = match worktree { .Some(p) => " in worktree '$p'", .None => "" }
+    match (try st.rt.submit_internal(send_cmd, now)) {
+        .Ok(srep) => match srep.result {
+            .Accepted(_) => structured_result(McpDelegateReply {
+                thread_id: target.thread.value, turn_id: "${send_op.session.value}:${send_op.sequence}", worktree, branch,
+            })
+            .Refused(reason) => mcp.Tool.Result.error("created thread #${target.thread.value}$where_note but prompt was refused: ${refusal_msg(reason)}")
+        }
+        .Err(err) => mcp.Tool.Result.error("created thread #${target.thread.value}$where_note but failed to submit prompt: ${std.text.show(err)}")
+    }
+}
+
+priv fn store_attachment_blob(
+    rt: Runtime, path: str, now: viz.core.Timestamp,
+) -> (viz.core.BlobRef, str, Option<str>) needs { sql.Db, std.sys.Fs } fails { ToolError } {
+    if path.trim().is_empty() || path.contains("\0") { fail tool_err("attachment path must be a non-empty valid path") }
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { kind, .. } => fail tool_err("cannot read attachment '$path': ${kind.message()}") }
+    if st.kind != .File { fail tool_err("attachment '$path' is not a regular file") }
+    let buf = std.sys.Fs.read_regular_bounded(path, std.u64.MAX) catch { std.sys.IoError { kind, .. } => fail tool_err("cannot read attachment '$path': ${kind.message()}") }
+    let raw = std.bytes.Bytes.into_vec(move buf)
+    let filename = (try std.path.file_name(path)).ok() ?? "attachment"
+    let mime: Option<str> = match std.mime.from_path(filename) { .Some(m) => .Some(m), .None => .Some(std.mime.sniff(raw.view_of())) }
+    match (rt.put_blob(raw.view_of(), filename, mime, now) catch { _ => fail tool_err("storage error storing attachment '$path'") }) {
+        .Ok(info) => (info, filename, mime)
+        .Err(berr) => fail tool_err("failed to store attachment '$path': ${std.text.show(berr)}")
+    }
+}
+
+priv fn ingest_attachments(rt: Runtime, paths: [str], now: viz.core.Timestamp) -> Vec<viz.core.AttachmentSlot> needs { sql.Db, std.sys.Fs } fails { ToolError } {
+    let slots: Vec<viz.core.AttachmentSlot> = Vec.with_capacity(paths.len())
+    for i in 0u64..paths.len() {
+        let (info, _, _) = store_attachment_blob(rt, paths[i], now)?
+        slots.push(viz.core.AttachmentSlot { position: i, blob: info })
+    }
+    slots
+}
+
+priv fn ingest_platform_uploads(rt: Runtime, paths: [str], now: viz.core.Timestamp) -> Vec<PlatformUpload> needs { sql.Db, std.sys.Fs } fails { ToolError } {
+    let uploads: Vec<PlatformUpload> = Vec.with_capacity(paths.len())
+    for path in paths {
+        let (info, filename, mime) = store_attachment_blob(rt, path, now)?
+        let upload_name = viz.core.UploadFilename.parse(filename) catch { _ => fail tool_err("invalid upload filename for '$path'") }
+        uploads.push(PlatformUpload { digest: info.digest, filename: upload_name, mime })
+    }
+    uploads
+}
+
+priv fn parse_timestamp_str(raw: str) -> viz.core.Timestamp fails { ToolError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { fail tool_err("timestamp must be non-empty") }
+    if (try std.num.parse_u64(trimmed)).ok() is .Some(secs) {
+        let ns = std.u64.checked_mul(secs, 1_000_000_000u64) catch { std.Overflow {} => fail tool_err("epoch timestamp overflow") }
+        if ns > std.i64.MAX.to_u64() { fail tool_err("epoch timestamp out of range") }
+        return viz.core.Timestamp { value: ns }
+    }
+    match (try std.time.parse_rfc3339(trimmed)) {
+        .Ok(ts) if ts.ns >= 0i64 => viz.core.Timestamp { value: ts.ns.to_u64() }
+        _ => fail tool_err("invalid timestamp '$raw' (expected Unix epoch seconds or RFC 3339)")
+    }
+}
+
+priv fn form_values_from_map(fields: Map<str, std.json.Value>) -> Vec<(str, viz.core.FormValue)> fails { ToolError } {
+    let out: Vec<(str, viz.core.FormValue)> = Vec.with_capacity(fields.len())
+    for key in fields.keys_view() {
+        let .Some(val) = fields.get_view(key) else { continue }
+        let fv: viz.core.FormValue = match val.kind() {
+            .Str => .Str(val.as_str() ?? fail tool_err("invalid string field '$key'"))
+            .Bool => .Bool(val.as_bool() ?? fail tool_err("invalid boolean field '$key'"))
+            .Number => match val.as_i64() {
+                .Some(n) => .Int(n)
+                .None => match val.as_f64() {
+                    .Some(f) if std.f64.is_finite(f) => .Float(f)
+                    _ => fail tool_err("invalid numeric field '$key'")
+                }
+            }
+            _ => fail tool_err("field '$key' must be a string, number, or boolean")
+        }
+        out.push((key.clone(), fv))
+    }
+    out
+}
+
+priv fn resolve_selection_args(
+    agents: view viz.core.AgentCatalog,
+    preset_raw: Option<str>, harness_raw: Option<str>, model_raw: Option<str>, effort_raw: Option<str>,
+) -> Option<viz.core.AgentSelection> fails { ToolError } {
+    if preset_raw.is_none() && harness_raw.is_none() && model_raw.is_none() && effort_raw.is_none() { return .None }
+    let base = viz.core.AgentSelection {}
+    if preset_raw is .Some(pname) {
+        let parsed = viz.core.PresetName.parse(pname) catch { _ => fail tool_err("invalid preset name '$pname'") }
+        let .Some(spec) = agents.find_preset(parsed) else { fail tool_err("unknown preset '$pname'") }
+        base = spec.selection
+    }
+    let harness: Option<viz.core.HarnessName> = match harness_raw {
+        .Some(h) => .Some(viz.core.HarnessName.parse(h) catch { _ => fail tool_err("invalid harness name '$h'") })
+        .None => .None
+    }
+    let model: Option<viz.core.ModelName> = match model_raw {
+        .Some(m) => .Some(viz.core.ModelName.parse(m) catch { _ => fail tool_err("invalid model name '$m'") })
+        .None => .None
+    }
+    let effort: Option<viz.core.EffortLevel> = match effort_raw {
+        .Some(e) => .Some(viz.core.EffortLevel.parse(e) catch { _ => fail tool_err("invalid effort level '$e'") })
+        .None => .None
+    }
+    let merged = base.merge(viz.core.AgentSelection { harness, model, effort })
+    .Some(agents.validate_selection(viz.core.AgentSelection {}, merged) catch { _ => fail tool_err("invalid harness/model/effort combination") })
+}
+
+priv fn parse_optional_discord_profile(raw: Option<str>) -> Option<viz.core.PlatformProfile> fails { ToolError } {
+    let .Some(trimmed) = opt_trimmed(raw) else { return .None }
+    if trimmed == "discord" { return .None }
+    if trimmed.contains(":") {
+        let pref = viz.core.PlatformRef.parse(trimmed) catch { _ => fail tool_err("invalid platform '$trimmed' (expected 'discord' or 'discord:<profile>')") }
+        return .Some(pref.profile)
+    }
+    .Some(viz.core.PlatformProfile.parse(trimmed) catch { _ => fail tool_err("invalid platform profile '$trimmed'") })
+}
+
+priv fn resolve_captain_platform_ref(conv: viz.core.Conversation, raw_platform: str) -> viz.core.PlatformRef fails { ToolError } {
+    let trimmed = raw_platform.trim()
+    if trimmed.contains(":") {
+        let pref = viz.core.PlatformRef.parse(trimmed) catch { _ => fail tool_err("invalid platform '$trimmed' (expected 'discord' or 'discord:<profile>')") }
+        if !conv.platforms.contains(pref) { fail tool_err("this Captain is not bound to platform '${pref.format()}'") }
+        return pref
+    }
+    let kind = viz.core.PlatformKind.parse(trimmed) catch { _ => fail tool_err("unknown platform kind '$trimmed'") }
+    match conv.platform_for(kind) {
+        .Some(profile) => viz.core.PlatformRef { kind, profile }
+        .None => fail tool_err("this Captain has no bound '${kind.as_str()}' platform")
+    }
+}
+
+priv fn parse_discord_channel(raw: str) -> viz.core.DiscordChannelId fails { ToolError } {
+    viz.core.DiscordChannelId.from_str(raw.trim()) catch { _ => fail tool_err("invalid Discord channel ID '$raw'") }
+}
+
+priv fn parse_discord_msg(raw: str, label: str) -> viz.core.DiscordMessageId fails { ToolError } {
+    viz.core.DiscordMessageId.from_str(raw.trim()) catch { _ => fail tool_err("invalid $label '$raw'") }
+}
+
+priv fn parse_opt_discord_msg(raw: Option<str>, label: str) -> Option<viz.core.DiscordMessageId> fails { ToolError } {
+    match opt_trimmed(raw) { .Some(r) => .Some(parse_discord_msg(r, label)?), .None => .None }
+}
+
+priv fn parse_schedule_name(raw: str) -> viz.core.ScheduleName fails { ToolError } {
+    viz.core.ScheduleName.parse(raw) catch { _ => fail tool_err("invalid schedule name '$raw'") }
+}
+
+/// Formats an outbound external platform message with any attached Captain question and numbered choices.
+fn format_external_message_with_question(message: str, question: Option<viz.core.CaptainAskSpec>) -> str {
+    let .Some(q) = question else { return message.clone() }
+    let out = message.clone()
+    out.push("\n\n")
+    out.push(q.text)
+    for i in 0u64..q.choices.len() { out.push("\n${i + 1u64}. ${q.choices[i]}") }
+    out
+}
+
+// --- Per-tool handlers (16 concise functions) ---
+
+enum ToolDispatch { Done(mcp.Tool.Result), Async(McpAsyncJob) }
+
+priv fn handle_message_user(
+    mut st: VizServerInner, caller: Option<McpCaller>, call: mcp.Tool.Call,
+    flight_id: u64, is_captain_srv: bool, stream_id: u64, now: viz.core.Timestamp,
+) -> ToolDispatch needs { sql.Db, std.sys.Fs } fails { ToolError } {
+    let cap_target = require_captain(caller)?
+    let args = decode_args<MessageUserArgs>(call)?
+    let msg = require_non_empty(args.message, "message")?
+    let question_spec: Option<viz.core.CaptainAskSpec> = match args.question {
+        .Some(q) => .Some(viz.core.CaptainAskSpec { text: require_non_empty(q.text, "question.text")?, choices: q.choices })
+        .None => .None
+    }
+    let had_question = question_spec.is_some()
+    let target_plat: Option<str> = match opt_trimmed(args.platform) {
+        .Some(p) if !std.text.eq_ignore_ascii_case(p, "viz") => .Some(p)
+        _ => .None
+    }
+    let external_target: Option<(viz.core.PlatformRef, viz.core.DiscordChannelId, Option<viz.core.DiscordMessageId>, Vec<PlatformUpload>)> =
+        match target_plat {
+            .None => {
+                if !args.attach.is_empty() { fail tool_err("attach is only supported when targeting a bound external platform") }
+                .None
+            }
+            .Some(raw_plat) => {
+                if !st.mcp.has_async() { fail tool_err("external platforms unavailable on this server") }
+                let cat = read_catalog(st.rt)?
+                let conv = for t in cat.threads { if t.target == cap_target { break t.clone() } } else { fail tool_err("unknown Captain thread") }
+                let pref = resolve_captain_platform_ref(conv, raw_plat)?
+                let .Some(raw_ch) = opt_trimmed(args.channel) else {
+                    fail tool_err("channel is required when targeting external platform '${pref.format()}'")
+                }
+                let ch_id = parse_discord_channel(raw_ch)?
+                let reply_id = parse_opt_discord_msg(args.reply_to, "Discord reply_to message ID")?
+                .Some((pref, ch_id, reply_id, ingest_platform_uploads(st.rt, args.attach.view_of(), now)?))
+            }
+        }
+    let pref_for_intent: Option<viz.core.PlatformRef> = match external_target { .Some((pref, _, _, _)) => .Some(pref.clone()), .None => .None }
+    let outbound_message = format_external_message_with_question(msg, question_spec)
+    let _ = submit_accepted(mut st, .CaptainMessage { thread: cap_target.thread, message: msg, platform: pref_for_intent, question: question_spec }, now, "message_user")?
+    if external_target is .Some((pref, ch_id, reply_id, uploads)) {
+        return .Async(.CaptainExternalSend {
+            flight_id, is_captain: is_captain_srv, stream_id, caller: cap_target.thread,
+            platform_ref: pref, channel: ch_id, reply_to: reply_id, message: outbound_message, uploads, had_question,
+        })
+    }
+    .Done(mcp.Tool.Result.text(if had_question {
+        "Sent to the user with your question. End your turn now or continue coordinating workers; you will be woken when the user replies."
+    } else {
+        "Sent to the user. Your normal assistant text is hidden internal activity, so do not repeat this message."
+    }))
+}
+
+priv fn handle_set_status(mut st: VizServerInner, caller: Option<McpCaller>, call: mcp.Tool.Call, now: viz.core.Timestamp) -> mcp.Tool.Result needs { sql.Db, std.sys.Fs } fails { ToolError } {
+    let cap_target = require_captain(caller)?
+    let args = decode_args<SetStatusArgs>(call)?
+    let parsed_status: Option<viz.core.StatusText> = match opt_trimmed(args.status) {
+        .Some(raw) => .Some(viz.core.StatusText.parse(raw) catch {
+            _ => fail tool_err("status must be a single line <= 80 bytes with no control characters (target <= 35 chars)")
+        })
+        .None => .None
+    }
+    let cleared = parsed_status.is_none()
+    let _ = submit_accepted(mut st, .SetStatusText { thread: cap_target.thread, status: parsed_status }, now, "set_status")?
+    mcp.Tool.Result.text(if cleared { "Status cleared." } else { "Status updated." })
+}
+
+priv fn handle_captain_thread(mut st: VizServerInner, caller: Option<McpCaller>, call: mcp.Tool.Call, now: viz.core.Timestamp) -> mcp.Tool.Result needs { sql.Db, std.sys.Fs } fails { ToolError } {
+    let cap_target = require_captain(caller)?
+    let args = decode_args<CaptainThreadArgs>(call)?
+    let tid = require_pos(args.thread, "thread")?
+    let new_parent: Option<viz.core.Thread> = match args.action { .TakeOver => .Some(cap_target.thread), .GiveBack => .None }
+    let _ = submit_accepted(mut st, .ReparentThread { thread: viz.core.Thread { value: tid }, parent: new_parent, by_captain: true }, now, "captain_thread")?
+    mcp.Tool.Result.text(match args.action {
+        .TakeOver => "Thread #$tid is now managed by this Captain."
+        .GiveBack => "Thread #$tid has been returned to top-level ownership."
+    })
+}
+
+priv fn handle_crew_rules(mut st: VizServerInner, caller: Option<McpCaller>, call: mcp.Tool.Call, now: viz.core.Timestamp) -> mcp.Tool.Result needs { sql.Db, std.sys.Fs } fails { ToolError } {
+    let cap_target = require_captain(caller)?
+    let args = decode_args<CrewRulesArgs>(call)?
+    match args.action {
+        .Get => {
+            let cat = read_catalog(st.rt)?
+            let rules = for t in cat.threads { if t.target == cap_target { break t.crew_instructions.clone() } } else { "" }
+            structured_result(McpCrewRulesReply { instructions: rules })
+        }
+        .Set => {
+            let .Some(text) = args.instructions else { fail tool_err("instructions is required when action is \"set\"") }
+            if text.contains("\0") { fail tool_err("instructions must not contain NUL bytes") }
+            let _ = submit_accepted(mut st, .UpdateCaptain { thread: cap_target.thread, crew_instructions: .Some(text.clone()) }, now, "crew_rules")?
+            structured_result(McpCrewRulesReply { instructions: text })
+        }
+    }
+}
+
+priv fn handle_delegate(
+    mut st: VizServerInner, caller: Option<McpCaller>, call: mcp.Tool.Call,
+    flight_id: u64, is_captain_srv: bool, stream_id: u64, now: viz.core.Timestamp,
+) -> ToolDispatch needs { sql.Db, std.sys.Fs } fails { ToolError } {
+    let args = decode_args<DelegateArgs>(call)?
+    let prompt = require_non_empty(args.prompt, "prompt")?
+    let use_worktree = args.worktree ?? false
+    if use_worktree && args.dir.is_some() { fail tool_err("cannot specify both dir and worktree=true") }
+    if !use_worktree && args.branch.is_some() { fail tool_err("branch requires worktree=true") }
+    let selection = resolve_selection_args(st.rt.agents_view(), args.preset, args.harness, args.model, args.effort)?
+    let project: Option<viz.core.Project> = match args.project {
+        .Some(pid) => .Some(viz.core.Project { value: require_pos(pid, "project")? })
+        .None => match caller { .Some(c) => c.target.project, .None => .None }
+    }
+    let parent: Option<viz.core.Thread> = caller.map { move c => c.target.thread }
+    let title = opt_trimmed(args.title) ?? ""
+    let attachments = ingest_attachments(st.rt, args.attach.view_of(), now)?
+
+    if use_worktree {
+        if !st.mcp.has_async() || st.mcp.state_dir.is_empty() { fail tool_err("worktree delegation requires a live server with state directory") }
+        let branch_opt: Option<BranchName> = match args.branch {
+            .Some(raw_b) => .Some(BranchName.parse(raw_b) catch { _ => fail tool_err("invalid git branch name '$raw_b'") })
+            .None => .None
+        }
+        let cat = read_catalog(st.rt)?
+        let repo_source = match project {
+            .Some(pid) => for p in cat.projects { if p.id == pid { break p.cwd.clone() } } else { fail tool_err("unknown project #${pid.value}") }
+            .None => match caller { .Some(c) => cat.directory(c.target), .None => cat.default_cwd.clone() }
+        }
+        if repo_source.is_empty() { fail tool_err("cannot determine repository directory for worktree") }
+        return .Async(.DelegateWorktree {
+            flight_id, is_captain: is_captain_srv, stream_id, repo_source, state_dir: st.mcp.state_dir.clone(),
+            branch: branch_opt, spec: DelegateCommitSpec { project, title, parent, selection, prompt, attachments },
+        })
+    }
+
+    let cwd_opt: Option<str> = match args.dir {
+        .Some(d) => {
+            if d.trim().is_empty() || d.contains("\0") || !std.path.is_abs_in(.Posix, d) { fail tool_err("dir must be an absolute path") }
+            .Some(std.path.normalize(d))
+        }
+        .None => .None
+    }
+    let start_reply = submit_accepted(mut st, .StartThread { project, title, parent, cwd: cwd_opt, selection }, now, "delegate")?
+    let .Some(.Thread(new_target)) = start_reply.allocated else { fail tool_err("server did not allocate thread ID") }
+    .Done(send_delegate_prompt(mut st, new_target, move prompt, move attachments, .None, .None, now))
+}
+
+priv fn handle_send_thread(mut st: VizServerInner, call: mcp.Tool.Call, now: viz.core.Timestamp) -> mcp.Tool.Result needs { sql.Db, std.sys.Fs } fails { ToolError } {
+    let args = decode_args<SendThreadArgs>(call)?
+    let tid = require_pos(args.thread, "thread")?
+    let prompt = require_non_empty(args.prompt, "prompt")?
+    let attachments = ingest_attachments(st.rt, args.attach.view_of(), now)?
+    let target_thread = viz.core.Thread { value: tid }
+    let intent: viz.core.Intent = if args.queue ?? false {
+        .Queue { thread: target_thread, prompt, attachments, origin: .Agent }
+    } else {
+        .Send { thread: target_thread, prompt, attachments, origin: .Agent }
+    }
+    let reply = submit_accepted(mut st, move intent, now, "send_thread")?
+    let (disposition, turn_id, queue_id): (str, Option<str>, Option<u64>) = match reply.disposition {
+        .Some(.Started(op)) => ("started", .Some("${op.session.value}:${op.sequence}"), .None)
+        .Some(.Steering(qid)) => ("steering", .None, .Some(qid.value))
+        .Some(.Queued(qid)) => ("queued", .None, .Some(qid.value))
+        .None => ("accepted", .None, .None)
+    }
+    structured_result(McpSendThreadReply { thread_id: tid, disposition, turn_id, queue_id })
+}
+
+priv fn handle_read_thread(rt: Runtime, call: mcp.Tool.Call) -> mcp.Tool.Result needs { sql.Db } fails { ToolError } {
+    let args = decode_args<ReadThreadArgs>(call)?
+    let tid = require_pos(args.thread, "thread")?
+    let (direction, cursor): (viz.core.Direction, viz.core.Cursor) = match (args.before, args.after, args.turn) {
+        (.Some(c), .None, .None) => (.Before, viz.core.Cursor { value: c })
+        (.None, .Some(c), .None) => (.After, viz.core.Cursor { value: c })
+        (.None, .None, .Some(t)) => (.Turn, viz.core.Cursor { value: t })
+        (.None, .None, .None) => (.Before, viz.core.Cursor { value: 0u64 })
+        _ => fail tool_err("specify at most one of before, after, or turn")
+    }
+    let limit = require_pos(args.limit ?? 24u64, "limit")?
+    let q = viz.core.Query {
+        scope: .Thread(viz.core.Thread { value: tid }),
+        kind: .Page { direction, cursor },
+        limit,
+        include_activity: args.include_activity ?? false,
+    }
+    structured_result(rt.query_page(q) catch {
+        std.Malformed { .. } => fail tool_err("unknown thread #$tid or invalid cursor")
+        _ => fail tool_err("failed to read thread history")
+    })
+}
+
+priv fn handle_search_threads(rt: Runtime, call: mcp.Tool.Call) -> mcp.Tool.Result needs { sql.Db } fails { ToolError } {
+    let args = decode_args<SearchThreadsArgs>(call)?
+    if args.term.is_empty() { fail tool_err("term must be non-empty") }
+    let limit = require_pos(args.limit ?? 24u64, "limit")?
+    let scope: viz.core.Scope = match (args.thread, args.project) {
+        (.Some(_), .Some(_)) => fail tool_err("cannot specify both thread and project")
+        (.Some(t), .None) => .Thread(viz.core.Thread { value: require_pos(t, "thread")? })
+        (.None, .Some(p)) => .Project(viz.core.Project { value: require_pos(p, "project")? })
+        (.None, .None) => .All
+    }
+    let q = viz.core.Query { scope, kind: .Search { term: args.term, before: viz.core.Cursor { value: 0u64 } }, limit }
+    structured_result(rt.query_page(q) catch {
+        std.Malformed { .. } => fail tool_err("invalid search scope")
+        _ => fail tool_err("failed to search threads")
+    })
+}
+
+priv fn handle_list_threads(rt: Runtime, call: mcp.Tool.Call) -> mcp.Tool.Result needs { sql.Db } fails { ToolError } {
+    let args = decode_args<ListThreadsArgs>(call)?
+    let snap = read_snapshot(rt)?
+    let include_archived = args.include_archived ?? false
+    let out: Vec<McpThreadSummary> = []
+    for conv in snap.catalog.threads {
+        if !include_archived && conv.archived { continue }
+        if args.project is .Some(pid) && conv.target.project != .Some(viz.core.Project { value: pid }) { continue }
+        let live_status = for tr in snap.turns {
+            if tr.target == conv.target && (tr.status is .Accepted | .Running | .Stopping) { break tr.status.as_str() }
+        } else { "idle" }
+        let subtree_qs: Vec<viz.core.PendingQuestion> = if conv.kind.is_captain() {
+            (try rt.subtree_questions(conv.target)).ok() ?? []
+        } else {
+            snap.questions.filter { q => q.target == conv.target }
+        }
+        out.push(McpThreadSummary {
+            thread_id: conv.target.thread.value, project_id: conv.target.project_u64(), title: conv.title.clone(),
+            kind: conv.kind, parent: conv.parent.map { move p => p.value }, cwd: snap.catalog.directory(conv.target),
+            status: live_status, status_text: conv.status_text.clone(), needs_attention: conv.needs_attention(subtree_qs.view_of()),
+            pending_questions: subtree_qs.len(), archived: conv.archived, paused: conv.paused, halted: conv.halted,
+        })
+    }
+    structured_result(McpListThreadsReply { threads: out })
+}
+
+priv fn handle_capabilities(st: VizServerInner) -> mcp.Tool.Result needs { sql.Db } fails { ToolError } {
+    let snap = read_snapshot(st.rt)?
+    let platforms: Vec<viz.core.PlatformInfo> = if !st.platforms.is_empty_linear() { st.platforms[0].platform_infos(snap.catalog) } else { [] }
+    structured_result(McpCapabilitiesReply {
+        default_harness: snap.agents.default_harness, harnesses: snap.agents.harnesses,
+        presets: snap.agents.presets, projects: snap.catalog.projects, platforms,
+    })
+}
+
+priv fn handle_stop_thread(mut st: VizServerInner, call: mcp.Tool.Call, now: viz.core.Timestamp) -> mcp.Tool.Result needs { sql.Db, std.sys.Fs } fails { ToolError } {
+    let args = decode_args<StopThreadArgs>(call)?
+    let tid = require_pos(args.thread, "thread")?
+    let stop_tree = args.tree ?? false
+    let intent: viz.core.Intent = if stop_tree { .StopTree(viz.core.Thread { value: tid }) } else { .Stop { thread: viz.core.Thread { value: tid } } }
+    let _ = submit_accepted(mut st, move intent, now, "stop_thread")?
+    mcp.Tool.Result.text(if stop_tree { "Stopped thread #$tid and its subtree." } else { "Stop requested for thread #$tid." })
+}
+
+priv fn handle_watch_threads(mut st: VizServerInner, caller: Option<McpCaller>, call: mcp.Tool.Call, now: viz.core.Timestamp) -> mcp.Tool.Result needs { sql.Db, std.sys.Fs } fails { ToolError } {
+    let args = decode_args<WatchThreadsArgs>(call)?
+    match args.action {
+        .Add => {
+            let .Some(c) = caller else { fail tool_err("watch_threads action='add' requires a caller thread (X-Viz-Thread)") }
+            if args.targets.is_empty() { fail tool_err("targets must contain at least one thread ID") }
+            let targets: Vec<viz.core.Thread> = Vec.with_capacity(args.targets.len())
+            for tid in args.targets { targets.push(viz.core.Thread { value: require_pos(tid, "target thread ID")? }) }
+            let mode: viz.core.WatchMode = match args.mode { .None | .Some(.All) => .All, .Some(.Any) => .Any }
+            let reply = submit_accepted(mut st, .AddWatch { subscriber: c.target.thread, mode, targets }, now, "watch_threads")?
+            match reply.allocated { .Some(.Watch(wid)) => structured_result(McpWatchReply { watch_id: wid.value }), _ => mcp.Tool.Result.text("Watch registered.") }
+        }
+        .List => structured_result(McpWatchesReply { watches: read_snapshot(st.rt)?.watches })
+        .Cancel => {
+            let .Some(raw_wid) = args.watch_id else { fail tool_err("watch_id is required when action is \"cancel\"") }
+            let wid = require_pos(raw_wid, "watch_id")?
+            let _ = submit_accepted(mut st, .CancelWatch(viz.core.SubscriptionId { value: wid }), now, "watch_threads cancel")?
+            mcp.Tool.Result.text("Watch #$wid cancelled.")
+        }
+    }
+}
+
+priv fn handle_schedule(mut st: VizServerInner, caller: Option<McpCaller>, call: mcp.Tool.Call, now: viz.core.Timestamp) -> mcp.Tool.Result needs { sql.Db, std.sys.Fs } fails { ToolError } {
+    let args = decode_args<ScheduleArgs>(call)?
+    let resolved_thread: Option<viz.core.Thread> = match args.thread {
+        .Some(tid) => .Some(viz.core.Thread { value: require_pos(tid, "thread")? })
+        .None => caller.map { move c => c.target.thread }
+    }
+    match args.action {
+        .Add => {
+            let .Some(tid) = resolved_thread else { fail tool_err("thread is required when no caller thread is set") }
+            let .Some(raw_prompt) = args.prompt else { fail tool_err("prompt is required for action='add'") }
+            let prompt = require_non_empty(raw_prompt, "prompt")?
+            let due_at = match (args.in_duration, args.at) {
+                (.Some(dur_str), .None) => {
+                    let delta = viz.core.parse_duration_ns(dur_str) catch { _ => fail tool_err("invalid in_duration '$dur_str'") }
+                    viz.core.Timestamp { value: now.value.saturating_add(delta) }
+                }
+                (.None, .Some(at_str)) => parse_timestamp_str(at_str)?
+                _ => fail tool_err("specify exactly one of in_duration or at")
+            }
+            let reply = submit_accepted(mut st, .AddTimerOnce { thread: tid, due_at, prompt }, now, "schedule add")?
+            match reply.allocated { .Some(.Timer(id)) => structured_result(McpTimerCreatedReply { timer_id: id.value }), _ => mcp.Tool.Result.text("Timer scheduled.") }
+        }
+        .Set => {
+            let .Some(tid) = resolved_thread else { fail tool_err("thread is required when no caller thread is set") }
+            let .Some(raw_name) = args.name else { fail tool_err("name is required for action='set'") }
+            let sname = parse_schedule_name(raw_name)?
+            let .Some(cron) = args.cron else { fail tool_err("cron is required for action='set'") }
+            let .Some(raw_prompt) = args.prompt else { fail tool_err("prompt is required for action='set'") }
+            let prompt = require_non_empty(raw_prompt, "prompt")?
+            let tz = opt_trimmed(args.tz) ?? "UTC"
+            let reply = submit_accepted(mut st, .SetRepeatingTimer { thread: tid, name: sname, cron, tz, prompt }, now, "schedule set")?
+            match reply.allocated { .Some(.Timer(id)) => structured_result(McpTimerCreatedReply { timer_id: id.value }), _ => mcp.Tool.Result.text("Repeating schedule set.") }
+        }
+        .List => {
+            let snap = read_snapshot(st.rt)?
+            let timers = match args.thread { .Some(tid) => snap.timers.filter { tm => tm.target.thread.value == tid }, .None => snap.timers }
+            structured_result(McpTimersReply { timers })
+        }
+        .Cancel => {
+            let .Some(tid) = resolved_thread else { fail tool_err("thread is required when no caller thread is set") }
+            let intent: viz.core.Intent = match (args.timer_id, args.name) {
+                (.Some(id), .None) => .CancelTimer { thread: tid, id: viz.core.TimerId { value: require_pos(id, "timer_id")? } }
+                (.None, .Some(raw_name)) => .CancelNamedTimer { thread: tid, name: parse_schedule_name(raw_name)? }
+                _ => fail tool_err("specify exactly one of timer_id or name")
+            }
+            let _ = submit_accepted(mut st, move intent, now, "schedule cancel")?
+            mcp.Tool.Result.text("Schedule cancelled.")
+        }
+    }
+}
+
+priv fn handle_pending_questions(mut st: VizServerInner, caller: Option<McpCaller>, call: mcp.Tool.Call, now: viz.core.Timestamp) -> mcp.Tool.Result needs { sql.Db, std.sys.Fs } fails { ToolError } {
+    let args = decode_args<PendingQuestionsArgs>(call)?
+    match args.action {
+        .List => {
+            if args.thread is .Some(raw_tid) {
+                let tid = require_pos(raw_tid, "thread")?
+                return structured_result(McpQuestionsReply { questions: read_snapshot(st.rt)?.questions.filter { q => q.target.thread.value == tid } })
+            }
+            if caller is .Some(c) && c.is_captain {
+                return structured_result(McpQuestionsReply { questions: st.rt.subtree_questions(c.target) catch { _ => fail tool_err("failed to query subtree questions") } })
+            }
+            let snap = read_snapshot(st.rt)?
+            let qs = match caller { .Some(c) => snap.questions.filter { q => q.target == c.target }, .None => snap.questions }
+            structured_result(McpQuestionsReply { questions: qs })
+        }
+        .Read => {
+            let .Some(qid) = args.question_id else { fail tool_err("question_id is required for action='read'") }
+            for q in read_snapshot(st.rt)?.questions {
+                if q.id.value == qid {
+                    if args.thread is .Some(tid) && q.target.thread.value != tid { continue }
+                    return structured_result(q)
+                }
+            }
+            fail tool_err("pending question #$qid not found")
+        }
+        .Answer => {
+            let .Some(raw_qid) = args.question_id else { fail tool_err("question_id is required for action='answer'") }
+            let qid = require_pos(raw_qid, "question_id")?
+            let fields_opt: Option<Vec<(str, viz.core.FormValue)>> = match args.fields { .Some(m) => .Some(form_values_from_map(m)?), .None => .None }
+            let accept_flag = args.accept ?? false
+            let decline_flag = args.decline ?? false
+            let ans_val: viz.core.AnswerValue = match (args.choose, fields_opt, accept_flag, decline_flag) {
+                (.Some(opt), .None, false, false) => {
+                    if opt.trim().is_empty() { fail tool_err("choose must be non-empty") }
+                    .AllowOption(opt)
+                }
+                (.None, .Some(f), false, false) => .FormSubmit(f)
+                (.None, .None, true, false) => .AcceptUrl
+                (.None, .None, false, true) => .Decline
+                _ => fail tool_err("specify exactly one of choose, fields, accept:true, or decline:true")
+            }
+            let target_tid = match args.thread {
+                .Some(t) => require_pos(t, "thread")?
+                .None => for q in read_snapshot(st.rt)?.questions {
+                    if q.id.value == qid { break q.target.thread.value }
+                } else { fail tool_err("pending question #$qid not found") }
+            }
+            let _ = submit_accepted(mut st, .Answer { thread: viz.core.Thread { value: target_tid }, question: viz.core.QuestionId { value: qid }, value: ans_val }, now, "answer")?
+            mcp.Tool.Result.text("Answered question #$qid on thread #$target_tid.")
+        }
+    }
+}
+
+priv fn handle_platform_action(
+    mcp_state: McpHostState, caller: Option<McpCaller>, call: mcp.Tool.Call,
+    flight_id: u64, is_captain_srv: bool, stream_id: u64,
+) -> ToolDispatch fails { ToolError } {
+    let args = decode_args<PlatformActionArgs>(call)?
+    if !mcp_state.has_async() { fail tool_err("external platforms unavailable on this server") }
+    let profile = parse_optional_discord_profile(args.platform)?
+    let channel = parse_discord_channel(args.channel)?
+    let op: McpPlatformOp = match args.action {
+        .Read => {
+            let limit = match args.limit {
+                .Some(n) => viz.core.DiscordReadLimit.parse(n) catch { _ => fail tool_err("limit must be between 1 and 100") }
+                .None => viz.core.DiscordReadLimit.default_page()
+            }
+            .Read { profile, channel, limit, before: parse_opt_discord_msg(args.before, "before message ID")? }
+        }
+        .React => {
+            let .Some(raw_mid) = opt_trimmed(args.message_id) else { fail tool_err("message_id is required for action='react'") }
+            let message_id = parse_discord_msg(raw_mid, "message_id")?
+            let .Some(raw_emoji) = opt_trimmed(args.emoji) else { fail tool_err("emoji is required for action='react'") }
+            let emoji = viz.core.ReactionEmoji.parse(raw_emoji) catch { _ => fail tool_err("invalid emoji '$raw_emoji'") }
+            .React { profile, channel, message_id, emoji }
+        }
+        .Send => {
+            let raw_text = match args.text { .Some(t) if !t.trim().is_empty() && !t.contains("\0") => t, _ => fail tool_err("text is required for action='send'") }
+            .Send { profile, channel, reply_to: parse_opt_discord_msg(args.reply_to, "reply_to message ID")?, text: raw_text }
+        }
+    }
+    .Async(.PlatformAction { flight_id, is_captain: is_captain_srv, stream_id, caller: caller.map { move c => c.target.thread }, op })
+}
+
+priv fn handle_message_thread(mut st: VizServerInner, caller: Option<McpCaller>, call: mcp.Tool.Call, now: viz.core.Timestamp) -> mcp.Tool.Result needs { sql.Db, std.sys.Fs } fails { ToolError } {
+    let .Some(c) = caller else { fail tool_err("message_thread requires a caller thread (X-Viz-Thread)") }
+    let args = decode_args<MessageThreadArgs>(call)?
+    let to_tid = require_pos(args.to, "to")?
+    let body = require_non_empty(args.text, "text")?
+    let _ = submit_accepted(mut st, .RelayMessage { from: c.target.thread, to: viz.core.Thread { value: to_tid }, body }, now, "message_thread")?
+    mcp.Tool.Result.text("Message sent to thread #$to_tid.")
+}
+
+fn dispatch_tool_call(
+    mut st: VizServerInner, caller: Option<McpCaller>, call: mcp.Tool.Call,
+    flight_id: u64, is_captain_srv: bool, stream_id: u64, now: viz.core.Timestamp,
+) -> ToolDispatch needs { sql.Db, std.sys.Fs } {
+    try {
+        match call.name {
+            "message_user" => handle_message_user(mut st, caller, call, flight_id, is_captain_srv, stream_id, now)?
+            "set_status" => .Done(handle_set_status(mut st, caller, call, now)?)
+            "captain_thread" => .Done(handle_captain_thread(mut st, caller, call, now)?)
+            "crew_rules" => .Done(handle_crew_rules(mut st, caller, call, now)?)
+            "delegate" => handle_delegate(mut st, caller, call, flight_id, is_captain_srv, stream_id, now)?
+            "send_thread" => .Done(handle_send_thread(mut st, call, now)?)
+            "read_thread" => .Done(handle_read_thread(st.rt, call)?)
+            "search_threads" => .Done(handle_search_threads(st.rt, call)?)
+            "list_threads" => .Done(handle_list_threads(st.rt, call)?)
+            "capabilities" => .Done(handle_capabilities(st)?)
+            "stop_thread" => .Done(handle_stop_thread(mut st, call, now)?)
+            "watch_threads" => .Done(handle_watch_threads(mut st, caller, call, now)?)
+            "schedule" => .Done(handle_schedule(mut st, caller, call, now)?)
+            "pending_questions" => .Done(handle_pending_questions(mut st, caller, call, now)?)
+            "platform_action" => handle_platform_action(st.mcp, caller, call, flight_id, is_captain_srv, stream_id)?
+            "message_thread" => .Done(handle_message_thread(mut st, caller, call, now)?)
+            other => fail tool_err("unknown tool '$other'")
+        }
+    } catch {
+        ToolError { message } => .Done(mcp.Tool.Result.error(message))
+    }
+}
