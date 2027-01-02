@@ -245,6 +245,17 @@ pub fn Client.prompt_blocks(mut c: Client, blocks: [PromptBlock]) -> Call fails 
     Call { id: RequestId { value: c.serial }, frame }
 }
 
+priv fn Client.clear_request_pending(mut c: Client, id: RequestId) {
+    if c.pending.is_empty() { return }
+    let kept: Vec<Inquiry> = []
+    for q in c.pending {
+        if q.scope != .Some(.Request(id)) {
+            kept.push(q.clone())
+        }
+    }
+    c.pending = move kept
+}
+
 priv fn Client.clear_primary_pending(mut c: Client) {
     if c.in_flight.is_empty() {
         c.pending.clear()
@@ -441,6 +452,7 @@ priv fn Client.dispatch(mut c: Client, msg: jsonrpc.Message) -> Event fails { Er
             if response.id.as_i64() is .Some(raw_id) {
                 let id = RequestId { value: raw_id }
                 if c.in_flight.remove(id) is .Some(action) {
+                    c.clear_request_pending(id)
                     let .Result { raw } = response.outcome else {
                         let err: Error = if response.error() is .Some(rpc_err) && rpc_err.code == -32800 {
                             .Cancelled

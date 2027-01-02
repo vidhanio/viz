@@ -602,7 +602,7 @@ pub enum BotAction {
         @cli.Command(value_name: "KIND:PROFILE", conflicts: "no_connector", help: "Bind this bot or lead 1:1 to a configured connector (e.g. discord:ops)")
         connector: Option<viz.core.ConnectorRef>
         @cli.Command(long: "no-connector", value_name: "KIND|all", conflicts: "connector", help: "Unbind a connector kind (e.g. discord) or 'all' from this bot or lead")
-        no_connector: Option<UnbindConnectorArg>
+        no_connector: Option<UnbindTarget>
         @cli.Command(positional: true, value_name: "THREAD", help: "Bot or project lead thread ID or unique exact title")
         thread: TargetRef
     }

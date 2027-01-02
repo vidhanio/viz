@@ -619,12 +619,15 @@ test "GatewaySession clears stale output, reconnects when closed while disconnec
     assert(s.take_output().is_empty())
 }
 
-test "emoji_of_wire rejects deleted custom emoji and message_of_wire_update drops partial updates without content" {
-    assert(emoji_of_wire(WireEmoji { id: .Some(Snowflake.from_str("123456")?), name: .None }).is_none())
-    assert(emoji_of_wire(WireEmoji { id: .Some(Snowflake.from_str("123456")?), name: .Some("") }).is_none())
-    assert(emoji_of_wire(WireEmoji { id: .Some(Snowflake.from_str("123456")?), name: .Some("blob") }) is .Some(.Custom { name: "blob", .. }))
-    assert((try std.json.decode<Emoji>("{\"id\":\"123456\",\"name\":null}")).is_err())
-    assert((try std.json.decode<Emoji>("{\"id\":\"123456\",\"name\":\"\"}")).is_err())
+test "emoji_of_wire accepts nullable custom emoji inbound, outbound reactions require non-empty name, and partial MESSAGE_UPDATE drops without content" {
+    let deleted_id = Snowflake.from_str("123456")?
+    assert(emoji_of_wire(WireEmoji { id: .Some(deleted_id), name: .None }) == .Some(.Custom { name: "", id: deleted_id }))
+    assert(emoji_of_wire(WireEmoji { id: .Some(deleted_id), name: .Some("") }) == .Some(.Custom { name: "", id: deleted_id }))
+    assert(emoji_of_wire(WireEmoji { id: .Some(deleted_id), name: .Some("blob") }) is .Some(.Custom { name: "blob", .. }))
+    assert(std.json.decode<Emoji>("{\"id\":\"123456\",\"name\":null}")? == .Custom { name: "", id: deleted_id })
+    let tok = BotToken.parse("tok")?
+    assert((try build_add_reaction(API_BASE, tok, ChannelId.new(1), MessageId.new(2), .Custom { name: "", id: deleted_id })) is .Err(.Malformed(_)))
+    assert((try build_remove_reaction(API_BASE, tok, ChannelId.new(1), MessageId.new(2), .Custom { name: "", id: deleted_id })) is .Err(.Malformed(_)))
 
     // Partial MESSAGE_UPDATE (e.g. pin/embed unfurl) with author but missing/null content returns .None.
     let partial_wire = WireMessageUpdate {

@@ -392,6 +392,30 @@ pub fn build_read_history(base: str, token: BotToken, req: ReadHistoryRequest) -
     }
 }
 
+priv fn build_reaction_request(
+    method: HttpMethod,
+    base: str,
+    token: BotToken,
+    channel_id: ChannelId,
+    message_id: MessageId,
+    emoji: Emoji,
+) -> RestRequest fails { Error } {
+    if emoji is .Custom { name, .. } && name.is_empty() {
+        fail .Malformed("custom reaction emoji requires a non-empty name")
+    }
+    let encoded = encode_emoji_path(emoji)
+    let path = "/channels/$channel_id/messages/$message_id/reactions/$encoded/@me"
+    let url = build_api_url(base, path)?
+    RestRequest {
+        method
+        url
+        route: .Reaction(channel_id)
+        headers: []
+        token: token.clone()
+        body: .Empty
+    }
+}
+
 /// Builds a `PUT /channels/{id}/messages/{msg}/reactions/{emoji}/@me` request.
 pub fn build_add_reaction(
     base: str,
@@ -400,17 +424,7 @@ pub fn build_add_reaction(
     message_id: MessageId,
     emoji: Emoji,
 ) -> RestRequest fails { Error } {
-    let encoded = encode_emoji_path(emoji)
-    let path = "/channels/$channel_id/messages/$message_id/reactions/$encoded/@me"
-    let url = build_api_url(base, path)?
-    RestRequest {
-        method: .Put
-        url
-        route: .Reaction(channel_id)
-        headers: []
-        token: token.clone()
-        body: .Empty
-    }
+    build_reaction_request(.Put, base, token, channel_id, message_id, emoji)?
 }
 
 /// Builds a `DELETE /channels/{id}/messages/{msg}/reactions/{emoji}/@me` request.
@@ -421,17 +435,7 @@ pub fn build_remove_reaction(
     message_id: MessageId,
     emoji: Emoji,
 ) -> RestRequest fails { Error } {
-    let encoded = encode_emoji_path(emoji)
-    let path = "/channels/$channel_id/messages/$message_id/reactions/$encoded/@me"
-    let url = build_api_url(base, path)?
-    RestRequest {
-        method: .Delete
-        url
-        route: .Reaction(channel_id)
-        headers: []
-        token: token.clone()
-        body: .Empty
-    }
+    build_reaction_request(.Delete, base, token, channel_id, message_id, emoji)?
 }
 
 /// Builds a `POST /channels/{id}/typing` request.

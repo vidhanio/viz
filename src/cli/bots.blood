@@ -135,7 +135,7 @@ fn bot_command(
         .Set { instructions, connector, no_connector, thread } => {
             let t = c.locate(thread.as_key())?
             let patch: viz.core.ConnectorBindingPatch = if no_connector is .Some(unbind) {
-                match unbind.target {
+                match unbind {
                     .Kind(k) => .Unbind(k)
                     .All => .ClearAll
                 }

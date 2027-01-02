@@ -68,10 +68,8 @@ fn wire_of_emoji(e: Emoji) -> WireEmoji {
 
 fn emoji_of_wire(raw: WireEmoji) -> Option<Emoji> {
     match raw.id {
-        .Some(id) => match raw.name.clone() {
-            .Some(name) if !name.is_empty() => .Some(.Custom { name, id })
-            _ => .None
-        }
+        // Discord sends `"name": null` for deleted custom emojis on inbound dispatches.
+        .Some(id) => .Some(.Custom { name: raw.name.clone() ?? "", id })
         .None => match raw.name.clone() {
             .Some(name) if !name.is_empty() => .Some(.Unicode(name))
             _ => .None
