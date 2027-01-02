@@ -4,7 +4,7 @@ namespace viz
 priv struct RunResult {
     priv project: Option<u64>
     priv thread: u64
-    priv turn: u64
+    priv turn: viz.core.Revision
     priv status: str
     priv output: str
     priv diagnostic: str
@@ -161,25 +161,23 @@ priv fn turn_state_from_page(page: view viz.core.Page) -> TurnState fails { viz.
     }
 }
 
-priv fn follow_state(c: viz.core.client.Client, target: viz.core.Target, turn: viz.core.Revision) -> Option<TurnState> {
-    for item in c.snapshot().turns {
-        if item.target != target || item.revision != turn {
-            continue
+priv fn live_turn_index(c: viz.core.client.Client, target: viz.core.Target, turn: viz.core.Revision) -> Option<u64> {
+    let turns = c.snapshot().turns
+    for i in 0..turns.len() {
+        if turns[i].target == target && turns[i].revision == turn {
+            return .Some(i)
         }
-        let exit_code: Option<u8> = match item.status {
-            .Accepted | .Running | .Stopping => .None
-            .Completed => .Some(EXIT_OK)
-            .Cancelled => .Some(EXIT_CANCELLED)
-            .Interrupted => .Some(EXIT_INTERRUPTED)
-        }
-        return .Some(TurnState {
-            label: item.status.as_str(),
-            exit_code,
-            output: item.output.clone(),
-            diagnostic: item.diagnostic.clone(),
-        })
     }
     .None
+}
+
+priv fn status_exit_code(status: viz.core.Status) -> Option<u8> {
+    match status {
+        .Accepted | .Running | .Stopping => .None
+        .Completed => .Some(EXIT_OK)
+        .Cancelled => .Some(EXIT_CANCELLED)
+        .Interrupted => .Some(EXIT_INTERRUPTED)
+    }
 }
 
 priv fn lookup_queue_note(c: viz.core.client.Client, qid: viz.core.QueueId) -> str {
@@ -189,9 +187,16 @@ priv fn lookup_queue_note(c: viz.core.client.Client, qid: viz.core.QueueId) -> s
     ""
 }
 
+priv fn lookup_queue_state(c: viz.core.client.Client, qid: viz.core.QueueId) -> Option<(viz.core.DeliveryState, str)> {
+    for item in c.snapshot().queue {
+        if item.id == qid { return .Some((item.state, item.note.clone())) }
+    }
+    .None
+}
+
 priv fn format_disposition_text(c: viz.core.client.Client, disp: viz.core.SubmissionDisposition) -> str {
     match disp {
-        .Steering(qid) => "steered #${qid.value}\n"
+        .Steering(qid) => "steering #${qid.value}\n"
         .Queued(qid) => {
             let note = lookup_queue_note(c, qid)
             if !note.is_empty() {
@@ -210,7 +215,7 @@ priv fn write_disposition_json(
     disp: viz.core.SubmissionDisposition,
 ) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let (status, queue_id, note): (str, Option<u64>, str) = match disp {
-        .Steering(id) => ("steered", .Some(id.value), lookup_queue_note(c, id))
+        .Steering(id) => ("steering", .Some(id.value), lookup_queue_note(c, id))
         .Queued(id) => ("queued", .Some(id.value), lookup_queue_note(c, id))
         .Started(_) => ("started", .None, "")
     }
@@ -221,6 +226,37 @@ priv fn write_disposition_json(
         queue_id,
         note,
     })?
+}
+
+priv fn write_steering_resolved(
+    target: viz.core.Target,
+    qid: viz.core.QueueId,
+    outcome: viz.core.SteeringOutcome,
+    note: str,
+    json: bool,
+) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let (status, exit_code): (str, u8) = match outcome {
+        .Confirmed => ("steered", EXIT_OK)
+        .Missed => ("queued", EXIT_OK)
+        .Halted => ("halted", EXIT_INTERRUPTED)
+    }
+    if json {
+        write_json_line(SendQueuedJson {
+            project: target.project_u64(),
+            thread: target.thread.value,
+            status,
+            queue_id: .Some(qid.value),
+            note: note.clone(),
+        })?
+    } else if !note.is_empty() {
+        std.sys.Stdio.write_out("$status #${qid.value} ($note)\n")?
+    } else {
+        std.sys.Stdio.write_out("$status #${qid.value}\n")?
+    }
+    if outcome == .Halted {
+        std.sys.Stdio.eprintln("steering halted: $note")
+    }
+    exit_code
 }
 
 priv fn write_send_detached_json(target: viz.core.Target, mode: SubmitMode) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -247,6 +283,59 @@ priv fn emit_follow_slice(text: str, json: bool, mut full_output: str) needs { s
 
 priv const FOLLOW_LONG_POLL_MS: u64 = 5_000u64
 
+priv fn emit_turn_chunks(
+    chunks: [viz.core.client.StreamedChunk],
+    fallback_output: view str,
+    json: bool,
+    mut offset: u64,
+    mut full_output: str,
+) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for chunk in chunks {
+        if chunk.offset == offset {
+            emit_follow_slice(chunk.text, json, mut full_output)?
+            offset += chunk.text.len()
+        } else if chunk.offset < offset {
+            let end = chunk.offset + chunk.text.len()
+            if end > offset {
+                emit_follow_slice(chunk.text[(offset - chunk.offset)..chunk.text.len()], json, mut full_output)?
+                offset = end
+            }
+        } else if chunk.offset <= fallback_output.len() {
+            emit_follow_slice(fallback_output[offset..chunk.offset], json, mut full_output)?
+            offset = chunk.offset
+            emit_follow_slice(chunk.text, json, mut full_output)?
+            offset += chunk.text.len()
+        }
+    }
+    if fallback_output.len() > offset {
+        emit_follow_slice(fallback_output[offset..fallback_output.len()], json, mut full_output)?
+        offset = fallback_output.len()
+    }
+    offset
+}
+
+priv fn finish_follow_exit(
+    target: viz.core.Target,
+    turn: viz.core.Revision,
+    label: str,
+    diagnostic: str,
+    code: u8,
+    json: bool,
+    move full_output: str,
+) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json {
+        write_json_line(RunResult { project: target.project_u64(), thread: target.thread.value, turn, status: label.clone(), output: move full_output, diagnostic: diagnostic.clone() })?
+    } else if code == EXIT_OK {
+        std.sys.Stdio.write_out("\n")?
+    }
+    if code == EXIT_CANCELLED {
+        std.sys.Stdio.eprintln("turn cancelled")
+    } else if code == EXIT_INTERRUPTED {
+        std.sys.Stdio.eprintln("turn interrupted: $diagnostic")
+    }
+    code
+}
+
 fn follow_sent(
     target: viz.core.Target,
     op: viz.core.Operation,
@@ -262,40 +351,27 @@ fn follow_sent(
     let full_output = ""
     loop {
         let chunks = c.take_streamed_chunks(op)
-        let maybe_state: Option<TurnState> = match follow_state(c, target, turn) {
-            .Some(live) => .Some(live)
-            .None => {
-                if c.snapshot().revision >= turn {
-                    let page = link.read(mut c, viz.core.client.page(target.thread, .Turn, turn.value, std.i64.MAX.to_u64()))?
-                    .Some(turn_state_from_page(page)?)
-                } else {
-                    .None
+        if live_turn_index(c, target, turn) is .Some(idx) {
+            let exit_code: Option<u8> = status_exit_code(c.snapshot().turns[idx].status)
+            let label = c.snapshot().turns[idx].status.as_str()
+            {
+                let live_out: view str = c.snapshot().turns[idx].output
+                offset = emit_turn_chunks(chunks.view_of(), live_out, json, mut offset, mut full_output)?
+                if exit_code.is_none() && has_pending_question(c, target) {
+                    let current_out: view str = if json { full_output } else { live_out }
+                    if check_pending_question_exit(c, target, turn, current_out, json, machine)? {
+                        return EXIT_REFUSED
+                    }
                 }
             }
-        }
-        // Emit any newly arrived live streamed chunks.
-        for chunk in chunks {
-            if chunk.offset == offset {
-                emit_follow_slice(chunk.text, json, mut full_output)?
-                offset += chunk.text.len()
-            } else if chunk.offset < offset {
-                let end = chunk.offset + chunk.text.len()
-                if end > offset {
-                    emit_follow_slice(chunk.text[(offset - chunk.offset)..chunk.text.len()], json, mut full_output)?
-                    offset = end
-                }
-            } else if maybe_state is .Some(st) && chunk.offset <= st.output.len() {
-                emit_follow_slice(st.output[offset..chunk.offset], json, mut full_output)?
-                offset = chunk.offset
-                emit_follow_slice(chunk.text, json, mut full_output)?
-                offset += chunk.text.len()
+            if exit_code is .Some(code) {
+                let diag = c.snapshot().turns[idx].diagnostic.clone()
+                return finish_follow_exit(target, turn, label, diag, code, json, move full_output)?
             }
-        }
-        if maybe_state is .Some(state) {
-            if state.output.len() > offset {
-                emit_follow_slice(state.output[offset..state.output.len()], json, mut full_output)?
-                offset = state.output.len()
-            }
+        } else if c.snapshot().revision >= turn {
+            let page = link.read(mut c, viz.core.client.page(target.thread, .Turn, turn.value, std.i64.MAX.to_u64()))?
+            let state = turn_state_from_page(page)?
+            offset = emit_turn_chunks(chunks.view_of(), state.output, json, mut offset, mut full_output)?
             if state.exit_code.is_none() && has_pending_question(c, target) {
                 let current_out: view str = if json { full_output } else { state.output }
                 if check_pending_question_exit(c, target, turn, current_out, json, machine)? {
@@ -303,17 +379,7 @@ fn follow_sent(
                 }
             }
             if state.exit_code is .Some(code) {
-                if json {
-                    write_json_line(RunResult { project: target.project_u64(), thread: target.thread.value, turn: turn.value, status: state.label, output: full_output, diagnostic: state.diagnostic.clone() })?
-                } else if code == EXIT_OK {
-                    std.sys.Stdio.write_out("\n")?
-                }
-                if code == EXIT_CANCELLED {
-                    std.sys.Stdio.eprintln("turn cancelled")
-                } else if code == EXIT_INTERRUPTED {
-                    std.sys.Stdio.eprintln("turn interrupted: ${state.diagnostic}")
-                }
-                return code
+                return finish_follow_exit(target, turn, state.label, state.diagnostic, code, json, move full_output)?
             }
         } else if has_pending_question(c, target) && check_pending_question_exit(c, target, turn, "", json, machine)? {
             return EXIT_REFUSED
@@ -333,17 +399,48 @@ fn complete_submission(
 ) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { viz.runtime.wire.Failure, std.sys.IoError } {
     let .Some(resolved) = c.take_outcome(cmd_id) else { fail .Transport(.Closed("")) }
     let .Accepted(turn_rev) = resolved.result else { fail .Transport(.Closed("")) }
-    refresh_to_sync(mut link, mut c, resolved.sync_seq)?
     let .Some(disp) = resolved.disposition else { fail .Transport(.Closed("")) }
     match disp {
-        .Started(started_op) => follow_sent(target, started_op, turn_rev, json, mut link, mut c, machine)?
-        .Steering(_) | .Queued(_) => {
+        .Started(started_op) => {
+            refresh_to_sync(mut link, mut c, resolved.sync_seq)?
+            follow_sent(target, started_op, turn_rev, json, mut link, mut c, machine)?
+        }
+        .Steering(qid) => {
+            c.watch_steering(.Some(qid))
+            defer c.watch_steering(.None)
+            refresh_to_sync(mut link, mut c, resolved.sync_seq)?
+            loop {
+                if c.take_steering_resolution(qid) is .Some((outcome, note)) {
+                    return write_steering_resolved(target, qid, outcome, note, json)?
+                }
+                match lookup_queue_state(c, qid) {
+                    .Some((.Steering, _)) => {}
+                    .Some((.Waiting, note)) => {
+                        return write_steering_resolved(target, qid, .Missed, note, json)?
+                    }
+                    .Some((.Halted, note)) => {
+                        return write_steering_resolved(target, qid, .Halted, note, json)?
+                    }
+                    .None => {
+                        if json {
+                            write_disposition_json(c, target, disp)?
+                        } else {
+                            std.sys.Stdio.write_out(format_disposition_text(c, disp))?
+                        }
+                        return EXIT_OK
+                    }
+                }
+                let _ = link.refresh(mut c, FOLLOW_LONG_POLL_MS)?
+            }
+        }
+        .Queued(_) => {
+            refresh_to_sync(mut link, mut c, resolved.sync_seq)?
             if json {
                 write_disposition_json(c, target, disp)?
             } else {
                 std.sys.Stdio.write_out(format_disposition_text(c, disp))?
             }
-            0
+            EXIT_OK
         }
     }
 }

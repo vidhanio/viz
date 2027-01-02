@@ -149,8 +149,8 @@ pub enum Action {
     }
     /// Inspect background tasks, notices, and agent commands, or cancel a running task.
     Tasks {
-        @cli.Command(value_name: "ID", require: "thread", help: "Cancel a running tool or terminal task by ID")
-        cancel: Option<NonBlankArg>
+        @cli.Command(value_name: "ID", require: "thread", help: "Cancel a running task by ID, tool/ID, or terminal/ID")
+        cancel: Option<TaskSelectorArg>
         @cli.Command(positional: true, value_name: "THREAD", help: "Optional thread ID or unique exact title")
         thread: Option<TargetRef>
     }

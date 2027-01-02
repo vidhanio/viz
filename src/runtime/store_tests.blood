@@ -1221,7 +1221,7 @@ test "slim Reply stays compact, historical receipts resolve lazily from SQLite, 
             .None
         }
         let .Some(t3_conv) = found_t3 else { assert false; return }
-        assert(t3_conv.cwd == "/work/atomic-t3")
+        assert(t3_conv.cwd == .Some("/work/atomic-t3"))
         assert(t3_conv.next_selection.model == .Some(viz.core.ModelName.parse("gpt-atomic")?))
         assert(t3_conv.next_selection.effort == .Some(viz.core.EffortLevel.parse("high")?))
     }

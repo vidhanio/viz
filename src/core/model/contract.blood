@@ -193,7 +193,7 @@ pub enum Intent {
     Stop { thread: Thread, op: Option<Operation> = .None }
     StopTree(Thread)
     Answer { thread: Thread, question: QuestionId, value: AnswerValue }
-    CancelTask { thread: Thread, task: TaskId }
+    CancelTask { thread: Thread, task: TaskSelector }
     AddTimerOnce { thread: Thread, due_at: Timestamp, prompt: str }
     SetRepeatingTimer { thread: Thread, name: ScheduleName, cron: str, tz: str, prompt: str }
     CancelTimer { thread: Thread, id: TimerId }
@@ -405,6 +405,7 @@ pub enum Delta {
     TurnChunk { revision: Revision, id: Operation, offset: u64, text: str }
     TurnStatus { revision: Revision, id: Operation, status: Status, diagnostic: str = "" }
     QueueSet { revision: Revision, target: Target, items: Vec<QueueItem> }
+    SteeringResolved { revision: Revision, target: Target, id: QueueId, outcome: SteeringOutcome, note: str }
     Questions { revision: Revision, questions: Vec<PendingQuestion> }
     TimerUpsert { revision: Revision, timer: TimerInfo }
     TimerRemove { revision: Revision, id: TimerId }

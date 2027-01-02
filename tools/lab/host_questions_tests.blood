@@ -3,18 +3,43 @@ namespace lab
 // Real-process tests for questions, deferral, background tasks, tool cancellation,
 // provenance tracking across session switches, and advertised agent commands.
 
-priv fn proc_wait_cancellable_tool(cfg: ProcEnv, thread: str, tool_id: str) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.json.Bad } {
+priv fn proc_wait_cancellable_task(cfg: ProcEnv, thread: str, kind: str, task_id: str) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.json.Bad } {
     let ok = std.r#test.wait_until(std.time.seconds(5), std.time.millis(10)) {
         let snap = proc_cli(cfg, ["tasks", thread.clone(), "--json"])?
         let tc = std.json.Cursor.new(snap).field("tasks")?
         while tc.next_elem()? is .Some(el) {
-            if el.field("id")?.as_str()? == tool_id && el.field("cancellable")?.as_bool()? {
+            if el.field("kind")?.as_str()? == kind
+                && el.field("id")?.as_str()? == task_id
+                && el.field("cancellable")?.as_bool()?
+            {
                 return true
             }
         }
         false
     }?
-    if !ok { fail std.sys.io(.TimedOut, "cancellable tool $tool_id") }
+    if !ok { fail std.sys.io(.TimedOut, "cancellable $kind/$task_id") }
+}
+
+priv fn proc_wait_task_status(cfg: ProcEnv, thread: str, kind: str, task_id: str, want_status: str) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.json.Bad } {
+    let ok = std.r#test.wait_until(std.time.seconds(5), std.time.millis(10)) {
+        let snap = proc_cli(cfg, ["tasks", thread.clone(), "--json"])?
+        let tc = std.json.Cursor.new(snap).field("tasks")?
+        while tc.next_elem()? is .Some(el) {
+            if el.field("kind")?.as_str()? == kind
+                && el.field("id")?.as_str()? == task_id
+                && el.field("status")?.as_str()? == want_status
+                && !el.field("cancellable")?.as_bool()?
+            {
+                return true
+            }
+        }
+        false
+    }?
+    if !ok { fail std.sys.io(.TimedOut, "task $kind/$task_id status $want_status") }
+}
+
+priv fn proc_wait_cancellable_tool(cfg: ProcEnv, thread: str, tool_id: str) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.json.Bad } {
+    proc_wait_cancellable_task(cfg, thread, "tool", tool_id)?
 }
 
 priv fn proc_wait_bg_notice(cfg: ProcEnv, thread: str, title: str) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.json.Bad } {
@@ -222,6 +247,79 @@ done
                 assert(!(el.field("cancellable")?.as_bool()?))
             }
             assert(saw_task)
+            server
+        }
+        proc_shutdown_server(move s, cfg, "")?
+    }
+}
+
+@tag("process")
+test "colliding tool and terminal task IDs require explicit selector and race cancel preserves completed" {
+    provide { ProcHost } {
+        let dir = std.r#test.TempDir.with_prefix("vb-col-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cfg = proc_make_env(dir.path())?
+        let bash = proc_bash()?
+
+        let bg_agent = std.path.join(cfg.root, "bg-agent")
+        proc_write_exec(bg_agent, "#!$bash\nexec \"${cfg.agent_bin}\" --bg\n")?
+        let enc_bg = std.json.encode(bg_agent)
+        std.sys.write_text(
+            cfg.config,
+            "default_harness = \"alpha\"\n\n[harnesses.alpha]\nprogram = $enc_bg\nacp_version = 2\nmodels = [\"m1\"]\ndefault_model = \"m1\"\n",
+        )?
+
+        let s = {
+            let server = proc_start_server(cfg)?
+            errdefer proc_abort_server(move server)
+
+            let t1 = proc_cli(cfg, ["thread", "create", "Collide", "--model", "m1"])?.trim()
+            let collide_done = {
+                let holder = proc_follow(cfg, t1, "collide-tasks", "colliding")?
+                errdefer proc_abort_stream(move holder)
+                proc_wait_cancellable_task(cfg, t1, "tool", "shared-1")?
+                proc_wait_cancellable_task(cfg, t1, "terminal", "shared-1")?
+
+                // Bare ID is ambiguous across tool/shared-1 and terminal/shared-1 -> exit 3.
+                let _ = proc_cli_expect(cfg, ["tasks", t1.clone(), "--cancel", "shared-1"], 3)?
+
+                // Cancelling terminal/shared-1 cancels ONLY terminal/shared-1; tool/shared-1 stays running.
+                let _ = proc_cli(cfg, ["tasks", t1.clone(), "--cancel", "terminal/shared-1"])?
+                proc_wait_task_status(cfg, t1, "terminal", "shared-1", "cancelled")?
+                let mid = proc_cli(cfg, ["tasks", t1.clone(), "--json"])?
+                let tool_still_running = false
+                let mc = std.json.Cursor.new(mid).field("tasks")?
+                while mc.next_elem()? is .Some(el) {
+                    if el.field("kind")?.as_str()? == "tool"
+                        && el.field("id")?.as_str()? == "shared-1"
+                        && el.field("status")?.as_str()? == "running"
+                        && el.field("cancellable")?.as_bool()?
+                    {
+                        tool_still_running = true
+                    }
+                }
+                assert(tool_still_running)
+
+                // Now cancel tool/shared-1 explicitly; turn completes.
+                let _ = proc_cli(cfg, ["tasks", t1.clone(), "--cancel", "tool/shared-1"])?
+                holder
+            }
+            proc_wait_stream_code(move collide_done, 0)?
+            proc_wait_task_status(cfg, t1, "tool", "shared-1", "cancelled")?
+            proc_wait_task_status(cfg, t1, "terminal", "shared-1", "cancelled")?
+
+            // Race cancel: agent emits tool_call_update(completed) right before returning invalid_params error.
+            // Final state MUST be completed & non-cancellable (never resurrected to running).
+            let t2 = proc_cli(cfg, ["thread", "create", "RaceCancel", "--model", "m1"])?.trim()
+            let race_done = {
+                let holder = proc_follow(cfg, t2, "race-cancel", "racing")?
+                errdefer proc_abort_stream(move holder)
+                proc_wait_cancellable_task(cfg, t2, "tool", "race-1")?
+                let _ = proc_cli(cfg, ["tasks", t2.clone(), "--cancel", "tool/race-1"])?
+                holder
+            }
+            proc_wait_stream_code(move race_done, 0)?
+            proc_wait_task_status(cfg, t2, "tool", "race-1", "completed")?
             server
         }
         proc_shutdown_server(move s, cfg, "")?

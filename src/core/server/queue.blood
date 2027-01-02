@@ -11,13 +11,6 @@ pub const NOTE_STEER_ENDED: str = "turn ended while steering outcome was unknown
 pub const NOTE_QUESTION_PENDING: str = "question pending; ordinary text cannot approve it; queued to run next"
 pub const NOTE_TURN_STOPPED: str = "turn stopped; promote or take back"
 
-@derive(Copy, Eq)
-pub enum SteeringOutcome {
-    Confirmed
-    Missed
-    Halted
-}
-
 priv fn State.has_running_turn(s: State, target: viz.core.Target) -> bool {
     s.snapshot.turns.any({ t => t.target == target && t.status == .Running })
 }
@@ -620,7 +613,7 @@ pub fn State.plan_dispatch_queued(s: State, target: viz.core.Target, id: viz.cor
     }
 }
 
-pub fn State.plan_resolve_steering(s: State, target: viz.core.Target, id: viz.core.QueueId, outcome: SteeringOutcome, note: str = "") -> DeliveryPlan fails { NotFound } {
+pub fn State.plan_resolve_steering(s: State, target: viz.core.Target, id: viz.core.QueueId, outcome: viz.core.SteeringOutcome, note: str = "") -> DeliveryPlan fails { NotFound } {
     let found: Option<viz.core.QueueItem> = .None
     let others: Vec<viz.core.QueueItem> = []
     let all_thread: Vec<viz.core.QueueItem> = []
@@ -634,22 +627,24 @@ pub fn State.plan_resolve_steering(s: State, target: viz.core.Target, id: viz.co
         }
     }
     let .Some(item) = found else { fail NotFound {} }
-    let thread_queue = match outcome {
-        .Confirmed => others
+    let (thread_queue, resolved_note): (Vec<viz.core.QueueItem>, str) = match outcome {
+        .Confirmed => (others, "")
         .Missed => {
+            let final_note = if note.is_empty() { NOTE_MISSED } else { note.clone() }
             let missed = item.clone()
             missed.state = if s.thread_halted(target) { .Halted } else { .Waiting }
-            missed.note = if note.is_empty() { NOTE_MISSED } else { note.clone() }
-            place_at_front(others.view_of(), move missed, false)
+            missed.note = final_note.clone()
+            (place_at_front(others.view_of(), move missed, false), final_note)
         }
         .Halted => {
+            let final_note = if note.is_empty() { NOTE_STEER_FINISHED } else { note.clone() }
             for q in mut all_thread {
                 if q.id == id {
                     q.state = .Halted
-                    q.note = if note.is_empty() { NOTE_STEER_FINISHED } else { note.clone() }
+                    q.note = final_note.clone()
                 }
             }
-            all_thread
+            (all_thread, final_note)
         }
     }
     let confirmed: Option<(viz.core.QueueItem, viz.core.Revision)> = if outcome == .Confirmed {
@@ -666,7 +661,7 @@ pub fn State.plan_resolve_steering(s: State, target: viz.core.Target, id: viz.co
     }
     DeliveryPlan {
         version: Version { machine: s.snapshot.machine, number: s.version },
-        action: .ResolveSteering(target, id, outcome, thread_queue, confirmed),
+        action: .ResolveSteering(target, id, outcome, resolved_note, thread_queue, confirmed),
     }
 }
 

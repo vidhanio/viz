@@ -218,7 +218,7 @@ test "State integrates QuestionBook, prevents plain-text approval, and tracks ta
     assert(s.snapshot_view().notices[0].session_gen == viz.core.SessionGen { value: 1 })
 
     // CancelTask transitions running cancellable task to cancelling; repeating fails NotRunning.
-    let cancel_cmd = viz.core.Command { id: q_op(1, 5), machine, intent: .CancelTask { thread: t1.thread, task: tool1.clone() } }
+    let cancel_cmd = viz.core.Command { id: q_op(1, 5), machine, intent: .CancelTask { thread: t1.thread, task: .ById(tool1.clone()) } }
     let cancel_plan = s.decide(cancel_cmd, q_ts(12))
     let cancel_ok = match cancel_plan.effect_view() {
         .Some(.CancelTask { task, kind, session_gen, .. }) => task == tool1 && kind == .Tool && session_gen == viz.core.SessionGen { value: 1 }
@@ -230,7 +230,7 @@ test "State integrates QuestionBook, prevents plain-text approval, and tracks ta
     assert(s.snapshot_view().tasks[0].status == .Cancelling)
     assert(!s.snapshot_view().tasks[0].cancellable)
 
-    let cancel_again = viz.core.Command { id: q_op(1, 6), machine, intent: .CancelTask { thread: t1.thread, task: tool1 } }
+    let cancel_again = viz.core.Command { id: q_op(1, 6), machine, intent: .CancelTask { thread: t1.thread, task: .ById(tool1) } }
     assert(s.decide(cancel_again, q_ts(13)).reply().result == .Refused(.NotRunning))
 }
 
@@ -585,21 +585,21 @@ test "CancelTask validates strictly against the latest session generation" {
 
     // Non-cancellable task in latest generation is refused with Invalid.
     s.record_task(q_task("nocancel", 1u64, .Running, false)?)
-    assert(arch_apply(mut s, MODEL_MACHINE, 2, .CancelTask { thread: MODEL_Q_TARGET.thread, task: viz.core.TaskId.parse("nocancel")? }).result == .Refused(.Invalid))
+    assert(arch_apply(mut s, MODEL_MACHINE, 2, .CancelTask { thread: MODEL_Q_TARGET.thread, task: .ById(viz.core.TaskId.parse("nocancel")?) }).result == .Refused(.Invalid))
 
     // Cancellable gen-1 task cancels once and refuses double cancel.
     s.record_task(q_task("t1", 1u64, .Running, true)?)
-    assert(arch_apply(mut s, MODEL_MACHINE, 3, .CancelTask { thread: MODEL_Q_TARGET.thread, task: viz.core.TaskId.parse("t1")? }).result is .Accepted(_))
-    assert(arch_apply(mut s, MODEL_MACHINE, 4, .CancelTask { thread: MODEL_Q_TARGET.thread, task: viz.core.TaskId.parse("t1")? }).result == .Refused(.NotRunning))
+    assert(arch_apply(mut s, MODEL_MACHINE, 3, .CancelTask { thread: MODEL_Q_TARGET.thread, task: .ById(viz.core.TaskId.parse("t1")?) }).result is .Accepted(_))
+    assert(arch_apply(mut s, MODEL_MACHINE, 4, .CancelTask { thread: MODEL_Q_TARGET.thread, task: .ById(viz.core.TaskId.parse("t1")?) }).result == .Refused(.NotRunning))
 
     // Once a gen-2 task exists on the thread, a running gen-1 task cannot be cancelled (stale generation).
     s.record_task(q_task("old", 1u64, .Running, true)?)
     s.record_task(q_task("other", 2u64, .Running, true)?)
-    assert(arch_apply(mut s, MODEL_MACHINE, 5, .CancelTask { thread: MODEL_Q_TARGET.thread, task: viz.core.TaskId.parse("old")? }).result == .Refused(.NotRunning))
+    assert(arch_apply(mut s, MODEL_MACHINE, 5, .CancelTask { thread: MODEL_Q_TARGET.thread, task: .ById(viz.core.TaskId.parse("old")?) }).result == .Refused(.NotRunning))
 
     // A completed gen-2 task with the same ID also blocks falling back to a running gen-1 task.
     s.record_task(q_task("old", 2u64, .Completed, false)?)
-    assert(arch_apply(mut s, MODEL_MACHINE, 6, .CancelTask { thread: MODEL_Q_TARGET.thread, task: viz.core.TaskId.parse("old")? }).result == .Refused(.NotRunning))
+    assert(arch_apply(mut s, MODEL_MACHINE, 6, .CancelTask { thread: MODEL_Q_TARGET.thread, task: .ById(viz.core.TaskId.parse("old")?) }).result == .Refused(.NotRunning))
 
     // A running gen-2 task cancels cleanly even if gen-1 had a completed task with the same ID.
     s.record_task(q_task("reuse", 1u64, .Completed, false)?)
@@ -607,10 +607,318 @@ test "CancelTask validates strictly against the latest session generation" {
     let plan = s.decide(viz.core.Command {
         id: q_op(1, 7),
         machine: MODEL_MACHINE,
-        intent: .CancelTask { thread: MODEL_Q_TARGET.thread, task: viz.core.TaskId.parse("reuse")? },
+        intent: .CancelTask { thread: MODEL_Q_TARGET.thread, task: .ById(viz.core.TaskId.parse("reuse")?) },
     }, q_ts(7))
     assert(plan.effect_view() is .Some(.CancelTask { session_gen: viz.core.SessionGen { value: 2u64 }, .. }))
     assert(s.commit(move plan).is_some())
+}
+
+// --- Formal state-machine model and conformance proof for TaskSelector & monotonic cancellation ---
+
+@derive(Copy, Eq, Hash)
+priv enum TaskCancelAct {
+    CancelById
+    CancelTool
+    CancelTerm
+    ResolveTool(bool)
+    ResolveTerm(bool)
+    UpdateToolRunning
+    UpdateToolCompleted
+    UpdateTermRunning
+    UpdateTermCompleted
+}
+
+@derive(Copy, Eq, Hash)
+priv enum TaskCancelObserved {
+    None
+    Accepted
+    Ambiguous
+    NotRunning
+}
+
+@derive(Copy, Eq, Hash)
+priv struct TaskRefState {
+    priv tool_status: viz.core.TaskStatus = .Running
+    priv tool_cancellable: bool = true
+    priv term_status: viz.core.TaskStatus = .Running
+    priv term_cancellable: bool = true
+    priv last_cancel: TaskCancelObserved = .None
+}
+
+priv fn task_ref_update(status: viz.core.TaskStatus, cancellable: bool, incoming: viz.core.TaskStatus) -> (viz.core.TaskStatus, bool) {
+    if status.is_terminal() { return (status, false) }
+    if status == .Cancelling && !incoming.is_terminal() { return (.Cancelling, false) }
+    (incoming, !incoming.is_terminal())
+}
+
+priv fn task_ref_resolve(status: viz.core.TaskStatus, cancellable: bool, succeeded: bool) -> (viz.core.TaskStatus, bool) {
+    if status != .Cancelling { return (status, cancellable) }
+    if succeeded { (.Cancelled, false) } else { (.Running, true) }
+}
+
+priv fn task_ref_step(s: TaskRefState, a: TaskCancelAct) -> TaskRefState {
+    let next = s
+    match a {
+        .CancelById => {
+            next.last_cancel = .Ambiguous
+        }
+        .CancelTool => {
+            if s.tool_status == .Running && s.tool_cancellable {
+                next.tool_status = .Cancelling
+                next.tool_cancellable = false
+                next.last_cancel = .Accepted
+            } else {
+                next.last_cancel = .NotRunning
+            }
+        }
+        .CancelTerm => {
+            if s.term_status == .Running && s.term_cancellable {
+                next.term_status = .Cancelling
+                next.term_cancellable = false
+                next.last_cancel = .Accepted
+            } else {
+                next.last_cancel = .NotRunning
+            }
+        }
+        .ResolveTool(ok) => {
+            let (st, c) = task_ref_resolve(s.tool_status, s.tool_cancellable, ok)
+            next.tool_status = st
+            next.tool_cancellable = c
+        }
+        .ResolveTerm(ok) => {
+            let (st, c) = task_ref_resolve(s.term_status, s.term_cancellable, ok)
+            next.term_status = st
+            next.term_cancellable = c
+        }
+        .UpdateToolRunning => {
+            let (st, c) = task_ref_update(s.tool_status, s.tool_cancellable, .Running)
+            next.tool_status = st
+            next.tool_cancellable = c
+        }
+        .UpdateToolCompleted => {
+            let (st, c) = task_ref_update(s.tool_status, s.tool_cancellable, .Completed)
+            next.tool_status = st
+            next.tool_cancellable = c
+        }
+        .UpdateTermRunning => {
+            let (st, c) = task_ref_update(s.term_status, s.term_cancellable, .Running)
+            next.term_status = st
+            next.term_cancellable = c
+        }
+        .UpdateTermCompleted => {
+            let (st, c) = task_ref_update(s.term_status, s.term_cancellable, .Completed)
+            next.term_status = st
+            next.term_cancellable = c
+        }
+    }
+    next
+}
+
+@derive(Copy)
+priv struct TaskCancelModel {}
+
+impl verify.Named<TaskCancelAct> for TaskCancelModel {
+    fn action_name(_m: Self, a: TaskCancelAct) -> str {
+        match a {
+            .CancelById => "cancel_by_id"
+            .CancelTool => "cancel_tool"
+            .CancelTerm => "cancel_term"
+            .ResolveTool(true) => "resolve_tool_ok"
+            .ResolveTool(false) => "resolve_tool_fail"
+            .ResolveTerm(true) => "resolve_term_ok"
+            .ResolveTerm(false) => "resolve_term_fail"
+            .UpdateToolRunning => "update_tool_running"
+            .UpdateToolCompleted => "update_tool_completed"
+            .UpdateTermRunning => "update_term_running"
+            .UpdateTermCompleted => "update_term_completed"
+        }
+    }
+}
+
+impl verify.Model<TaskRefState, TaskCancelAct> for TaskCancelModel {
+    fn init(_m: Self, mut out: Vec<TaskRefState>) {
+        out.push(TaskRefState {})
+    }
+
+    fn actions(_m: Self, _s: TaskRefState, mut out: Vec<TaskCancelAct>) {
+        out.push(.CancelById)
+        out.push(.CancelTool)
+        out.push(.CancelTerm)
+        out.push(.ResolveTool(true))
+        out.push(.ResolveTool(false))
+        out.push(.ResolveTerm(true))
+        out.push(.ResolveTerm(false))
+        out.push(.UpdateToolRunning)
+        out.push(.UpdateToolCompleted)
+        out.push(.UpdateTermRunning)
+        out.push(.UpdateTermCompleted)
+    }
+
+    fn step(_m: Self, s: TaskRefState, a: TaskCancelAct) -> Option<TaskRefState> {
+        .Some(task_ref_step(s, a))
+    }
+
+    fn check(_m: Self, s: TaskRefState, mut broken: Vec<verify.FailureId>) {
+        if s.tool_status.is_terminal() && s.tool_cancellable {
+            broken.push(verify.FailureId.invariant("task", .Custom("terminal-tool-cancellable")))
+        }
+        if s.term_status.is_terminal() && s.term_cancellable {
+            broken.push(verify.FailureId.invariant("task", .Custom("terminal-term-cancellable")))
+        }
+        if s.tool_status == .Cancelling && s.tool_cancellable {
+            broken.push(verify.FailureId.invariant("task", .Custom("cancelling-tool-cancellable")))
+        }
+        if s.term_status == .Cancelling && s.term_cancellable {
+            broken.push(verify.FailureId.invariant("task", .Custom("cancelling-term-cancellable")))
+        }
+    }
+}
+
+priv fn t_sut_task(tid: viz.core.TaskId, kind: viz.core.TaskKind, status: viz.core.TaskStatus, cancellable: bool, tick: u64) -> viz.core.BackgroundTask {
+    viz.core.BackgroundTask {
+        id: tid.clone(),
+        target: MODEL_Q_TARGET,
+        kind,
+        title: if kind == .Tool { "tool" } else { "term" },
+        status,
+        harness: .None,
+        model: .None,
+        session_gen: viz.core.SessionGen { value: 1 },
+        background: false,
+        cancellable,
+        updated_at: q_ts(tick),
+    }
+}
+
+priv struct TaskCancelSut {
+    priv state: State
+    priv tid: viz.core.TaskId
+    priv seq: u64 = 1
+    priv last_cancel: TaskCancelObserved = .None
+}
+
+priv fn t_sut_fresh_state(tid: viz.core.TaskId) -> State {
+    let s = State.new(MODEL_MACHINE, "/work")
+    let _ = arch_apply(mut s, MODEL_MACHINE, 1, .StartThread { title: "Tasks" })
+    s.record_task(t_sut_task(tid, .Tool, .Running, true, 1))
+    s.record_task(t_sut_task(tid, .Terminal, .Running, true, 1))
+    s
+}
+
+priv fn TaskCancelSut.new(tid: viz.core.TaskId) -> TaskCancelSut {
+    TaskCancelSut { state: t_sut_fresh_state(tid), tid: tid.clone() }
+}
+
+impl verify.Sut<TaskRefState, TaskCancelAct> for TaskCancelSut {
+    fn reset(mut sut: Self) {
+        sut.state = t_sut_fresh_state(sut.tid)
+        sut.seq = 1
+        sut.last_cancel = .None
+    }
+
+    fn apply(mut sut: Self, a: TaskCancelAct) fails { verify.Refused } {
+        sut.seq += 1
+        let tid = sut.tid.clone()
+        match a {
+            .CancelById => {
+                let reply = arch_apply(mut sut.state, MODEL_MACHINE, sut.seq, .CancelTask { thread: MODEL_Q_TARGET.thread, task: .ById(tid) })
+                sut.last_cancel = match reply.result {
+                    .Refused(.Invalid) => .Ambiguous
+                    .Refused(.NotRunning) => .NotRunning
+                    .Accepted(_) => .Accepted
+                    .Refused(_) => fail verify.Refused {}
+                }
+            }
+            .CancelTool => {
+                let reply = arch_apply(mut sut.state, MODEL_MACHINE, sut.seq, .CancelTask { thread: MODEL_Q_TARGET.thread, task: .Exact { kind: .Tool, id: tid } })
+                sut.last_cancel = match reply.result {
+                    .Accepted(_) => .Accepted
+                    .Refused(.NotRunning) => .NotRunning
+                    .Refused(.Invalid) => .Ambiguous
+                    .Refused(_) => fail verify.Refused {}
+                }
+            }
+            .CancelTerm => {
+                let reply = arch_apply(mut sut.state, MODEL_MACHINE, sut.seq, .CancelTask { thread: MODEL_Q_TARGET.thread, task: .Exact { kind: .Terminal, id: tid } })
+                sut.last_cancel = match reply.result {
+                    .Accepted(_) => .Accepted
+                    .Refused(.NotRunning) => .NotRunning
+                    .Refused(.Invalid) => .Ambiguous
+                    .Refused(_) => fail verify.Refused {}
+                }
+            }
+            .ResolveTool(ok) => {
+                let outcome: TaskCancelResolution = if ok { .Cancelled } else { .Reverted { cancellable: true } }
+                sut.state.resolve_task_cancel(MODEL_Q_TARGET, .Tool, tid, viz.core.SessionGen { value: 1 }, outcome, q_ts(sut.seq))
+            }
+            .ResolveTerm(ok) => {
+                let outcome: TaskCancelResolution = if ok { .Cancelled } else { .Reverted { cancellable: true } }
+                sut.state.resolve_task_cancel(MODEL_Q_TARGET, .Terminal, tid, viz.core.SessionGen { value: 1 }, outcome, q_ts(sut.seq))
+            }
+            .UpdateToolRunning => sut.state.record_task(t_sut_task(tid, .Tool, .Running, true, sut.seq))
+            .UpdateToolCompleted => sut.state.record_task(t_sut_task(tid, .Tool, .Completed, false, sut.seq))
+            .UpdateTermRunning => sut.state.record_task(t_sut_task(tid, .Terminal, .Running, true, sut.seq))
+            .UpdateTermCompleted => sut.state.record_task(t_sut_task(tid, .Terminal, .Completed, false, sut.seq))
+        }
+    }
+
+    fn observe(sut: Self) -> TaskRefState {
+        let out = TaskRefState { last_cancel: sut.last_cancel }
+        for task in sut.state.snapshot_view().tasks {
+            if task.kind == .Tool {
+                out.tool_status = task.status
+                out.tool_cancellable = task.cancellable
+            } else {
+                out.term_status = task.status
+                out.term_cancellable = task.cancellable
+            }
+        }
+        out
+    }
+}
+
+test "tool and terminal tasks with identical IDs and monotonic cancellation conform to reference model" {
+    let tid = viz.core.TaskId.parse("shared-1")?
+    let sp = verify.spec<TaskCancelModel, TaskRefState, TaskCancelAct>(TaskCancelModel {})
+    let space = sp.explore(.{ name: "task_cancel", deadlock: false })
+    let sut = TaskCancelSut.new(tid)
+    sp.conform(space, mut sut, .{ name: "task_cancel" })
+
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "ambiguous_refused")
+    rt.expect(.Sometimes, "exact_tool_cancelled")
+    rt.expect(.Sometimes, "exact_term_cancelled")
+    rt.expect(.Sometimes, "tool_completed_term_running")
+    rt.expect(.Sometimes, "both_terminal")
+    for i in 0..space.states_len() {
+        let .Some(st) = space.get_cloned(i) else { continue }
+        let _ = rt.sometimes("ambiguous_refused", st.last_cancel == .Ambiguous)
+        let _ = rt.sometimes("exact_tool_cancelled", st.tool_status == .Cancelled && st.term_status == .Running)
+        let _ = rt.sometimes("exact_term_cancelled", st.term_status == .Cancelled && st.tool_status == .Running)
+        let _ = rt.sometimes("tool_completed_term_running", st.tool_status == .Completed && st.term_status == .Running)
+        let _ = rt.sometimes("both_terminal", st.tool_status.is_terminal() && st.term_status.is_terminal())
+    }
+    rt.assert_all()
+
+    // Explicit race check: terminal Completed task is NEVER resurrected by late cancel failure or late non-terminal update.
+    let s = t_sut_fresh_state(tid)
+    assert(arch_apply(mut s, MODEL_MACHINE, 2, .CancelTask { thread: MODEL_Q_TARGET.thread, task: .Exact { kind: .Tool, id: tid.clone() } }).result is .Accepted(_))
+    s.record_task(t_sut_task(tid, .Tool, .Completed, false, 3))
+    s.resolve_task_cancel(MODEL_Q_TARGET, .Tool, tid, viz.core.SessionGen { value: 1 }, .Reverted { cancellable: true }, q_ts(4))
+    s.record_task(t_sut_task(tid, .Tool, .Running, true, 5))
+    let tool_after: Option<viz.core.BackgroundTask> = for t in s.snapshot_view().tasks {
+        if t.kind == .Tool { break .Some(t.clone()) }
+    } else {
+        .None
+    }
+    assert(tool_after is .Some(viz.core.BackgroundTask { status: .Completed, cancellable: false, .. }))
+    // Terminal task stayed completely untouched during the tool race.
+    let term_after: Option<viz.core.BackgroundTask> = for t in s.snapshot_view().tasks {
+        if t.kind == .Terminal { break .Some(t.clone()) }
+    } else {
+        .None
+    }
+    assert(term_after is .Some(viz.core.BackgroundTask { status: .Running, cancellable: true, .. }))
 }
 
 priv fn arch_apply(mut st: State, m: viz.core.Machine, seq: u64, move intent: viz.core.Intent) -> viz.core.Reply {

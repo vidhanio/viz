@@ -297,6 +297,6 @@ test "change-model-mid-turn isolates active from next selection, keeps effort, a
     let .Some(ok_commit) = state.commit(move ok_plan) else { assert false; return }
     let .Some(.Thread(atomic_target)) = ok_commit.reply.allocated else { assert false; return }
     let atomic_thread = thread_of(state, atomic_target)?
-    assert(atomic_thread.cwd == "/work/atomic")
+    assert(atomic_thread.cwd == .Some("/work/atomic"))
     assert(atomic_thread.next_selection == atomic_sel)
 }

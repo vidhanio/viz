@@ -55,6 +55,40 @@ test "steering, queueing, promote, takeback, and tree-stop" {
                 proc_show_contains(cfg, t_steer, "[steered: Keep public API]")?
                 proc_wait_queue_len(cfg, t_steer, 2)?
 
+                // Missed steering reports status "queued" (never "steered") and stays waiting in queue.
+                let miss_out = proc_cli(cfg, ["send", t_steer.clone(), "miss:later", "--json"])?
+                let miss_cur = std.json.Cursor.new(miss_out)
+                assert(miss_cur.field("status")?.as_str()? == "queued")
+                let miss_qid = miss_cur.field("queue_id")?.as_u64()?
+                let q_after_miss = proc_cli(cfg, ["queue", "list", t_steer.clone(), "--json"])?
+                let saw_miss_waiting = false
+                let qm_cur = std.json.Cursor.new(q_after_miss)
+                while qm_cur.next_elem()? is .Some(el) {
+                    if el.field("id")?.as_u64()? == miss_qid && el.field("state")?.as_str()? == "waiting" {
+                        saw_miss_waiting = true
+                    }
+                }
+                assert(saw_miss_waiting)
+                let _ = proc_cli(cfg, ["queue", "take", t_steer.clone(), "$miss_qid"])?
+
+                // Refused steering exits EXIT_INTERRUPTED (6) with status "halted" (never "steered") and stays halted.
+                let refuse_res = proc_cli_raw(cfg, ["send", t_steer.clone(), "refuse:bad", "--json"])?
+                assert(!refuse_res.timed_out && refuse_res.status == .Code { code: 6 })
+                let refuse_cur = std.json.Cursor.new(refuse_res.stdout)
+                assert(refuse_cur.field("status")?.as_str()? == "halted")
+                let refuse_qid = refuse_cur.field("queue_id")?.as_u64()?
+                let q_after_refuse = proc_cli(cfg, ["queue", "list", t_steer.clone(), "--json"])?
+                let saw_refuse_halted = false
+                let qr_cur = std.json.Cursor.new(q_after_refuse)
+                while qr_cur.next_elem()? is .Some(el) {
+                    if el.field("id")?.as_u64()? == refuse_qid && el.field("state")?.as_str()? == "halted" {
+                        saw_refuse_halted = true
+                    }
+                }
+                assert(saw_refuse_halted)
+                let _ = proc_cli(cfg, ["queue", "take", t_steer.clone(), "$refuse_qid"])?
+                proc_wait_queue_len(cfg, t_steer, 2)?
+
                 // Send "finish" steer to complete held turn -> queued follow-ups auto-dispatch in order.
                 let _ = proc_cli(cfg, ["send", t_steer.clone(), "finish"])?
                 holder

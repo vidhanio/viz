@@ -363,7 +363,7 @@ priv fn insert_thread_row(mut tx: sql.Tx, conv: view viz.core.Conversation) need
     let pid_opt = conv.target.project_u64()
     let title = conv.title
     let parent_id: Option<u64> = conv.parent.map { move p => p.value }
-    let cwd: Option<str> = if conv.cwd.is_empty() { .None } else { .Some(conv.cwd.clone()) }
+    let cwd: Option<str> = conv.cwd.clone()
     let kind = conv.kind.as_str()
     let instr = conv.instructions
     let h: Option<str> = conv.next_selection.harness.clone().map { move x => x.value }
@@ -795,7 +795,7 @@ fn Store.persist_delivery_plan(
     sql.tx_write(|mut tx: sql.Tx| -> bool {
         let changed = match action {
             .Attempt(_, _) => tx.exec(sql"UPDATE head SET version=version+1 WHERE singleton=1 AND version=$version AND instance=$token")?
-            .Advance(_, _, _, _, _, _, _, _) | .ResolveSteering(_, _, _, _, _) | .WithdrawQuestion(_, _) | .CancelAllPendingQuestions => {
+            .Advance(_, _, _, _, _, _, _, _) | .ResolveSteering(_, _, _, _, _, _) | .WithdrawQuestion(_, _) | .CancelAllPendingQuestions => {
                 tx.exec(sql"UPDATE head SET version=version+1, revision=revision+1 WHERE singleton=1 AND version=$version AND instance=$token")?
             }
             .DispatchQueued(_, _, turn, _, _) => {
@@ -865,7 +865,7 @@ fn Store.persist_delivery_plan(
                 sync_thread_queue_rows(mut tx, target, thread_queue.view_of())?
                 index_new_turn(mut tx, turn)?
             }
-            .ResolveSteering(target, _, _, thread_queue, confirmed) => {
+            .ResolveSteering(target, _, _, _, thread_queue, confirmed) => {
                 if confirmed is .Some((item, turn_rev)) {
                     index_confirmed_steering(mut tx, item, turn_rev)?
                 }

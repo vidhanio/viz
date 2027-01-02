@@ -20,7 +20,7 @@ priv struct NextBlockedJson {
 priv struct QuestionPendingRunJson {
     priv project: Option<u64>
     priv thread: u64
-    priv turn: u64
+    priv turn: viz.core.Revision
     priv status: str
     priv output: str
     priv question: QuestionJson
@@ -112,7 +112,7 @@ fn check_pending_question_exit(
         write_json_line(QuestionPendingRunJson {
             project: target.project_u64(),
             thread: target.thread.value,
-            turn: turn.value,
+            turn,
             status: "question",
             output: output.to_owned(),
             question: q.clone(),
@@ -257,14 +257,11 @@ priv fn write_tasks_human(data: TasksOutputJson) needs { std.sys.Stdio } fails {
     out.finish()?
 }
 
-fn tasks_command(thread: Option<TargetRef>, cancel: Option<str>, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
-    if cancel is .Some(task_id) {
+fn tasks_command(thread: Option<TargetRef>, cancel: Option<TaskSelectorArg>, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
+    if cancel is .Some(selector) {
         let .Some(thread_ref) = thread else { fail NotFound {} }
         let t = c.locate(thread_ref.as_key())?
-        let parsed_task = viz.core.TaskId.parse(task_id) catch {
-            std.Malformed { .. } => fail NotFound {}
-        }
-        let cmd = c.issue(.CancelTask { thread: t.thread, task: parsed_task })
+        let cmd = c.issue(.CancelTask { thread: t.thread, task: selector.inner.clone() })
         link.perform(mut c, cmd)?
         refresh_after_perform(mut link, mut c, cmd.id)?
         if json {

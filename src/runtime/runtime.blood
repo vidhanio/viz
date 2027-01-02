@@ -421,7 +421,7 @@ pub fn Runtime.dispatch_queued(mut r: Runtime, target: viz.core.Target, id: viz.
     r.commit_plan(move plan)?
 }
 
-pub fn Runtime.resolve_steering(mut r: Runtime, target: viz.core.Target, id: viz.core.QueueId, outcome: viz.core.server.SteeringOutcome, note: str = "") needs { sql.Db } fails { Error } {
+pub fn Runtime.resolve_steering(mut r: Runtime, target: viz.core.Target, id: viz.core.QueueId, outcome: viz.core.SteeringOutcome, note: str = "") needs { sql.Db } fails { Error } {
     let .Ok(plan) = try r.store.state.plan_resolve_steering(target, id, outcome, note) else { fail .Unavailable }
     r.commit_plan(move plan)?
 }

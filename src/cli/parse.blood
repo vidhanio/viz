@@ -270,7 +270,7 @@ priv fn validate_cli(s: cli.Spec, cmd: cli.CmdId, move decoded: Cli, caller: Cal
             .Client { machine, command: .Answer { thread, question, choice }, json }
         }
         .Tasks { cancel, thread } => {
-            .Client { machine, command: .Tasks { thread, cancel: cancel.map { move c => c.value } }, json }
+            .Client { machine, command: .Tasks { thread, cancel }, json }
         }
         .Stop { tree, thread } => .Client { machine, command: .Stop { thread, tree }, json }
         .Show { before, after, at, turn, limit, thread } => {

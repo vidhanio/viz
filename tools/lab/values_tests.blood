@@ -12,7 +12,7 @@ priv fn lab_advance(mut s: viz.core.server.State, owner: viz.core.server.Finishe
     let _ = s.commit_delivery(move plan)
 }
 
-priv fn lab_resolve_steering(mut s: viz.core.server.State, target: viz.core.Target, id: viz.core.QueueId, outcome: viz.core.server.SteeringOutcome) fails { NotFound } {
+priv fn lab_resolve_steering(mut s: viz.core.server.State, target: viz.core.Target, id: viz.core.QueueId, outcome: viz.core.SteeringOutcome) fails { NotFound } {
     let plan = s.plan_resolve_steering(target, id, outcome)?
     let _ = s.commit_delivery(move plan)
 }

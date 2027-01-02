@@ -26,12 +26,13 @@ priv fn sub_conv(
     cwd: str = "",
     instructions: str = "",
 ) -> viz.core.Conversation {
+    let cwd_opt: Option<str> = if cwd.is_empty() { .None } else { .Some(cwd.clone()) }
     viz.core.Conversation {
         target,
         title: "T${target.thread.value}",
         kind,
         parent,
-        cwd: cwd.clone(),
+        cwd: cwd_opt,
         instructions: instructions.clone(),
     }
 }

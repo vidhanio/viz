@@ -117,7 +117,7 @@ pub enum ClientCommand {
     Queue(QueueAction)
     Questions { thread: Option<TargetRef>, next: bool }
     Answer { thread: TargetRef, question: PositiveId, choice: AnswerChoice }
-    Tasks { thread: Option<TargetRef>, cancel: Option<str> }
+    Tasks { thread: Option<TargetRef>, cancel: Option<TaskSelectorArg> }
     Stop { thread: TargetRef, tree: bool }
     Show { thread: TargetRef, mode: ShowMode, limit: Option<PageLimit> }
     Search(SearchArgs)

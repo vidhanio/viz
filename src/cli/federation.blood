@@ -420,7 +420,7 @@ priv fn collect_threads(
         let cwd = if fed.peer_snapshot(ft.machine) is .Some(snap) {
             snap.catalog.directory(t.target)
         } else {
-            t.cwd.clone()
+            t.cwd.clone() ?? ""
         }
         let mname: str = ft.machine_name.value
         out.push(build_thread_record(t, cwd, .Some((mname.clone(), ft.machine.value, ft.is_local))))
@@ -468,7 +468,7 @@ priv fn write_federated_list(
             connectors: conv.connectors.clone(),
             paused: conv.paused,
             archived: conv.archived,
-            cwd: conv.cwd.clone(),
+            cwd: conv.cwd.clone() ?? "",
             next: conv.next_selection.clone(),
             active: conv.active_selection.clone(),
         })

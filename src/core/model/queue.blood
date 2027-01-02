@@ -19,6 +19,15 @@ pub fn QueueIntent.as_str(m: QueueIntent) -> str {
 @std.Json(rename_all: "snake_case")
 pub enum DeliveryState { Waiting, Steering, Halted }
 
+/// Outcome of attempting to steer an active turn with a queued item.
+@derive(Copy, Eq, Show, bind.Pack, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum SteeringOutcome {
+    Confirmed
+    Missed
+    Halted
+}
+
 pub fn DeliveryState.as_str(s: DeliveryState) -> str {
     match s {
         .Waiting => "waiting"

@@ -205,6 +205,23 @@ pub fn TaskKind.as_str(k: TaskKind) -> str {
     }
 }
 
+/// Selector targeting either an exact `(kind, id)` task or an unambiguous bare `id`.
+@derive(Eq, bind.Pack)
+pub enum TaskSelector {
+    Exact { kind: TaskKind, id: TaskId }
+    ById(TaskId)
+}
+
+pub fn TaskSelector.parse(raw: str) -> TaskSelector fails { std.Malformed } {
+    if raw.starts_with("tool/") {
+        return .Exact { kind: .Tool, id: TaskId.parse(raw[5..raw.len()].clone())? }
+    }
+    if raw.starts_with("terminal/") {
+        return .Exact { kind: .Terminal, id: TaskId.parse(raw[9..raw.len()].clone())? }
+    }
+    .ById(TaskId.parse(raw)?)
+}
+
 /// Identifier of a live tool or terminal task reported by an agent worker.
 @sealed
 @derive(Eq, Ord, Hash, Show, bind.Pack, std.Json)
@@ -316,22 +333,56 @@ pub struct AgentCommandInfo {
     pub session_gen: SessionGen = SessionGen { value: 0 }
 }
 
-/// Inserts or updates a task in `s.tasks`.
-pub fn Snapshot.upsert_task(mut s: Snapshot, move task: BackgroundTask) -> BackgroundTask {
+/// Inserts or updates a task in `s.tasks` keyed by `(target, kind, id, session_gen)`.
+/// Enforces monotonic terminal states and returns `(stored, changed)`.
+pub fn Snapshot.upsert_task(mut s: Snapshot, move task: BackgroundTask) -> (BackgroundTask, bool) {
+    let incoming_cancellable = task.cancellable && !task.status.is_terminal()
     for existing in mut s.tasks {
-        if existing.target == task.target && existing.id == task.id && existing.session_gen == task.session_gen {
-            existing.kind = task.kind
-            if !task.title.is_empty() { existing.title = task.title.clone() }
-            existing.status = task.status
-            existing.background = existing.background || task.background
-            existing.cancellable = task.cancellable
+        if existing.target == task.target
+            && existing.kind == task.kind
+            && existing.id == task.id
+            && existing.session_gen == task.session_gen
+        {
+            let next_title = if !task.title.is_empty() { task.title.clone() } else { existing.title.clone() }
+            let next_bg = existing.background || task.background
+            let (next_status, next_cancellable): (TaskStatus, bool) = if existing.status.is_terminal() {
+                (existing.status, false)
+            } else if existing.status == .Cancelling && !task.status.is_terminal() {
+                (.Cancelling, false)
+            } else {
+                (task.status, incoming_cancellable)
+            }
+            let changed = existing.title != next_title
+                || existing.status != next_status
+                || existing.background != next_bg
+                || existing.cancellable != next_cancellable
+            if !changed {
+                return (existing.clone(), false)
+            }
+            existing.title = next_title
+            existing.status = next_status
+            existing.background = next_bg
+            existing.cancellable = next_cancellable
             existing.updated_at = task.updated_at
-            return existing.clone()
+            return (existing.clone(), true)
         }
     }
-    let stored = task.clone()
-    s.tasks.push(move task)
-    stored
+    let clean = BackgroundTask {
+        id: task.id,
+        target: task.target,
+        kind: task.kind,
+        title: task.title,
+        status: task.status,
+        harness: task.harness,
+        model: task.model,
+        session_gen: task.session_gen,
+        background: task.background,
+        cancellable: incoming_cancellable,
+        updated_at: task.updated_at,
+    }
+    let stored = clean.clone()
+    s.tasks.push(move clean)
+    (stored, true)
 }
 
 /// Appends a notice entry to `s.notices`.

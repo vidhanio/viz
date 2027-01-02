@@ -74,10 +74,11 @@ priv enum WorkerEvent {
     ConfigOptions(Vec<std.json.Value>)
     Commands(Vec<(str, str)>)
     Task(PendingTaskEvent)
+    TaskCancelResult { kind: viz.core.TaskKind, id: viz.core.TaskId, succeeded: bool }
     Notice(PendingNoticeEvent)
     Inquiry(acp.Inquiry)
     Withdrawal(acp.Ticket)
-    SteerResult { id: viz.core.QueueId, outcome: viz.core.server.SteeringOutcome, note: str }
+    SteerResult { id: viz.core.QueueId, outcome: viz.core.SteeringOutcome, note: str }
     Usage(PendingUsage)
     BackgroundOutput(str)
     SessionLost
@@ -676,7 +677,14 @@ fn Worker.begin(
     w.config_sync.begin_turn(w.model_name.clone(), w.effort_name.clone())
     w.wire_prompt = move prompt
     w.current_turn_rev = rev
-    w.pending_warm_output = warm_output.clone()
+    if !warm_output.is_empty() {
+        if w.pending_warm_output.is_empty() {
+            w.pending_warm_output = warm_output.clone()
+        } else {
+            w.pending_warm_output.push("\n")
+            w.pending_warm_output.push(warm_output)
+        }
+    }
     w.wire_attachments = move attachments
     w.wire_blob_bytes = move blob_bytes
     w.stopping = false
@@ -863,7 +871,7 @@ priv fn Worker.step_once(
                 let id_copy = task_id.clone()
                 let kind_copy = kind
                 w.cancelling_task = .None
-                w.events.push(.Task(PendingTaskEvent { kind: kind_copy, id: id_copy, title: "", status: .Cancelled, background: false }))
+                w.events.push(.TaskCancelResult { kind: kind_copy, id: id_copy, succeeded: true })
             }
         }
         .Controlled(_, _) | .AuthChanged(_) | .ElicitationComplete(_) => {}
@@ -886,7 +894,7 @@ priv fn Worker.step_once(
                 let id_copy = task_id.clone()
                 let kind_copy = kind
                 w.cancelling_task = .None
-                w.events.push(.Task(PendingTaskEvent { kind: kind_copy, id: id_copy, title: "", status: .Running, background: false }))
+                w.events.push(.TaskCancelResult { kind: kind_copy, id: id_copy, succeeded: false })
                 return (false, did_read)
             }
         }

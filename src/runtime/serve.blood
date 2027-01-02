@@ -750,7 +750,7 @@ fn Runtime.resolve_steering_if_active(
     mut r: Runtime,
     target: viz.core.Target,
     id: viz.core.QueueId,
-    outcome: viz.core.server.SteeringOutcome,
+    outcome: viz.core.SteeringOutcome,
     note: str = "",
 ) -> bool needs { sql.Db } fails { Error } {
     try {
@@ -810,19 +810,7 @@ priv fn Runtime.drive_worker_controls(
             did_work = true
             if worker.session_gen == cancel_gen {
                 if (try Worker.cancel_task(mut worker, task_id, kind)).is_err() {
-                    r.store.state.record_task(viz.core.BackgroundTask {
-                        id: task_id.clone(),
-                        target: dest,
-                        kind,
-                        title: task_id.value.clone(),
-                        status: .Running,
-                        harness: harness_opt.clone(),
-                        model: model_opt.clone(),
-                        session_gen: cancel_gen,
-                        background: false,
-                        cancellable: worker.version == .V2,
-                        updated_at: wall_now,
-                    })
+                    r.store.state.resolve_task_cancel(dest, kind, task_id, cancel_gen, .Reverted { cancellable: worker.version == .V2 }, wall_now)
                     r.store.state.record_notice(viz.core.NoticeEntry {
                         target: dest,
                         severity: .Warning,
@@ -835,19 +823,7 @@ priv fn Runtime.drive_worker_controls(
                     })
                 }
             } else {
-                r.store.state.record_task(viz.core.BackgroundTask {
-                    id: task_id.clone(),
-                    target: dest,
-                    kind,
-                    title: task_id.value.clone(),
-                    status: .Failed,
-                    harness: harness_opt.clone(),
-                    model: model_opt.clone(),
-                    session_gen: cancel_gen,
-                    background: false,
-                    cancellable: false,
-                    updated_at: wall_now,
-                })
+                r.store.state.retire_session_tasks(dest, cancel_gen, wall_now)
                 r.store.state.record_notice(viz.core.NoticeEntry {
                     target: dest,
                     severity: .Warning,
@@ -1009,6 +985,14 @@ fn Runtime.drive(
                         cancellable: is_v2,
                         updated_at: wall_now,
                     })
+                }
+                .TaskCancelResult { kind, id, succeeded } => {
+                    let outcome: viz.core.server.TaskCancelResolution = if succeeded {
+                        .Cancelled
+                    } else {
+                        .Reverted { cancellable: is_v2 }
+                    }
+                    r.store.state.resolve_task_cancel(dest, kind, id, session_gen, outcome, wall_now)
                 }
                 .Notice(nev) => {
                     r.store.state.record_notice(viz.core.NoticeEntry {

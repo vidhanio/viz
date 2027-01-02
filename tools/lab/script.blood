@@ -10,6 +10,8 @@ pub struct Script {
     priv bg: bool = false
     priv model: str = "script-default"
     priv effort: str = "medium"
+    priv collided_tool_pending: bool = false
+    priv collided_term_pending: bool = false
 }
 
 priv fn Script.config_options_json(a: Script) -> str {
@@ -85,6 +87,10 @@ priv fn Script.play(mut a: Script, frame: str) -> Vec<str> fails { jsonrpc.Error
                 if text == "finish" {
                     a.held = .None
                     [chunk(" [steered: $text]")?, answer(id, "{\"outcome\":\"injected\"}")?, a.stop(held_id, "end_turn")?]
+                } else if text.starts_with("miss:") {
+                    [answer(id, "{\"outcome\":\"promptRequired\"}")?]
+                } else if text.starts_with("refuse:") {
+                    [jsonrpc.encode_response(jsonrpc.Response.err(id, jsonrpc.RpcError.invalid_params("steering refused")))?]
                 } else if text.starts_with("silent:") {
                     [answer(id, "{\"outcome\":\"injected\"}")?]
                 } else {
@@ -127,15 +133,61 @@ priv fn Script.play(mut a: Script, frame: str) -> Vec<str> fails { jsonrpc.Error
         "tool_call/cancel" => {
             let tool_id = params.field("toolCallId")?.as_str()?
             let enc_id = std.json.encode(tool_id)
+            if tool_id == "race-1" {
+                let frames: Vec<str> = [
+                    update("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":$enc_id,\"status\":\"completed\"}")?,
+                    jsonrpc.encode_response(jsonrpc.Response.err(id, jsonrpc.RpcError.invalid_params("tool already completed")))?,
+                ]
+                if a.held.clone() is .Some(held_id) {
+                    a.held = .None
+                    a.asking = ""
+                    frames.push(chunk(" race-finished")?)
+                    frames.push(a.stop(held_id, "end_turn")?)
+                }
+                return frames
+            }
             let frames: Vec<str> = [
                 answer(id, "{}")?,
                 update("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":$enc_id,\"status\":\"cancelled\"}")?,
             ]
+            if tool_id == "shared-1" {
+                a.collided_tool_pending = false
+                if !a.collided_term_pending {
+                    if a.held.clone() is .Some(held_id) {
+                        a.held = .None
+                        a.asking = ""
+                        frames.push(chunk(" collided-done")?)
+                        frames.push(a.stop(held_id, "end_turn")?)
+                    }
+                }
+                return frames
+            }
             if a.held.clone() is .Some(held_id) {
                 a.held = .None
                 a.asking = ""
                 frames.push(chunk(" tool-cancelled")?)
                 frames.push(a.stop(held_id, "end_turn")?)
+            }
+            frames
+        }
+        "terminal/cancel" => {
+            let term_id = params.field("terminalId")?.as_str()?
+            let enc_id = std.json.encode(term_id)
+            let frames: Vec<str> = [
+                answer(id, "{}")?,
+                update("{\"sessionUpdate\":\"terminal_update\",\"terminalId\":$enc_id,\"exitStatus\":{\"exitCode\":130}}")?,
+            ]
+            if term_id == "shared-1" {
+                a.collided_term_pending = false
+                if !a.collided_tool_pending {
+                    if a.held.clone() is .Some(held_id) {
+                        a.held = .None
+                        a.asking = ""
+                        frames.push(chunk(" collided-done")?)
+                        frames.push(a.stop(held_id, "end_turn")?)
+                    }
+                }
+                return frames
             }
             frames
         }
@@ -177,6 +229,21 @@ priv fn Script.play(mut a: Script, frame: str) -> Vec<str> fails { jsonrpc.Error
                     frames.push(update("{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tool-bg\",\"title\":\"Run suite\",\"status\":\"running\"}")?)
                     frames.push(update("{\"sessionUpdate\":\"notice\",\"severity\":\"warning\",\"title\":\"cache warming\"}")?)
                     frames.push(chunk("working")?)
+                    a.held = .Some(id)
+                    return frames
+                }
+                if verb == "collide-tasks" {
+                    a.collided_tool_pending = true
+                    a.collided_term_pending = true
+                    frames.push(update("{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"shared-1\",\"title\":\"Collided tool\",\"status\":\"running\"}")?)
+                    frames.push(update("{\"sessionUpdate\":\"terminal_update\",\"terminalId\":\"shared-1\",\"command\":\"sleep 60\"}")?)
+                    frames.push(chunk("colliding")?)
+                    a.held = .Some(id)
+                    return frames
+                }
+                if verb == "race-cancel" {
+                    frames.push(update("{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"race-1\",\"title\":\"Racing tool\",\"status\":\"running\"}")?)
+                    frames.push(chunk("racing")?)
                     a.held = .Some(id)
                     return frames
                 }

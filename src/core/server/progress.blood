@@ -35,7 +35,7 @@ pub enum DeliveryAction {
     Attempt(viz.core.Operation, viz.core.Command)
     Advance(Finished, Progress, viz.core.Status, Option<viz.core.AgentSelection>, Option<Vec<viz.core.QueueItem>>, bool, bool, Vec<viz.core.WatchInfo>)
     DispatchQueued(viz.core.Target, viz.core.QueueId, viz.core.Turn, Option<viz.core.Operation>, Vec<viz.core.QueueItem>)
-    ResolveSteering(viz.core.Target, viz.core.QueueId, SteeringOutcome, Vec<viz.core.QueueItem>, Option<(viz.core.QueueItem, viz.core.Revision)>)
+    ResolveSteering(viz.core.Target, viz.core.QueueId, viz.core.SteeringOutcome, str, Vec<viz.core.QueueItem>, Option<(viz.core.QueueItem, viz.core.Revision)>)
     AskQuestion(viz.core.PendingQuestion, u64, Vec<viz.core.WatchInfo>)
     WithdrawQuestion(viz.core.Target, viz.core.QuestionId)
     CancelAllPendingQuestions
@@ -448,10 +448,11 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
             s.push_delta(.QueueSet { revision: rev, target, items: move thread_queue })
             s.version += 1
         }
-        .ResolveSteering(target, _, _, thread_queue, _) => {
+        .ResolveSteering(target, id, outcome, note, thread_queue, _) => {
             s.snapshot.replace_thread_queue(target, thread_queue.view_of())
             let rev = s.snapshot.revision.next()
             s.snapshot.revision = rev
+            s.push_delta(.SteeringResolved { revision: rev, target, id, outcome, note: move note })
             s.push_delta(.QueueSet { revision: rev, target, items: move thread_queue })
             s.version += 1
         }

@@ -22,6 +22,8 @@ pub struct Client {
     priv resolved: Map<viz.core.Operation, viz.core.Reply> = Map.new()
     priv watched_chunks_op: Option<viz.core.Operation> = .None
     priv streamed_chunks: Vec<StreamedChunk> = []
+    priv watched_steering: Option<viz.core.QueueId> = .None
+    priv steering_resolution: Option<(viz.core.QueueId, viz.core.SteeringOutcome, str)> = .None
     priv pending_answers: Map<(viz.core.Target, viz.core.QuestionId), viz.core.Operation> = Map.new()
     priv connected: bool = true
     priv resync: bool = true
@@ -79,6 +81,7 @@ pub fn Client.disconnect(mut c: Client) {
     c.connected = false
     c.resync = true
     c.streamed_chunks.clear()
+    c.steering_resolution = .None
     c.pending_answers.clear()
 }
 
@@ -161,6 +164,24 @@ pub fn Client.take_streamed_chunks(mut c: Client, id: viz.core.Operation) -> Vec
 
 pub fn Client.buffered_chunk_count(c: Client) -> u64 {
     c.streamed_chunks.len()
+}
+
+/// Opts into capturing a single `SteeringResolved` delta for one submitted queue item (or `.None` to disable).
+pub fn Client.watch_steering(mut c: Client, target: Option<viz.core.QueueId>) {
+    if c.watched_steering != target {
+        c.watched_steering = target
+        c.steering_resolution = .None
+    }
+}
+
+pub fn Client.take_steering_resolution(mut c: Client, id: viz.core.QueueId) -> Option<(viz.core.SteeringOutcome, str)> {
+    let matched = c.steering_resolution is .Some((rid, _, _)) && rid == id
+    if matched {
+        if std.mem.replace(mut c.steering_resolution, .None) is .Some((_, outcome, note)) {
+            return .Some((outcome, move note))
+        }
+    }
+    .None
 }
 
 priv fn Client.push_streamed_chunk(mut c: Client, id: viz.core.Operation, offset: u64, move text: str) {
@@ -286,6 +307,12 @@ priv fn Client.apply_delta(mut c: Client, move delta: viz.core.Delta) {
         .QueueSet { revision, target, items } => {
             c.advance_revision(revision)
             c.view.replace_thread_queue(target, items.view_of())
+        }
+        .SteeringResolved { revision, id, outcome, note, .. } => {
+            c.advance_revision(revision)
+            if c.watched_steering == .Some(id) {
+                c.steering_resolution = .Some((id, outcome, move note))
+            }
         }
         .Questions { revision, questions } => {
             c.advance_revision(revision)

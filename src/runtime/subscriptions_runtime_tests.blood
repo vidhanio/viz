@@ -222,7 +222,7 @@ test "SQLite v9 bot wipe advances context_since and clears session while FTS5 se
                 }
                 assert(sub_rt_submit(mut store, send1, t0, mut zones)?.result is .Accepted(_))
                 sub_rt_complete_turn(mut store, machine, bot, send1.id, "legacy baseline 42ms", t0)?
-                assert(previous(bot, "/bin/agent", "/work")?.is_some())
+                assert(previous(bot, "agent", "/work")?.is_some())
                 // Simulate an extra entry (e.g. notice/tool/extra prompt) beyond the old hardcoded +3 guess.
                 let _ = sql"INSERT INTO entries(cursor, thread_id, turn, entry, kind, body, session, sequence) VALUES(100, 1, 2, 4, 'prompt', 'extra pre-wipe prompt', '14', '99')".exec()?
 
@@ -232,7 +232,7 @@ test "SQLite v9 bot wipe advances context_since and clears session while FTS5 se
                     machine,
                     intent: .Wipe(bot.thread),
                 }, t0, mut zones)?.result is .Accepted(_))
-                assert(previous(bot, "/bin/agent", "/work")?.is_none())
+                assert(previous(bot, "agent", "/work")?.is_none())
                 assert(sql"SELECT wipe_gen FROM threads WHERE id=1".scalar<u64>()? == 1)
                 assert(sql"SELECT context_since FROM threads WHERE id=1".scalar<u64>()? == 5)
             }

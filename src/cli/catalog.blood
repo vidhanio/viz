@@ -62,7 +62,7 @@ fn build_thread_record(
     }
     let inherits = t.inherits_directory()
     let conv = t.clone()
-    conv.cwd = cwd.clone()
+    conv.cwd = .Some(cwd.clone())
     Thread { machine, machine_id, is_local, inherits, conversation: move conv }
 }
 
@@ -230,7 +230,7 @@ priv fn write_threads(c: viz.core.client.Client, scope: viz.core.Scope, opts: Th
             connectors: conv.connectors.clone(),
             paused: conv.paused,
             archived: conv.archived,
-            cwd: conv.cwd.clone(),
+            cwd: conv.cwd.clone() ?? "",
             next: conv.next_selection.clone(),
             active: conv.active_selection.clone(),
         })

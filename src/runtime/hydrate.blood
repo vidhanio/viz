@@ -511,7 +511,7 @@ priv fn hydrate_store(head: Head, machine: viz.core.Machine, agents: viz.core.Ag
             target,
             title: row.title.clone(),
             parent,
-            cwd: row.cwd.clone() ?? "",
+            cwd: row.cwd.clone(),
             kind,
             instructions: row.instructions.clone(),
             connectors: [],

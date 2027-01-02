@@ -2,21 +2,53 @@ namespace viz.core.server
 
 /// Records or updates a live tool/terminal task tagged with session provenance.
 pub fn State.record_task(mut s: State, move task: viz.core.BackgroundTask) {
-    let clean = viz.core.BackgroundTask {
-        id: task.id,
-        target: task.target,
-        kind: task.kind,
-        title: task.title,
-        status: task.status,
-        harness: task.harness,
-        model: task.model,
-        session_gen: task.session_gen,
-        background: task.background,
-        cancellable: task.cancellable && !task.status.is_terminal(),
-        updated_at: task.updated_at,
+    let (stored, changed) = s.snapshot.upsert_task(move task)
+    if changed {
+        s.push_delta(.Task(stored))
     }
-    let stored = s.snapshot.upsert_task(move clean)
-    s.push_delta(.Task(stored))
+}
+
+/// Outcome of resolving an in-flight task cancellation request.
+@derive(Copy, Eq)
+pub enum TaskCancelResolution {
+    Cancelled
+    Reverted { cancellable: bool }
+}
+
+/// Resolves an in-flight task cancellation without resurrecting or clobbering
+/// a task that already transitioned to a terminal state (e.g. completed concurrently).
+pub fn State.resolve_task_cancel(
+    mut s: State,
+    target: viz.core.Target,
+    kind: viz.core.TaskKind,
+    id: viz.core.TaskId,
+    session_gen: viz.core.SessionGen,
+    outcome: TaskCancelResolution,
+    wall_now: viz.core.Timestamp,
+) {
+    let delta: Option<viz.core.Delta> = .None
+    for item in mut s.snapshot.tasks {
+        if item.target != target || item.kind != kind || item.id != id || item.session_gen != session_gen {
+            continue
+        }
+        if item.status != .Cancelling { return }
+        match outcome {
+            .Cancelled => {
+                item.status = .Cancelled
+                item.cancellable = false
+            }
+            .Reverted { cancellable } => {
+                item.status = .Running
+                item.cancellable = cancellable
+            }
+        }
+        item.updated_at = wall_now
+        delta = .Some(.Task(item.clone()))
+        break
+    }
+    if delta is .Some(d) {
+        s.push_delta(move d)
+    }
 }
 
 /// Retires all non-terminal tasks belonging to `(target, session_gen)` when their owning
@@ -88,7 +120,12 @@ pub fn State.clear_commands(mut s: State, target: viz.core.Target) {
 /// Validates a `CancelTask` request against live tracked tasks for `target` in the
 /// thread's current (latest) session generation, so a stale older running task from a
 /// superseded generation can never be cancelled after a newer generation has taken over.
-fn State.validate_cancel_task(s: State, target: viz.core.Target, task_id: viz.core.TaskId) -> (viz.core.TaskKind, viz.core.SessionGen) fails { viz.core.Refusal } {
+/// Refuses ambiguous bare IDs matching both a tool and a terminal task with `.Invalid`.
+fn State.validate_cancel_task(
+    s: State,
+    target: viz.core.Target,
+    selector: viz.core.TaskSelector,
+) -> (viz.core.TaskId, viz.core.TaskKind, viz.core.SessionGen) fails { viz.core.Refusal } {
     if !s.snapshot.catalog.has_thread(target) { fail .UnknownThread }
     let latest_gen: u64 = 0u64
     let has_any = false
@@ -100,14 +137,31 @@ fn State.validate_cancel_task(s: State, target: viz.core.Target, task_id: viz.co
         }
     }
     if !has_any { fail .NotRunning }
-    for task in s.snapshot.tasks {
-        if task.target != target || task.id != task_id { continue }
-        if task.session_gen.value != latest_gen { continue }
-        if task.status.is_terminal() || task.status == .Cancelling { fail .NotRunning }
-        if !task.cancellable { fail .Invalid }
-        return (task.kind, task.session_gen)
+    match selector {
+        .Exact { kind, id } => {
+            for task in s.snapshot.tasks {
+                if task.target != target || task.kind != kind || task.id != id { continue }
+                if task.session_gen.value != latest_gen { continue }
+                if task.status.is_terminal() || task.status == .Cancelling { fail .NotRunning }
+                if !task.cancellable { fail .Invalid }
+                return (task.id.clone(), task.kind, task.session_gen)
+            }
+            fail .NotRunning
+        }
+        .ById(id) => {
+            let matched: Option<(viz.core.TaskId, viz.core.TaskKind, viz.core.SessionGen, viz.core.TaskStatus, bool)> = .None
+            for task in s.snapshot.tasks {
+                if task.target != target || task.id != id { continue }
+                if task.session_gen.value != latest_gen { continue }
+                if matched.is_some() { fail .Invalid }
+                matched = .Some((task.id.clone(), task.kind, task.session_gen, task.status, task.cancellable))
+            }
+            let .Some((task_id, kind, gen, status, cancellable)) = matched else { fail .NotRunning }
+            if status.is_terminal() || status == .Cancelling { fail .NotRunning }
+            if !cancellable { fail .Invalid }
+            (task_id, kind, gen)
+        }
     }
-    fail .NotRunning
 }
 
 /// Validates answering pending question `id` on `target` directly against `snapshot.questions`.

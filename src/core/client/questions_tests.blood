@@ -105,8 +105,8 @@ test "Client exposes pending_questions, next_blocked_thread, tasks, notices, com
     assert(c.notices(.Some(t2)).len() == 1)
     assert(c.available_commands(.Some(t2)).len() == 1)
 
-    let cancel_cmd = c.issue(.CancelTask { thread: t2.thread, task: tool7.clone() })
-    assert(cancel_cmd.intent == .CancelTask { thread: t2.thread, task: tool7 })
+    let cancel_cmd = c.issue(.CancelTask { thread: t2.thread, task: .ById(tool7.clone()) })
+    assert(cancel_cmd.intent == .CancelTask { thread: t2.thread, task: .ById(tool7) })
 }
 
 test "pending_answers preserves unrelated questions and newer attempts under random interleavings" {

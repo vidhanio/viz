@@ -70,12 +70,12 @@ fn State.decide_start_thread(
         let dest = viz.core.Target { project, thread: parent_thread }
         if !s.snapshot.catalog.has_thread(dest) { fail .Invalid }
     }
-    let resolved_cwd = match cwd {
+    let resolved_cwd: Option<str> = match cwd {
         .Some(dir) => {
             check_path(dir, valid)?
-            dir.clone()
+            .Some(dir.clone())
         }
-        .None => ""
+        .None => .None
     }
     let resolved_selection = match selection {
         .Some(sel) => s.resolve_selection(viz.core.AgentSelection {}, sel)?
@@ -108,7 +108,12 @@ fn State.decide_create_bot(
     let resolved = viz.core.Target { project, thread: viz.core.Thread { value: resolved_number } }
     let resolved_title = if title.is_empty() { "Bot $resolved_number" } else { title.clone() }
     check_name(resolved_title)?
-    if !cwd.is_empty() { check_path(cwd, valid)? }
+    let resolved_cwd: Option<str> = if !cwd.is_empty() {
+        check_path(cwd, valid)?
+        .Some(cwd.clone())
+    } else {
+        .None
+    }
     if instructions.contains("\0") { fail .Invalid }
     let seen_kinds = Set.new<viz.core.ConnectorKind>()
     for c in connectors {
@@ -121,7 +126,7 @@ fn State.decide_create_bot(
         target: resolved,
         title: resolved_title,
         parent: .None,
-        cwd: cwd.clone(),
+        cwd: resolved_cwd,
         kind: .Bot,
         instructions: instructions.clone(),
         connectors: sorted_connectors,

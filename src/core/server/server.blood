@@ -576,9 +576,9 @@ priv fn State.validate(
         }
         .CancelTask { thread, task } => {
             let .Some(target) = s.catalog.resolve_thread(thread) else { fail .UnknownThread }
-            let (kind, session_gen) = state.validate_cancel_task(target, task)?
+            let (task_id, kind, session_gen) = state.validate_cancel_task(target, task)?
             ValidatedEffect {
-                effect: .Some(.CancelTask { revision, target, task: task.clone(), kind, session_gen }),
+                effect: .Some(.CancelTask { revision, target, task: task_id, kind, session_gen }),
             }
         }
         .AddTimerOnce { thread, due_at, prompt } => {
@@ -792,9 +792,8 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
             }
             .MoveThread { revision, target, cwd } => {
                 s.snapshot.revision = revision
-                let stored_cwd = cwd ?? ""
                 for t in mut s.snapshot.catalog.threads {
-                    if t.target == target { t.cwd = stored_cwd.clone() }
+                    if t.target == target { t.cwd = cwd.clone() }
                 }
                 s.emit_thread_upsert(revision, target)
             }
@@ -966,11 +965,11 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
                     s.push_delta(.Revision(revision))
                 }
             }
-            .CancelTask { revision, target, task, session_gen, .. } => {
+            .CancelTask { revision, target, task, kind, session_gen } => {
                 s.snapshot.revision = revision
                 let task_deltas: Vec<viz.core.Delta> = []
                 for item in mut s.snapshot.tasks {
-                    if item.target == target && item.id == task && item.session_gen == session_gen {
+                    if item.target == target && item.kind == kind && item.id == task && item.session_gen == session_gen {
                         item.status = .Cancelling
                         item.cancellable = false
                         task_deltas.push(.Task(item.clone()))

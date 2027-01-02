@@ -569,3 +569,26 @@ impl cli.Value for MachineArg {
     }
     fn choices() -> Vec<str> { [] }
 }
+
+/// CLI `Value` adapter preserving a validated `viz.core.TaskSelector` (`ID`, `tool/ID`, or `terminal/ID`).
+@derive(Eq)
+pub struct TaskSelectorArg { pub inner: viz.core.TaskSelector }
+
+pub fn TaskSelectorArg.parse(text: str) -> TaskSelectorArg fails { cli.ValueError } {
+    let inner = viz.core.TaskSelector.parse(text.trim()) catch {
+        std.Malformed { .. } => fail cli.ValueError {
+            text: text.clone(),
+            expected: "a task selector: ID, tool/ID, or terminal/ID",
+            detail: "",
+        }
+    }
+    TaskSelectorArg { inner }
+}
+
+impl cli.Value for TaskSelectorArg {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        TaskSelectorArg.parse(last_text(move texts, "ID, tool/ID, or terminal/ID")?)?
+    }
+    fn choices() -> Vec<str> { [] }
+}

@@ -326,8 +326,8 @@ test "ControlFailed keeps ACP v2 Inserted/Idle task cancels and v1 steering aliv
         assert w2.cancelling_task.is_none() && w2.request.is_some()
         assert chunk_c == "part1 "
         assert evs_c.len() == 1
-        let .Task(t_c) = evs_c[0] else { assert false; return }
-        assert t_c.id.value == "tc-1" && t_c.kind == .Tool && t_c.status == .Running
+        let .TaskCancelResult { kind: k_c, id: id_c, succeeded: ok_c } = evs_c[0] else { assert false; return }
+        assert id_c.value == "tc-1" && k_c == .Tool && !ok_c
 
         w2.cancel_task(viz.core.TaskId.parse("term-1")?, .Terminal)?
         w2.frames.feed("{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32000,\"message\":\"refused\"}}\n")?
@@ -338,8 +338,8 @@ test "ControlFailed keeps ACP v2 Inserted/Idle task cancels and v1 steering aliv
         assert w2.cancelling_task.is_none() && w2.request.is_none()
         assert chunk_r == "part2"
         assert evs_r.len() == 2
-        let .Task(t_r) = evs_r[0] else { assert false; return }
-        assert t_r.id.value == "term-1" && t_r.kind == .Terminal && t_r.status == .Running
+        let .TaskCancelResult { kind: k_r, id: id_r, succeeded: ok_r } = evs_r[0] else { assert false; return }
+        assert id_r.value == "term-1" && k_r == .Terminal && !ok_r
         let .Progress(.Completed) = evs_r[1] else { assert false; return }
 
         // 2. ACP v2 .Idle background task cancel returning -32000 keeps worker alive and idle.
@@ -349,8 +349,8 @@ test "ControlFailed keeps ACP v2 Inserted/Idle task cancels and v1 steering aliv
         let (evs_idle, _, fail_idle) = Worker.drain_events(mut w2, .None, 0u64)
         assert fail_idle.is_empty() && w2.protocol.is_idle() && w2.cancelling_task.is_none()
         assert evs_idle.len() == 1
-        let .Task(t_bg) = evs_idle[0] else { assert false; return }
-        assert t_bg.id.value == "bg-tc" && t_bg.status == .Running
+        let .TaskCancelResult { kind: k_bg, id: id_bg, succeeded: ok_bg } = evs_idle[0] else { assert false; return }
+        assert id_bg.value == "bg-tc" && k_bg == .Tool && !ok_bg
 
         // 3. ACP v2 config sync side-RPC failure still fails the turn setup.
         w2.execute_config_action(.SetModel { config_id: "model", value: "missing-model" })?
