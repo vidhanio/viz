@@ -173,10 +173,14 @@ test "build_ssh_command accepts standard user SSH options and rejects NUL/contro
         assert((try t.build_command()) is .Err(.InvalidConfig(_)))
     }
 
-    for bad_bin in ["", "-viz", "viz;rm -rf /", "viz $(id)", "/bin/viz\nid"] {
+    for bad_bin in ["", "-viz", "viz;rm -rf /", "viz $(id)", "/bin/viz\nid", "~/viz;id", "~/viz $(id)", "~/viz bad"] {
         let t = SshTarget { host: SshHost.parse("box.local")?, remote_bin: bad_bin.clone() }
         assert((try t.build_command()) is .Err(.InvalidConfig(_)))
     }
+
+    let tilde = SshTarget { host: SshHost.parse("box.local")?, remote_bin: "~/.local/bin/viz" }
+    let tilde_cmd = tilde.build_command()?
+    assert(tilde_cmd.args.contains("~/.local/bin/viz"))
 
     for bad_arg in ["server\nrm", "stdio\rfoo", "arg\0nul"] {
         let t = SshTarget { host: SshHost.parse("box.local")?, remote_args: [bad_arg.clone()] }
@@ -396,5 +400,29 @@ test "H2: SshStream preserves captured stderr on mid-frame EOF and drains stderr
         let stall = SshStream.open_command(stall_cmd)?
         defer SshStream.close(move stall)
         assert((try stall.send_request(move stalled_req, 80_000_000u64)) == .Err(.TimedOut))
+    }
+}
+
+@tag("host")
+test "SshStream closes stdin gracefully before abort and drains stdout during large write backpressure" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.with_prefix("ssh-close-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let marker = std.path.join(dir.path(), "eof-marker")
+        let eof_cmd = std.sys.command("sh")
+        eof_cmd.args = ["-c", "cat >/dev/null; printf 'clean-eof' > '$marker'"]
+        let s = SshStream.open_command(eof_cmd)?
+        SshStream.close(move s)
+        assert(std.sys.Fs.exists(marker)?)
+        assert(std.sys.Fs.read_text(marker)? == "clean-eof")
+
+        let payload = Vec.filled(160 * 1024, 0x44u8)
+        let req = Request.PutBlob { bytes: payload, filename: "stdout-backpressure.bin", mime: .None }
+        let out_cmd = std.sys.command("sh")
+        out_cmd.args = ["-c", "dd if=/dev/zero bs=1024 count=128 2>/dev/null; cat >/dev/null"]
+        let out_s = SshStream.open_command(out_cmd)?
+        defer SshStream.close(move out_s)
+        out_s.send_request(move req, 5_000_000_000u64)?
+        assert(out_s.decoder.buffered_len() > 0u64)
     }
 }

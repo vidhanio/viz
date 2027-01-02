@@ -93,3 +93,25 @@ test "Response.into_blob_data verifies digest, size, and payload SHA-256 integri
     assert(tampered.len() == good_bytes.len())
     assert((try Response.BlobData { info: good_ref, bytes: tampered }.into_blob_data(good_digest)) is .Err(.Blob(.DigestMismatch)))
 }
+
+@tag("host")
+test "PeerLink resets protocol state on send_transport failure so retries fail OutOfOrder" {
+    provide { std.sys.Net.Live, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Poll.Live } {
+        let client = viz.core.client.Client.new(viz.core.SessionId { value: 1u64 }, viz.core.Machine { value: 1u64 })
+        let stall_cmd = std.sys.command("sh")
+        stall_cmd.args = ["-c", "sleep 5"]
+        let stream = SshStream.open_command(stall_cmd)?
+        let slot = Vec.new_linear<PeerTransport>()
+        slot.push_linear(.Ssh(SshPeer { stream: move stream, timeout_ns: 40_000_000u64 }))
+        let link = PeerLink { transport: slot, proto: ProtocolState { ready: true, waiting: .None } }
+        defer PeerLink.close(move link, mut client)
+
+        let big = Vec.filled(512 * 1024, 0x41u8)
+        let first = try link.request(.PutBlob { bytes: big, filename: "big.bin", mime: .None }, .Some(40_000_000u64))
+        assert(first == .Err(.TimedOut))
+        assert(!link.proto.ready && link.proto.waiting.is_none())
+
+        let retry = try link.request(.Next { wait_ms: 0u64 })
+        assert(retry == .Err(.OutOfOrder))
+    }
+}

@@ -145,6 +145,7 @@ fn FrameDecoder.read_socket(mut d: FrameDecoder, fd: std.os.Fd) -> Option<Messag
         }
         let count = try { std.sys.Net.recv_upto(fd, mut d.buf, needed)? } catch {
             std.sys.IoError { kind: .WouldBlock, .. } => return .None
+            std.sys.IoError { kind: .Other { code }, .. } if code == std.os.EINTR => continue
             std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
         }
         if count == 0u64 {
@@ -163,7 +164,10 @@ priv fn FrameDecoder.read_socket_raw(mut d: FrameDecoder, fd: std.os.Fd) -> Opti
         if needed == 0u64 {
             return d.pop_raw_frame()?
         }
-        let count = std.sys.Net.recv_upto(fd, mut d.buf, needed)?
+        let count = try { std.sys.Net.recv_upto(fd, mut d.buf, needed)? } catch {
+            std.sys.IoError { kind: .Other { code }, .. } if code == std.os.EINTR => continue
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+        }
         if count == 0u64 {
             if d.buf.is_empty() { return .None }
             fail .Truncated
@@ -202,21 +206,43 @@ pub fn serve_stdio(state_dir: str) needs { std.sys.Unix, std.sys.Net, std.sys.St
             }
             if in_dec.is_eof() { return }
             chunk.clear()
-            let got = std.sys.Stdio.read_in(mut chunk)?
+            let got = loop {
+                match (try std.sys.Stdio.read_in(mut chunk)) {
+                    .Ok(n) => break n
+                    .Err(std.sys.IoError { kind: .Other { code }, .. }) if code == std.os.EINTR => continue
+                    .Err(err) => fail err
+                }
+            }
             if got == 0u64 {
                 in_dec.mark_eof()
             } else {
                 in_dec.push_bytes(chunk.view_of())
             }
         }
-        let send_ok: Option<()> = try std.sys.Net.send(fd, frame.view_of())
-        if send_ok.is_none() {
-            fail .ConnectionLost("connection lost while forwarding stdio frame")
+        let tx = std.bytes.Bytes.new()
+        tx.push_bytes(frame.view_of())
+        let off: u64 = 0u64
+        while off < tx.len() {
+            let wrote = match (try std.sys.Net.send_from(fd, tx, off)) {
+                .Ok(n) => n
+                .Err(std.sys.IoError { kind: .Other { code }, .. }) if code == std.os.EINTR => continue
+                .Err(_) => fail .ConnectionLost("connection lost while forwarding stdio frame")
+            }
+            if wrote == 0u64 {
+                fail .ConnectionLost("connection lost while forwarding stdio frame")
+            }
+            off += wrote
         }
         let resp_opt: Option<Option<Vec<u8>>> = try resp_dec.read_socket_raw(fd)
         let .Some(.Some(resp_frame)) = resp_opt else {
             fail .ConnectionLost("connection lost while reading server response frame")
         }
-        std.sys.Stdio.write_out(resp_frame.view_of())?
+        loop {
+            match (try std.sys.Stdio.write_out(resp_frame.view_of())) {
+                .Ok(_) => break
+                .Err(std.sys.IoError { kind: .Other { code }, .. }) if code == std.os.EINTR => continue
+                .Err(err) => fail err
+            }
+        }
     }
 }

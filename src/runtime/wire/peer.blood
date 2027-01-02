@@ -377,13 +377,14 @@ priv fn PeerLink.recv_transport(
     res?
 }
 
-priv fn PeerLink.request(
+fn PeerLink.request(
     mut link: PeerLink,
     move req: Request,
     timeout_override_ns: Option<u64> = .None,
 ) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
     link.proto.expect_ready()?
     let expected = ExpectedReply.from_request(req)
+    errdefer link.proto.reset()
     link.send_transport(move req, timeout_override_ns)?
     link.proto.mark_waiting(move expected)
 }

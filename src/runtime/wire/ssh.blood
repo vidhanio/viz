@@ -128,7 +128,7 @@ priv fn validate_remote_bin(bin: str) fails { Error } {
     if bin.is_empty() || bin.byte(0) == '-' { fail .InvalidConfig("invalid SSH remote command") }
     for i in 0u64..bin.len() {
         let b = bin.byte(i)
-        if !(std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '/' || b == '+' || b == '-') {
+        if !(std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '/' || b == '+' || b == '-' || b == '~') {
             fail .InvalidConfig("invalid SSH remote command")
         }
     }
@@ -260,8 +260,35 @@ priv fn SshStream.finish_eof(mut s: SshStream) -> Message fails { Error } {
     }
 }
 
+priv fn SshStream.drain_stdout(mut s: SshStream) -> bool fails { Error } {
+    if s.decoder.is_eof() { return false }
+    let progressed = false
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        let count = try { s.child.read_stdout_within(mut chunk, 0)? } catch {
+            std.sys.IoError { kind: .TimedOut | .WouldBlock, .. } => return progressed
+            std.sys.IoError { kind: .BrokenPipe, .. } => {
+                s.decoder.mark_eof()
+                return progressed
+            }
+            err => {
+                s.drain_stderr()
+                fail error_from_io(err)
+            }
+        }
+        if count == 0u64 {
+            s.decoder.mark_eof()
+            return progressed
+        }
+        s.decoder.push_bytes(chunk.view_of())
+        progressed = true
+    }
+}
+
 priv fn SshStream.wait_write_backpressure(mut s: SshStream, wait_ns: u64) fails { Error } {
     if !s.stderr_eof {
+        if s.drain_stdout()? { return }
         let chunk = std.bytes.Bytes.new()
         let count = try { s.child.read_stderr_within(mut chunk, wait_ns)? } catch {
             std.sys.IoError { kind: .TimedOut | .WouldBlock, .. } => return
@@ -297,7 +324,7 @@ priv fn SshStream.wait_write_backpressure(mut s: SshStream, wait_ns: u64) fails 
         }
         return
     }
-    match (try s.child.try_wait()) {
+    match (try s.child.wait_within(wait_ns)) {
         .Ok(.Some(_)) => fail s.fail_closed()
         .Ok(.None) => {}
         .Err(err) => fail error_from_io(err)
@@ -419,5 +446,9 @@ pub fn SshStream.receive_response(
 
 pub fn SshStream.close(move s: SshStream) needs { std.sys.Process } {
     let SshStream { child, .. } = move s
+    child.close_stdin()
+    let _ = child.wait_within(std.time.millis(200).ns.to_u64()) catch {
+        std.sys.IoError { .. } => .None
+    }
     child.abort()
 }

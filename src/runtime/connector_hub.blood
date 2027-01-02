@@ -19,6 +19,10 @@ pub fn ConnectorHub.has_pending_rpc_for_peer(h: ConnectorHub, peer: viz.runtime.
     h.discord.has_pending_rpc_for_peer(peer)
 }
 
+pub fn ConnectorHub.pending_rpc_peers(h: ConnectorHub) -> Vec<viz.runtime.wire.PeerId> {
+    h.discord.pending_rpc_peers()
+}
+
 pub fn ConnectorHub.next_deadline_ns(h: ConnectorHub, now_ns: u64) -> Option<u64> {
     h.discord.next_deadline_ns(now_ns)
 }
