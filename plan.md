@@ -124,14 +124,14 @@ Enforced by Blood manifests, `blood check --frozen`, and `tools/guard.blood` (ze
 
 Every wave finishes with `just gate` (0 lint findings, 0 guard violations), `just test-scrub`, and `nix build .#default --no-link && nix flake check`:
 
-- [ ] **Wave R1 · `pkg/acp` Concurrent Request Map:**
+- [x] **Wave R1 · `pkg/acp` Concurrent Request Map:**
   Replace `primary + side: Option<Pending>` in `pkg/acp/client.blood` with `in_flight: Map<RequestId, PendingCall>`. Simplify `WorkerSession` (delete `SideOp` collision juggling, `should_defer_dispatch`, and side-wedge `evict_after_turn`). Verify all ACP v1/v2 & worker tests green.
-- [ ] **Wave R2 · SQLite-as-Single-Source-of-Truth (`3b`):**
-  Move server decision/mutation handlers onto direct `sql.tx_write` transactions in `src/runtime/db/` (reusing our `STRICT` SQLite schema, returning `(Reply, Vec<Event>)` directly from each transaction). Delete `PlanEffect`, mirrored durable `State` fields, and `src/runtime/hydrate.blood` (**~-2,500 LOC**). Keep `src/core/model` & `src/core/client` strictly `caps: []` and shrink `Snapshot` (no unbounded terminal tasks/notices; clean incremental `Client` API ready for TUI). Update `AGENTS.md` rule #6/#7 to match.
+- [x] **Wave R2 · SQLite-as-Single-Source-of-Truth (`3b`):**
+  Move server decision/mutation handlers onto direct `sql.tx_write` transactions in `src/runtime/db/` (reusing our `STRICT` SQLite schema, returning `(Reply, Vec<Event>)` directly from each transaction). Delete `PlanEffect`, mirrored durable `State` fields, and `src/runtime/hydrate.blood` (**-5,691 net LOC**, `prod: 29,016 LOC`). Keep `src/core/model` & `src/core/client` strictly `caps: []` and keep `sim_tests.blood` driving real `sql.sqlite.Memory`. Update `AGENTS.md` rule #6/#7 to match.
 - [ ] **Wave R3 · Blood `http` + `SseHub` + `WorkerLane` Transport (`2b` + `1b`):**
   Replace `src/runtime/wire/{codec,socket,peer,ssh,transport}.blood` (**-2,105 LOC**) and the custom epoll loop in `serve.blood` with `http.BoundServer.bind_unix` + `.run_unix_on_signals`, `http.Exchange`, `http.SseHub.Memory`, `http.Ticker`, and `http.WorkerLane`. Implement unified HTTP+SSE client (`HttpStream.open_fd` for local Unix socket & SSH `-L` forward; `HttpStream.open` for direct Tailscale/LAN URL). Rewrite `discord_runtime.blood` REST execution onto structured `std.tasks` / `http.WorkerLane` (deleting the 1,407-LOC manual `RpcOp` poll machine and single blocking `live_rest_worker`).
 - [ ] **Wave R4 · CLI Single-AST Collapse (`4`):**
-  Collapse `src/cli/{types,args,parse}.blood` to dispatch directly off `@derive(cli.Command)`, replace 24 copy-pasted `impl cli.Value` structs with shared refined/generic helpers, and wire CLI directly onto the HTTP+SSE client (**~-900 LOC**).
+  *(R4a merged: single-AST `Action` dispatch + direct `cli.Value` on domain types, `args.blood` deleted; R4b wires CLI onto HTTP+SSE client in Wave R3.)*
 - [ ] **Wave R5 · TigerBeetle-Style VOPR Hammer + Aggressive Test Diet (`5`):**
   Build `tools/lab/vopr_tests.blood` hammering real SQLite (`sql.sqlite.Memory` + `SimDisk` crash/restart cuts) + real `http.TestServer` + `SseHub.MemoryWithKey` + live/flaky `Client` + `WorkerSession` + `acp.Client` + `WarmPool` under `verify.simulate_with` + `rt.assert_all()`. Add real-process `SIGKILL` recovery E2E (`tools/lab/host_acceptance_tests.blood`). Aggressively prune narrow island unit tests strictly subsumed by VOPR.
 - [ ] **Wave R6 · Unbiased Cold-Read Verification & Pause Before TUI:**

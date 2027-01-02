@@ -677,6 +677,7 @@ pub fn Store.submit(
         .Noop => {}
         .RetainCatalog(catalog) => {
             s.ephemeral.retain_catalog(catalog)
+            s.crons.clear()
         }
         .ClearActiveSelection(targets) => {
             for target in targets {
