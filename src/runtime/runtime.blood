@@ -469,20 +469,24 @@ fn Runtime.cleanup_blobs(
     now: viz.core.Timestamp,
 ) -> viz.runtime.wire.Response needs { sql.Db, std.sys.Fs } fails { Error } {
     let referenced = r.store.state.referenced_blobs()
-    let .Ok((removed_digests, retained)) = try delete_eligible_unreferenced_blobs(referenced, retention_ns, now) else { fail .Storage }
-    let unlinked: u64 = 0u64
+    let .Ok((eligible, _)) = try list_eligible_unreferenced_blobs(referenced, retention_ns, now) else { fail .Storage }
+    let unlinked_digests: Vec<viz.core.BlobDigest> = []
     let had_io_error = false
-    for digest in removed_digests {
+    for digest in move eligible {
         let path = r.blobs.blob_path(digest)
-        // Continue on error so one unreadable/locked file does not abort GC for the rest.
+        // Continue on error so one unreadable/locked file does not abort GC for the rest,
+        // and retain SQLite metadata for any digest whose unlink failed so the next GC retries it.
         match (try std.sys.Fs.remove(path)) {
-            .Ok(_) | .Err(std.sys.IoError { kind: .NotFound, .. }) => unlinked += 1u64
+            .Ok(_) | .Err(std.sys.IoError { kind: .NotFound, .. }) => unlinked_digests.push(move digest)
             .Err(_) => had_io_error = true
         }
     }
+    if (try delete_blob_metadata_rows(unlinked_digests.view_of())).is_err() { fail .Storage }
+    let .Ok(known) = try load_all_blob_digests() else { fail .Storage }
+    let orphans_swept = r.blobs.sweep_orphan_files(known)
     let _ = r.blobs.sweep_temp_files()
     if had_io_error { return .Refused(.Io) }
-    .BlobsCleaned { removed: unlinked, retained }
+    .BlobsCleaned { removed: unlinked_digests.len() + orphans_swept, retained: known.len() }
 }
 
 priv fn Runtime.poll_next_response(r: Runtime, since: viz.core.SyncSeq) -> viz.runtime.wire.Response {

@@ -250,19 +250,6 @@ priv fn load_all_blob_digests() -> Set<viz.core.BlobDigest> needs { sql.Db } fai
     known
 }
 
-// Deletes eligible unreferenced rows from SQLite `blobs` inside a single write
-// transaction, returning `(deleted_digests, remaining_count)`.
-priv fn delete_eligible_unreferenced_blobs(
-    in_mem_refs: Set<viz.core.BlobDigest>,
-    retention_ns: u64,
-    now: viz.core.Timestamp,
-) -> (Vec<viz.core.BlobDigest>, u64) needs { sql.Db } fails { sql.Error } {
-    let (eligible, _) = list_eligible_unreferenced_blobs(in_mem_refs, retention_ns, now)?
-    delete_blob_metadata_rows(eligible.view_of())?
-    let retained = sql"SELECT COUNT(*) FROM blobs".scalar<u64>()?
-    (eligible, retained)
-}
-
 @derive(Copy, Eq)
 enum AttachmentOwner {
     Entry(u64)

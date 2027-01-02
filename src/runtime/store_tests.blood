@@ -1030,12 +1030,13 @@ test "receipt_items persist TakeBack and Stop payloads + attachments across rest
 
         // GC with 0 retention collects d1 (only referenced by receipt_item_attachments, no active turn/queue/entry)
         // while retaining d2 (still referenced by the halted queue item)!
-        let (deleted_after, retained_after) = delete_eligible_unreferenced_blobs(
+        let (deleted_after, retained_after) = list_eligible_unreferenced_blobs(
             reopened.state.referenced_blobs(),
             0u64,
             viz.core.Timestamp { value: 200 },
         )?
-        assert(deleted_after == [d1] && retained_after == 1u64)
+        delete_blob_metadata_rows(deleted_after.view_of())?
+        assert(deleted_after == [d1] && retained_after == 1u64 && load_all_blob_digests()?.len() == 1u64)
     }
 }
 

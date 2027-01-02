@@ -384,3 +384,17 @@ test "ControlFailed keeps ACP v2 Inserted/Idle task cancels and v1 steering aliv
         let .Progress(.Completed) = evs_s2[1] else { assert false; return }
     }
 }
+
+test "encode_form_fields_json emits native JSON numbers, booleans, and strings" {
+    let encoded = encode_form_fields_json([
+        ("count", .Int(3i64)),
+        ("ratio", .Float(1.5)),
+        ("enabled", .Bool(true)),
+        ("note", .Str("hi \"there\"")),
+    ])
+    let c = std.json.Cursor.new(encoded)
+    assert c.field("count")?.as_i64()? == 3i64
+    assert c.field("ratio")?.as_f64()? == 1.5
+    assert c.field("enabled")?.as_bool()? == true
+    assert c.field("note")?.as_str()? == "hi \"there\""
+}

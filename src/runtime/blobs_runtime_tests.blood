@@ -512,3 +512,60 @@ test "P1-9: sweep_orphan_files removes digest files absent from SQLite metadata"
         assert(std.sys.Fs.exists(stray)?)
     }
 }
+
+priv layer FailRemoveFs(blocked: str): std.sys.Fs needs { std.sys.Fs } {
+    fn remove(path: str) fails { std.sys.IoError } {
+        if path == blocked {
+            fail std.sys.IoError { path: path.clone(), kind: .Other { code: std.os.EIO } }
+        }
+        std.sys.Fs.remove(path)?
+    }
+    ..
+}
+
+@tag("host")
+test "P1-9: blob cleanup retains metadata on failed unlink and recovers on retry" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live } {
+        let dir = std.r#test.TempDir.with_prefix("viz-blob-gc-retry-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db_path = dir.join("viz.db")?
+        let sock_path = dir.join("s")?
+        let blob_dir = dir.join("blobs")?
+
+        let lock = StoreLock.acquire(db_path)?
+        defer StoreLock.release(move lock)
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            let r = Runtime.open(lock, sock_path, viz.core.Machine { value: 34 }, viz.core.AgentCatalog {}, .Some(blob_dir))?
+            defer { let _ = try Runtime.close(move r) }
+
+            let .BlobStored(stuck_ref) = r.put_blob(std.bytes.of_str("stuck blob"), "stuck.txt", .None, rt_blob_ts(10))? else {
+                assert(false)
+                return
+            }
+            let .BlobStored(ok_ref) = r.put_blob(std.bytes.of_str("ok blob"), "ok.txt", .None, rt_blob_ts(10))? else {
+                assert(false)
+                return
+            }
+            let stuck_path = r.blobs.blob_path(stuck_ref.digest)
+
+            // First GC: `stuck_path` fails unlink with EIO; `ok_ref` unlinks and deletes metadata,
+            // while `stuck_ref` keeps its SQLite row so retry can recover it!
+            provide { FailRemoveFs(stuck_path) } {
+                assert(r.cleanup_blobs(0u64, rt_blob_ts(20))? == .Refused(.Io))
+            }
+            assert(std.sys.Fs.exists(stuck_path)?)
+            assert(!(std.sys.Fs.exists(r.blobs.blob_path(ok_ref.digest))?))
+            assert(load_blob_metadata(stuck_ref.digest)?.is_some())
+            assert(load_blob_metadata(ok_ref.digest)?.is_none())
+
+            // Second GC after transient FS error clears: unlinks `stuck_path` and cleans metadata!
+            let .BlobsCleaned { removed, retained } = r.cleanup_blobs(0u64, rt_blob_ts(30))? else {
+                assert(false)
+                return
+            }
+            assert(removed == 1u64 && retained == 0u64)
+            assert(!(std.sys.Fs.exists(stuck_path)?))
+            assert(load_blob_metadata(stuck_ref.digest)?.is_none())
+        }
+    }
+}
