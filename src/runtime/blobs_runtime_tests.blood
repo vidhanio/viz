@@ -23,7 +23,6 @@ test "end-to-end blob store, source deletion, SQLite v6 refs, GC, and restart su
         defer std.r#test.TempDir.close(move dir)?
 
         let db_path = dir.join("viz.db")?
-        let sock_path = dir.join("viz.sock")?
         let blob_dir = dir.join("blobs")?
         let src_png_path = dir.join("diagram.png")?
 
@@ -47,12 +46,11 @@ test "end-to-end blob store, source deletion, SQLite v6 refs, GC, and restart su
             let lock = StoreLock.acquire(db_path)?
             defer StoreLock.release(move lock)
             provide { sql.sqlite.Open(db_path, .{}) } {
-                let r = Runtime.open(lock, sock_path, machine, viz.core.AgentCatalog {}, .Some(blob_dir.clone()))?
-                defer { let _ = try Runtime.close(move r) }
+                let r = Runtime.open(lock, dir.path(), machine, viz.core.AgentCatalog {}, .Some(blob_dir.clone()))?
 
                 // 1. Read real PNG from disk and ingest via PutBlob handler.
                 let raw_from_disk = std.sys.Fs.read(src_png_path)?
-                let .BlobStored(png_ref) = r.put_blob(
+                let .Ok(png_ref) = r.put_blob(
                     raw_from_disk.view_of(), "diagram.png", .None, rt_blob_ts(10),
                 )? else {
                     assert(false)
@@ -68,7 +66,7 @@ test "end-to-end blob store, source deletion, SQLite v6 refs, GC, and restart su
                 std.sys.Fs.remove(src_png_path)?
                 assert(!(std.sys.Fs.exists(src_png_path)?))
 
-                let .BlobData { info: got_info, bytes: got_bytes } = r.get_blob(
+                let .Ok((got_info, got_bytes)) = r.get_blob(
                     png_ref.digest,
                 )? else {
                     assert(false)
@@ -79,10 +77,10 @@ test "end-to-end blob store, source deletion, SQLite v6 refs, GC, and restart su
 
                 // 3. Reject empty PutBlob inputs cleanly with Refused.
                 let empty: Vec<u8> = []
-                assert(r.put_blob(empty.view_of(), "empty.txt", .None, rt_blob_ts(12))? == .Refused(.EmptyInput))
+                assert(r.put_blob(empty.view_of(), "empty.txt", .None, rt_blob_ts(12))? == .Err(.EmptyInput))
 
                 // 4. Upload a text doc (to be referenced) and an unreferenced old PNG (to be GC'd).
-                let .BlobStored(doc_ref) = r.put_blob(
+                let .Ok(doc_ref) = r.put_blob(
                     doc_bytes.view_of(), "build.txt", .None, rt_blob_ts(10),
                 )? else {
                     assert(false)
@@ -90,7 +88,7 @@ test "end-to-end blob store, source deletion, SQLite v6 refs, GC, and restart su
                 }
                 doc_ref_opt = .Some(doc_ref.clone())
 
-                let .BlobStored(unref_ref) = r.put_blob(
+                let .Ok(unref_ref) = r.put_blob(
                     old_unref_bytes.view_of(), "orphan.png", .None, rt_blob_ts(10),
                 )? else {
                     assert(false)
@@ -180,7 +178,7 @@ test "end-to-end blob store, source deletion, SQLite v6 refs, GC, and restart su
                 // 6. Run CleanupBlobs at t=100s with retention=60s:
                 // - unref_ref (created t=10s, unreferenced) MUST be removed from disk and SQLite!
                 // - png_ref & doc_ref (created t=10s, referenced by turn/entry/recovered) MUST survive!
-                let .BlobsCleaned { removed, retained } = r.cleanup_blobs(
+                let .Ok((removed, retained)) = r.cleanup_blobs(
                     60u64 * 1_000_000_000u64, rt_blob_ts(100),
                 )? else {
                     assert(false)
@@ -189,7 +187,7 @@ test "end-to-end blob store, source deletion, SQLite v6 refs, GC, and restart su
                 assert(removed == 1)
                 assert(retained == 2)
                 assert(sql"SELECT COUNT(*) FROM blobs".scalar<u64>()? == 2)
-                assert(r.get_blob(unref_ref.digest)? == .Refused(.NotFound))
+                assert(r.get_blob(unref_ref.digest)? == .Err(.NotFound))
                 assert(!(std.sys.Fs.exists(r.blobs.blob_path(unref_ref.digest))?))
             }
         }
@@ -206,8 +204,7 @@ test "end-to-end blob store, source deletion, SQLite v6 refs, GC, and restart su
             let lock = StoreLock.acquire(db_path)?
             defer StoreLock.release(move lock)
             provide { sql.sqlite.Open(db_path, .{}) } {
-                let r = Runtime.open(lock, sock_path, machine, viz.core.AgentCatalog {}, .Some(blob_dir.clone()))?
-                defer { let _ = try Runtime.close(move r) }
+                let r = Runtime.open(lock, dir.path(), machine, viz.core.AgentCatalog {}, .Some(blob_dir.clone()))?
 
                 // Hydrated snapshot retains ordered turn and queued attachments.
                 let snap = r.store.snapshot()?
@@ -222,13 +219,13 @@ test "end-to-end blob store, source deletion, SQLite v6 refs, GC, and restart su
                 assert(snap.queue[0].attachments[1].blob == png_ref)
 
                 // Referenced blobs fetch back exact bytes after restart; GC'd blob stays gone.
-                let .BlobData { info: info_after, bytes: bytes_after } = r.get_blob(png_ref.digest)? else {
+                let .Ok((info_after, bytes_after)) = r.get_blob(png_ref.digest)? else {
                     assert(false)
                     return
                 }
                 assert(info_after == png_ref)
                 assert(bytes_after == png_bytes)
-                assert(r.get_blob(unref_digest)? == .Refused(.NotFound))
+                assert(r.get_blob(unref_digest)? == .Err(.NotFound))
 
                 // Replaying original SendAttached receipt after restart returns identical Reply idempotently.
                 let replayed = rt_blob_submit(mut r.store, send_cmd, rt_blob_ts(203))?
@@ -321,7 +318,6 @@ test "unique queue-only blobs across EditQueue replacement/clear, Promote, Dispa
         defer std.r#test.TempDir.close(move dir)?
 
         let db_path = dir.join("viz.db")?
-        let sock_path = dir.join("viz.sock")?
         let blob_dir = dir.join("blobs")?
         let machine = viz.core.Machine { value: 29 }
         let target = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
@@ -338,13 +334,12 @@ test "unique queue-only blobs across EditQueue replacement/clear, Promote, Dispa
             let lock = StoreLock.acquire(db_path)?
             defer StoreLock.release(move lock)
             provide { sql.sqlite.Open(db_path, .{}) } {
-                let r = Runtime.open(lock, sock_path, machine, viz.core.AgentCatalog {}, .Some(blob_dir.clone()))?
-                defer { let _ = try Runtime.close(move r) }
+                let r = Runtime.open(lock, dir.path(), machine, viz.core.AgentCatalog {}, .Some(blob_dir.clone()))?
 
-                let .BlobStored(b_rep) = r.put_blob(std.bytes.of_str("replaced-blob"), "rep.txt", .Some("text/plain"), rt_blob_ts(1))? else { assert(false); return }
-                let .BlobStored(b_clr) = r.put_blob(std.bytes.of_str("cleared-blob"), "clr.txt", .Some("text/plain"), rt_blob_ts(2))? else { assert(false); return }
-                let .BlobStored(b_pro) = r.put_blob(std.bytes.of_str("promoted-blob"), "pro.txt", .Some("text/plain"), rt_blob_ts(3))? else { assert(false); return }
-                let .BlobStored(b_dsp) = r.put_blob(std.bytes.of_str("dispatched-blob"), "dsp.txt", .Some("text/plain"), rt_blob_ts(4))? else { assert(false); return }
+                let .Ok(b_rep) = r.put_blob(std.bytes.of_str("replaced-blob"), "rep.txt", .Some("text/plain"), rt_blob_ts(1))? else { assert(false); return }
+                let .Ok(b_clr) = r.put_blob(std.bytes.of_str("cleared-blob"), "clr.txt", .Some("text/plain"), rt_blob_ts(2))? else { assert(false); return }
+                let .Ok(b_pro) = r.put_blob(std.bytes.of_str("promoted-blob"), "pro.txt", .Some("text/plain"), rt_blob_ts(3))? else { assert(false); return }
+                let .Ok(b_dsp) = r.put_blob(std.bytes.of_str("dispatched-blob"), "dsp.txt", .Some("text/plain"), rt_blob_ts(4))? else { assert(false); return }
                 b_replaced_opt = .Some(b_rep.clone())
                 b_cleared_opt = .Some(b_clr.clone())
                 b_promoted_opt = .Some(b_pro.clone())
@@ -416,15 +411,15 @@ test "unique queue-only blobs across EditQueue replacement/clear, Promote, Dispa
                 // GC with 0 retention: b_rep (replaced), b_clr (cleared), and b_pro (taken back;
                 // receipt_item_attachments does not pin unreferenced blobs) MUST be collected;
                 // b_dsp (dispatched turn + entry) MUST be retained!
-                let .BlobsCleaned { removed, retained } = r.cleanup_blobs(0u64, rt_blob_ts(50))? else {
+                let .Ok((removed, retained)) = r.cleanup_blobs(0u64, rt_blob_ts(50))? else {
                     assert(false)
                     return
                 }
                 assert(removed == 3u64 && retained == 1u64)
-                assert(r.get_blob(b_rep.digest)? == .Refused(.NotFound))
-                assert(r.get_blob(b_clr.digest)? == .Refused(.NotFound))
-                assert(r.get_blob(b_pro.digest)? == .Refused(.NotFound))
-                assert(r.get_blob(b_dsp.digest)? is .BlobData { .. })
+                assert(r.get_blob(b_rep.digest)? == .Err(.NotFound))
+                assert(r.get_blob(b_clr.digest)? == .Err(.NotFound))
+                assert(r.get_blob(b_pro.digest)? == .Err(.NotFound))
+                assert(r.get_blob(b_dsp.digest)? is .Ok(_))
             }
         }
 
@@ -441,11 +436,10 @@ test "unique queue-only blobs across EditQueue replacement/clear, Promote, Dispa
             let lock = StoreLock.acquire(db_path)?
             defer StoreLock.release(move lock)
             provide { sql.sqlite.Open(db_path, .{}) } {
-                let r = Runtime.open(lock, sock_path, machine, viz.core.AgentCatalog {}, .Some(blob_dir.clone()))?
-                defer { let _ = try Runtime.close(move r) }
+                let r = Runtime.open(lock, dir.path(), machine, viz.core.AgentCatalog {}, .Some(blob_dir.clone()))?
                 // Re-uploading the exact same bytes of GC'd b_pro under a different filename & mime
                 // MUST NOT mutate the already-committed TakeBack receipt!
-                let .BlobStored(reup) = r.put_blob(
+                let .Ok(reup) = r.put_blob(
                     std.bytes.of_str("promoted-blob"),
                     "renamed-after-gc.bin",
                     .Some("application/octet-stream"),
@@ -464,14 +458,14 @@ test "unique queue-only blobs across EditQueue replacement/clear, Promote, Dispa
                 assert(replayed.taken[0].attachments[0].blob.mime == "text/plain")
                 assert(r.store.snapshot()?.turns.any({ t => t.prompt == "q3" && t.attachments.len() == 1 && t.attachments[0].blob == b_dsp }))
                 // GC collects the newly re-uploaded unreferenced blob while keeping b_dsp.
-                let .BlobsCleaned { removed, retained } = r.cleanup_blobs(0u64, rt_blob_ts(100))? else {
+                let .Ok((removed, retained)) = r.cleanup_blobs(0u64, rt_blob_ts(100))? else {
                     assert(false)
                     return
                 }
                 assert(removed == 1u64 && retained == 1u64)
-                assert(r.get_blob(b_rep.digest)? == .Refused(.NotFound))
-                assert(r.get_blob(b_clr.digest)? == .Refused(.NotFound))
-                assert(r.get_blob(b_pro.digest)? == .Refused(.NotFound))
+                assert(r.get_blob(b_rep.digest)? == .Err(.NotFound))
+                assert(r.get_blob(b_clr.digest)? == .Err(.NotFound))
+                assert(r.get_blob(b_pro.digest)? == .Err(.NotFound))
                 // Replaying TakeBack AGAIN after the second GC STILL returns the exact immutable attachments!
                 let replayed2 = rt_blob_submit(mut r.store, take_cmd, rt_blob_ts(101))?
                 assert(same_durable_reply(replayed2, take_reply))
@@ -526,29 +520,27 @@ test "P1-9: blob cleanup deletes SQLite metadata first and sweeps failed-unlink 
         let dir = std.r#test.TempDir.with_prefix("viz-blob-gc-retry-")?
         defer std.r#test.TempDir.close(move dir)?
         let db_path = dir.join("viz.db")?
-        let sock_path = dir.join("s")?
         let blob_dir = dir.join("blobs")?
 
         let lock = StoreLock.acquire(db_path)?
         defer StoreLock.release(move lock)
         provide { sql.sqlite.Open(db_path, .{}) } {
-            let r = Runtime.open(lock, sock_path, viz.core.Machine { value: 34 }, viz.core.AgentCatalog {}, .Some(blob_dir))?
-            defer { let _ = try Runtime.close(move r) }
+            let r = Runtime.open(lock, dir.path(), viz.core.Machine { value: 34 }, viz.core.AgentCatalog {}, .Some(blob_dir))?
 
-            let .BlobStored(stuck_ref) = r.put_blob(std.bytes.of_str("stuck blob"), "stuck.txt", .None, rt_blob_ts(10))? else {
+            let .Ok(stuck_ref) = r.put_blob(std.bytes.of_str("stuck blob"), "stuck.txt", .None, rt_blob_ts(10))? else {
                 assert(false)
                 return
             }
-            let .BlobStored(ok_ref) = r.put_blob(std.bytes.of_str("ok blob"), "ok.txt", .None, rt_blob_ts(10))? else {
+            let .Ok(ok_ref) = r.put_blob(std.bytes.of_str("ok blob"), "ok.txt", .None, rt_blob_ts(10))? else {
                 assert(false)
                 return
             }
             let stuck_path = r.blobs.blob_path(stuck_ref.digest)
 
             // First GC: SQLite rows are deleted FIRST (no dangling DB row), `ok_ref` unlinks,
-            // and `stuck_path` fails unlink with EIO returning `.Refused(.Io)` while file stays on disk.
+            // and `stuck_path` fails unlink with EIO returning `.Err(.Io)` while file stays on disk.
             provide { FailRemoveFs(stuck_path) } {
-                assert(r.cleanup_blobs(0u64, rt_blob_ts(20))? == .Refused(.Io))
+                assert(r.cleanup_blobs(0u64, rt_blob_ts(20))? == .Err(.Io))
             }
             assert(std.sys.Fs.exists(stuck_path)?)
             assert(!(std.sys.Fs.exists(r.blobs.blob_path(ok_ref.digest))?))
@@ -556,7 +548,7 @@ test "P1-9: blob cleanup deletes SQLite metadata first and sweeps failed-unlink 
             assert(load_blob_metadata(ok_ref.digest)?.is_none())
 
             // Second GC after transient FS error clears: sweeps orphan `stuck_path` via sweep_orphan_files!
-            let .BlobsCleaned { removed, retained } = r.cleanup_blobs(0u64, rt_blob_ts(30))? else {
+            let .Ok((removed, retained)) = r.cleanup_blobs(0u64, rt_blob_ts(30))? else {
                 assert(false)
                 return
             }
@@ -574,7 +566,6 @@ test "identical bytes preserve per-occurrence filename and MIME across show, que
         defer std.r#test.TempDir.close(move dir)?
 
         let db_path = dir.join("viz.db")?
-        let sock_path = dir.join("viz.sock")?
         let blob_dir = dir.join("blobs")?
         let machine = viz.core.Machine { value: 42 }
         let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
@@ -585,10 +576,9 @@ test "identical bytes preserve per-occurrence filename and MIME across show, que
             let lock = StoreLock.acquire(db_path)?
             defer StoreLock.release(move lock)
             provide { sql.sqlite.Open(db_path, .{}) } {
-                let r = Runtime.open(lock, sock_path, machine, viz.core.AgentCatalog {}, .Some(blob_dir.clone()))?
-                defer { let _ = try Runtime.close(move r) }
+                let r = Runtime.open(lock, dir.path(), machine, viz.core.AgentCatalog {}, .Some(blob_dir.clone()))?
 
-                let .BlobStored(stored) = r.put_blob(shared_bytes.view_of(), "before.txt", .Some("text/plain"), rt_blob_ts(1))? else {
+                let .Ok(stored) = r.put_blob(shared_bytes.view_of(), "before.txt", .Some("text/plain"), rt_blob_ts(1))? else {
                     assert(false)
                     return
                 }
@@ -596,7 +586,7 @@ test "identical bytes preserve per-occurrence filename and MIME across show, que
                 assert(stored.filename == "before.txt" && stored.mime == "text/plain")
 
                 // Deduplicated content keeps one blob row on disk and in SQLite.
-                let .BlobStored(second_put) = r.put_blob(shared_bytes.view_of(), "after.md", .Some("text/markdown"), rt_blob_ts(2))? else {
+                let .Ok(second_put) = r.put_blob(shared_bytes.view_of(), "after.md", .Some("text/markdown"), rt_blob_ts(2))? else {
                     assert(false)
                     return
                 }
@@ -653,8 +643,7 @@ test "identical bytes preserve per-occurrence filename and MIME across show, que
             let lock = StoreLock.acquire(db_path)?
             defer StoreLock.release(move lock)
             provide { sql.sqlite.Open(db_path, .{}) } {
-                let r = Runtime.open(lock, sock_path, machine, viz.core.AgentCatalog {}, .Some(blob_dir))?
-                defer { let _ = try Runtime.close(move r) }
+                let r = Runtime.open(lock, dir.path(), machine, viz.core.AgentCatalog {}, .Some(blob_dir))?
 
                 let snap = r.store.snapshot()?
                 assert(snap.turns[0].attachments[0].blob.filename == "before.txt")

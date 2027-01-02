@@ -46,9 +46,9 @@ priv fn create_timer(
     thread: viz.core.Thread,
     move intent: viz.core.Intent,
     json: bool,
-    mut link: viz.runtime.wire.PeerLink,
+    mut link: viz.runtime.HttpClient,
     mut c: viz.core.client.Client,
-) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { viz.runtime.wire.Failure, std.sys.IoError } {
+) needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { viz.runtime.ClientFailure, std.sys.IoError } {
     let cmd = c.issue(move intent)
     link.perform(mut c, cmd)?
     let .Some(resolved) = c.take_outcome(cmd.id) else { fail .Transport(.Closed("")) }
@@ -64,9 +64,9 @@ priv fn create_timer(
 fn timer_command(
     action: TimerAction,
     json: bool,
-    mut link: viz.runtime.wire.PeerLink,
+    mut link: viz.runtime.HttpClient,
     mut c: viz.core.client.Client,
-) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
+) needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
     match action {
         .Add { when, thread, prompt } => {
             let t = c.locate(thread.as_key())?

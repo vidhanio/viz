@@ -129,14 +129,8 @@ test "sealed label newtypes reject empty, untrimmed, and control bytes across pa
     let json = std.json.encode(sel)
     assert(std.json.decode<AgentSelection>(json)? == sel)
 
-    let buf_vec: Vec<u8> = []
     let tid = TaskId.parse("task-1")?
-    bind.Pack.pack(tid.clone(), mut buf_vec.items)
-    let r = bind.reader(buf_vec.view_of())?
-    assert(bind.Pack.unpack<TaskId>(buf_vec.view_of(), mut r)? == tid)
-
-    let bad_vec: Vec<u8> = []
-    bind.Pack.pack("  ", mut bad_vec.items)
-    let bad_r = bind.reader(bad_vec.view_of())?
-    assert((try bind.Pack.unpack<TaskId>(bad_vec.view_of(), mut bad_r)).is_err())
+    let tid_json = std.json.encode(tid.clone())
+    assert(std.json.decode<TaskId>(tid_json)? == tid)
+    assert((try std.json.decode<TaskId>("\"  \"")).is_err())
 }

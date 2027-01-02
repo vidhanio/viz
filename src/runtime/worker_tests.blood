@@ -118,7 +118,7 @@ test "merge_worker_env enforces safe baseline allowlist, injects owning server r
 }
 
 test "StderrTail preserves split UTF-8 codepoints and retains last 512 bytes" {
-    let tail = viz.runtime.wire.StderrTail.new(WORKER_STDERR_TAIL_BYTES)
+    let tail = StderrTail.new(WORKER_STDERR_TAIL_BYTES)
     let banner = ""
     for _ in 0..600 { banner.push("A") }
     tail.push(banner)
@@ -129,7 +129,7 @@ test "StderrTail preserves split UTF-8 codepoints and retains last 512 bytes" {
     assert out2.ends_with("FATAL: crash at end")
 
     // Split 4-byte UTF-8 emoji 🔥 (F0 9F 94 A5) across two chunks must decode cleanly.
-    let split_tail = viz.runtime.wire.StderrTail.new(WORKER_STDERR_TAIL_BYTES)
+    let split_tail = StderrTail.new(WORKER_STDERR_TAIL_BYTES)
     split_tail.push([0x68u8, 0x69u8, 0x20u8, 0xF0u8, 0x9Fu8])
     split_tail.push([0x94u8, 0xA5u8, 0x21u8])
     assert split_tail.text() == "hi 🔥!"

@@ -150,8 +150,8 @@ priv fn sim_sync_client(w: SimWorld, mut c: viz.core.client.Client, mut cov: Sim
     match w.server.events_since(cursor) {
         .Some((_, deltas)) if deltas.is_empty() => {}
         .Some((to_seq, deltas)) => {
-            let wire = viz.runtime.wire.Response.Events { from_seq: cursor, to_seq, deltas: deltas.clone() }
-            if (try viz.runtime.wire.encode_response(wire)).is_err() { return false }
+            let encoded = std.json.encode(deltas.clone())
+            if (try std.json.decode<Vec<viz.core.Delta>>(encoded)).is_err() { return false }
             c.apply_events(cursor, to_seq, move deltas)
         }
         .None => {

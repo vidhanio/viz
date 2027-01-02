@@ -1,7 +1,7 @@
 namespace viz.core
 
 /// Supported external connector kinds.
-@derive(Copy, Eq, Ord, Hash, Show, bind.Pack, std.Json)
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
 @std.Json(rename_all: "snake_case")
 pub enum ConnectorKind { Discord }
 
@@ -102,7 +102,7 @@ priv fn parse_snowflake_u64(raw: str) -> PositiveU64 fails { std.Malformed } {
 
 /// Validated non-empty external user identifier (no ASCII whitespace, NUL, or control bytes).
 @sealed
-@derive(Eq, Ord, Hash, Show, bind.Pack, std.Json)
+@derive(Eq, Ord, Hash, Show, std.Json)
 @std.Json(transparent)
 pub struct ExternalUserId { pub value: ExternalUserIdStr }
 
@@ -113,7 +113,7 @@ pub fn ExternalUserId.parse(raw: str) -> ExternalUserId fails { std.Malformed } 
 
 /// Validated Discord channel snowflake identifier (strictly `> 0`).
 @sealed
-@derive(Copy, Eq, Ord, Hash, Show, bind.Pack, std.Json)
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
 @std.Json(transparent)
 pub struct DiscordChannelId { pub value: PositiveU64 }
 
@@ -136,7 +136,7 @@ impl cli.Value for DiscordChannelId {
 
 /// Validated Discord message snowflake identifier (strictly `> 0`).
 @sealed
-@derive(Copy, Eq, Ord, Hash, Show, bind.Pack, std.Json)
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
 @std.Json(transparent)
 pub struct DiscordMessageId { pub value: PositiveU64 }
 
@@ -159,7 +159,7 @@ impl cli.Value for DiscordMessageId {
 
 /// Validated Discord user snowflake identifier (strictly `> 0`).
 @sealed
-@derive(Copy, Eq, Ord, Hash, Show, bind.Pack, std.Json)
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
 @std.Json(transparent)
 pub struct DiscordUserId { pub value: PositiveU64 }
 
@@ -174,7 +174,7 @@ pub fn DiscordUserId.from_str(raw: str) -> DiscordUserId fails { std.Malformed }
 
 /// Validated Discord message history read limit (`1..=100`, matching Discord's API spec).
 @sealed
-@derive(Copy, Eq, Ord, Hash, Show, bind.Pack, std.Json)
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
 @std.Json(transparent)
 pub struct DiscordReadLimit { pub value: DiscordReadLimitU64 }
 
@@ -202,7 +202,7 @@ impl cli.Value for DiscordReadLimit {
 
 /// Validated non-empty trimmed reaction emoji string (no NUL or control bytes).
 @sealed
-@derive(Eq, Ord, Hash, Show, bind.Pack, std.Json)
+@derive(Eq, Ord, Hash, Show, std.Json)
 @std.Json(transparent)
 pub struct ReactionEmoji { pub value: LabelStr }
 
@@ -221,7 +221,7 @@ impl cli.Value for ReactionEmoji {
 
 /// Validated safe single-segment upload filename (no path separators, control bytes, `.`, or `..`).
 @sealed
-@derive(Eq, Ord, Hash, Show, bind.Pack, std.Json)
+@derive(Eq, Ord, Hash, Show, std.Json)
 @std.Json(transparent)
 pub struct UploadFilename { pub value: UploadFilenameStr }
 
@@ -232,7 +232,7 @@ pub fn UploadFilename.parse(raw: str) -> UploadFilename fails { std.Malformed } 
 
 /// Validated connector profile slug (non-empty ASCII `[A-Za-z0-9][A-Za-z0-9_-]*`).
 @sealed
-@derive(Eq, Ord, Hash, Show, bind.Pack, std.Json)
+@derive(Eq, Ord, Hash, Show, std.Json)
 @std.Json(transparent)
 pub struct ConnectorProfile { pub value: ConnectorProfileStr }
 
@@ -251,7 +251,7 @@ impl cli.Value for ConnectorProfile {
 }
 
 /// Qualified reference to a configured connector profile (`<kind>:<profile>`).
-@derive(Eq, Ord, Hash, Show, bind.Pack, std.Json)
+@derive(Eq, Ord, Hash, Show, std.Json)
 pub struct ConnectorRef {
     pub kind: ConnectorKind
     pub profile: ConnectorProfile
@@ -279,7 +279,7 @@ impl cli.Value for ConnectorRef {
 }
 
 /// Atomic connector binding update patch for `Intent.UpdateBot`.
-@derive(Eq, Show, bind.Pack)
+@derive(Eq, Show, std.Json)
 pub enum ConnectorBindingPatch {
     Unchanged
     Bind(ConnectorRef)
@@ -288,7 +288,7 @@ pub enum ConnectorBindingPatch {
 }
 
 /// Live lifecycle state of a configured external connector.
-@derive(Copy, Eq, Show, bind.Pack, std.Json)
+@derive(Copy, Eq, Show, std.Json)
 @std.Json(rename_all: "snake_case")
 pub enum ConnectorState {
     Disconnected
@@ -309,7 +309,7 @@ pub fn ConnectorState.as_str(s: ConnectorState) -> str {
 }
 
 /// Redacted live status for one configured connector (zero secret values).
-@derive(Eq, bind.Pack, std.Json)
+@derive(Eq, std.Json)
 pub struct ConnectorInfo {
     pub kind: ConnectorKind
     pub name: ConnectorProfile
@@ -322,7 +322,7 @@ pub struct ConnectorInfo {
 }
 
 /// Structured summary of one Discord channel message returned by `viz discord read`.
-@derive(Eq, bind.Pack, std.Json)
+@derive(Eq, std.Json)
 pub struct DiscordMessage {
     pub id: DiscordMessageId
     pub channel_id: DiscordChannelId
@@ -335,7 +335,7 @@ pub struct DiscordMessage {
 }
 
 /// Identity role of a thread within a project.
-@derive(Copy, Eq, Ord, Hash, Show, bind.Pack, std.Json)
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
 @std.Json(rename_all: "snake_case")
 pub enum ThreadKind { Thread, Lead, Bot }
 
@@ -353,7 +353,7 @@ pub fn ThreadKind.is_persistent(k: ThreadKind) -> bool {
 }
 
 /// Monotonic counter incremented each time a thread/bot's active context is wiped.
-@derive(Copy, Eq, Ord, Hash, Show, bind.Pack, std.Json)
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
 @std.Json(transparent)
 pub struct WipeGeneration { pub value: u64 }
 
@@ -362,12 +362,12 @@ pub fn WipeGeneration.next(g: WipeGeneration) -> WipeGeneration {
 }
 
 /// Server-assigned identifier for an explicit watch subscription.
-@derive(Copy, Eq, Ord, Hash, Show, bind.Pack, std.Json)
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
 @std.Json(transparent)
 pub struct SubscriptionId { pub value: u64 }
 
 /// Trigger policy for an explicit multi-target watch subscription.
-@derive(Copy, Eq, Ord, Hash, Show, bind.Pack, std.Json)
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
 @std.Json(rename_all: "snake_case")
 pub enum WatchMode { All, Any }
 
@@ -379,7 +379,7 @@ pub fn WatchMode.as_str(m: WatchMode) -> str {
 }
 
 /// Actionable event category that may produce a reactive wakeup.
-@derive(Copy, Eq, Ord, Hash, Show, bind.Pack)
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
 pub enum WakeupTrigger {
     Completed
     Cancelled
@@ -404,7 +404,7 @@ pub fn WakeupTrigger.is_child_event(t: WakeupTrigger) -> bool {
 }
 
 /// Projected explicit watch subscription shared across snapshots and updates.
-@derive(Eq, bind.Pack, std.Json)
+@derive(Eq, std.Json)
 pub struct WatchInfo {
     pub id: SubscriptionId
     pub subscriber: Target

@@ -9,7 +9,7 @@ priv struct BlobGetJson {
     @std.Json(omit_empty) priv data_base64: Option<str> = .None
 }
 
-priv fn report_blob_failure(err: viz.runtime.wire.Failure, context: str) -> u8 needs { std.sys.Stdio } {
+priv fn report_blob_failure(err: viz.runtime.ClientFailure, context: str) -> u8 needs { std.sys.Stdio } {
     match err {
         .Blob(.EmptyInput) => {
             std.sys.Stdio.eprintln("$context: file is empty")
@@ -31,10 +31,6 @@ priv fn report_blob_failure(err: viz.runtime.wire.Failure, context: str) -> u8 n
             std.sys.Stdio.eprintln("$context: server blob storage I/O error")
             EXIT_FAILURE
         }
-        .Transport(.Busy) => {
-            std.sys.Stdio.eprintln("$context: server busy")
-            EXIT_REFUSED
-        }
         .Transport(.TimedOut) => {
             std.sys.Stdio.eprintln("timed out while transferring blob")
             EXIT_TIMEOUT
@@ -48,8 +44,8 @@ priv fn report_blob_failure(err: viz.runtime.wire.Failure, context: str) -> u8 n
 
 priv fn upload_attachment_file(
     path: str,
-    mut link: viz.runtime.wire.PeerLink,
-) -> (viz.core.BlobRef, str, Option<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { Exit } {
+    mut link: viz.runtime.HttpClient,
+) -> (viz.core.BlobRef, str, Option<str>) needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { Exit } {
     let raw = std.sys.Fs.read_regular_bounded(path, std.u64.MAX) catch {
         std.sys.IoError { kind: .NotFound, .. } => {
             std.sys.Stdio.eprintln("cannot attach '$path': file not found")
@@ -75,7 +71,7 @@ priv fn upload_attachment_file(
     }
     let name = std.path.file_name(path) catch { NotFound => path.clone() }
     let mime = std.mime.from_path(name)
-    let stored = link.put_blob(move bytes, name.clone(), mime) catch {
+    let stored = link.upload_blob(move bytes, name.clone(), mime) catch {
         err => {
             let code = report_blob_failure(err, "cannot attach '$path'")
             fail Exit { code }
@@ -87,8 +83,8 @@ priv fn upload_attachment_file(
 /// Ingest each `--attach PATH` file into the server blob store in exact order.
 fn ingest_attachments(
     paths: [PathArg],
-    mut link: viz.runtime.wire.PeerLink,
-) -> Vec<viz.core.AttachmentSlot> needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { Exit } {
+    mut link: viz.runtime.HttpClient,
+) -> Vec<viz.core.AttachmentSlot> needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { Exit } {
     let slots: Vec<viz.core.AttachmentSlot> = Vec.with_capacity(paths.len)
     for i in 0..paths.len {
         let (stored, name, mime) = upload_attachment_file(paths[i].value, mut link)?
@@ -109,9 +105,9 @@ fn ingest_attachments(
 /// caller-requested basename and guessed MIME type even when blob bytes were deduplicated.
 fn ingest_connector_uploads(
     paths: [PathArg],
-    mut link: viz.runtime.wire.PeerLink,
-) -> Vec<viz.runtime.wire.ConnectorUpload> needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { Exit } {
-    let uploads: Vec<viz.runtime.wire.ConnectorUpload> = Vec.with_capacity(paths.len)
+    mut link: viz.runtime.HttpClient,
+) -> Vec<viz.runtime.ConnectorUpload> needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { Exit } {
+    let uploads: Vec<viz.runtime.ConnectorUpload> = Vec.with_capacity(paths.len)
     for i in 0..paths.len {
         let raw_name = std.path.file_name(paths[i].value) catch { NotFound => paths[i].value.clone() }
         let filename = viz.core.UploadFilename.parse(raw_name) catch {
@@ -121,7 +117,7 @@ fn ingest_connector_uploads(
             }
         }
         let (stored, _, mime) = upload_attachment_file(paths[i].value, mut link)?
-        uploads.push(viz.runtime.wire.ConnectorUpload {
+        uploads.push(viz.runtime.ConnectorUpload {
             digest: stored.digest,
             filename,
             mime,
@@ -133,11 +129,11 @@ fn ingest_connector_uploads(
 fn blob_command(
     action: BlobAction,
     json: bool,
-    mut link: viz.runtime.wire.PeerLink,
-) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
+    mut link: viz.runtime.HttpClient,
+) -> u8 needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { std.sys.IoError } {
     match action {
         .Get { digest, out } => {
-            let payload = link.get_blob(digest) catch {
+            let payload = link.download_blob(digest) catch {
                 err => return report_blob_failure(err, "blob ${digest.value}")
             }
             match out {
@@ -166,7 +162,7 @@ fn blob_command(
         }
         .Gc { retention } => {
             let retention_ns = if retention is .Some(r) { r.nanos } else { DEFAULT_GC_RETENTION_NS }
-            let res = link.cleanup_blobs(retention_ns) catch {
+            let res = link.gc_blobs(retention_ns) catch {
                 err => return report_blob_failure(err, "blob gc")
             }
             if json {

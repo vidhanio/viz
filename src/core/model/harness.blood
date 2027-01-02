@@ -20,7 +20,7 @@ impl std.Show for LabelStr {
 }
 
 @sealed
-@derive(Eq, Ord, Hash, Show, bind.Pack, std.Json)
+@derive(Eq, Ord, Hash, Show, std.Json)
 @std.Json(transparent)
 pub struct HarnessName { pub value: LabelStr }
 
@@ -30,7 +30,7 @@ pub fn HarnessName.parse(raw: str) -> HarnessName fails { std.Malformed } {
 }
 
 @sealed
-@derive(Eq, Ord, Hash, Show, bind.Pack, std.Json)
+@derive(Eq, Ord, Hash, Show, std.Json)
 @std.Json(transparent)
 pub struct PresetName { pub value: LabelStr }
 
@@ -40,7 +40,7 @@ pub fn PresetName.parse(raw: str) -> PresetName fails { std.Malformed } {
 }
 
 @sealed
-@derive(Eq, Ord, Hash, Show, bind.Pack, std.Json)
+@derive(Eq, Ord, Hash, Show, std.Json)
 @std.Json(transparent)
 pub struct ModelName { pub value: LabelStr }
 
@@ -50,7 +50,7 @@ pub fn ModelName.parse(raw: str) -> ModelName fails { std.Malformed } {
 }
 
 @sealed
-@derive(Eq, Ord, Hash, Show, bind.Pack, std.Json)
+@derive(Eq, Ord, Hash, Show, std.Json)
 @std.Json(transparent)
 pub struct EffortLevel { pub value: LabelStr }
 
@@ -59,7 +59,7 @@ pub fn EffortLevel.parse(raw: str) -> EffortLevel fails { std.Malformed } {
     EffortLevel { value: LabelStr(raw.clone()) }
 }
 
-@derive(Eq, Show, bind.Pack, std.Json)
+@derive(Eq, Show, std.Json)
 pub struct AgentSelection {
     pub harness: Option<HarnessName> = .None
     pub model: Option<ModelName> = .None
@@ -79,7 +79,7 @@ pub fn AgentSelection.merge(base: AgentSelection, over: AgentSelection) -> Agent
     }
 }
 
-@derive(Eq, bind.Pack, std.Json)
+@derive(Eq, std.Json)
 pub struct HarnessSpec {
     pub name: HarnessName
     pub acp_version: Option<u64> = .None
@@ -91,13 +91,13 @@ pub struct HarnessSpec {
     pub steering: bool = false
 }
 
-@derive(Eq, bind.Pack, std.Json)
+@derive(Eq, std.Json)
 pub struct PresetSpec {
     pub name: PresetName
     @std.Json(flatten) pub selection: AgentSelection
 }
 
-@derive(Eq, bind.Pack, std.Json)
+@derive(Eq, std.Json)
 pub struct AgentCatalog {
     pub default_harness: Option<HarnessName> = .None
     pub harnesses: Vec<HarnessSpec> = []

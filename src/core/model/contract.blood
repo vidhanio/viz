@@ -2,7 +2,7 @@ namespace viz.core
 
 pub const DELTA_RING_CAPACITY: u64 = 512
 
-@derive(Copy, Eq, Ord, Hash, bind.Pack, std.Json)
+@derive(Copy, Eq, Ord, Hash, std.Json)
 @std.Json(transparent)
 pub struct Machine { pub value: u64 }
 
@@ -26,7 +26,7 @@ impl std.Show for MachineNameStr {
 
 /// Validated non-empty machine slug/label (`[A-Za-z0-9][A-Za-z0-9._-]*`).
 @sealed
-@derive(Eq, Ord, Hash, Show, bind.Pack, std.Json)
+@derive(Eq, Ord, Hash, Show, std.Json)
 @std.Json(transparent)
 pub struct MachineName { pub value: MachineNameStr }
 
@@ -61,23 +61,23 @@ impl cli.Value for MachineName {
     fn choices() -> Vec<str> { [] }
 }
 
-@derive(Copy, Eq, Ord, Hash, bind.Pack, std.Json)
+@derive(Copy, Eq, Ord, Hash, std.Json)
 @std.Json(transparent)
 pub struct StoreId { pub value: u64 }
 
-@derive(Copy, Eq, Ord, Hash, bind.Pack, std.Json)
+@derive(Copy, Eq, Ord, Hash, std.Json)
 @std.Json(transparent)
 pub struct Project { pub value: u64 }
 
-@derive(Copy, Eq, Ord, Hash, bind.Pack, std.Json)
+@derive(Copy, Eq, Ord, Hash, std.Json)
 @std.Json(transparent)
 pub struct Thread { pub value: u64 }
 
-@derive(Copy, Eq, Ord, Hash, bind.Pack, std.Json)
+@derive(Copy, Eq, Ord, Hash, std.Json)
 @std.Json(transparent)
 pub struct SessionId { pub value: u64 }
 
-@derive(Copy, Eq, Ord, Hash, bind.Pack, std.Json)
+@derive(Copy, Eq, Ord, Hash, std.Json)
 @std.Json(transparent)
 pub struct Revision { pub value: u64 }
 
@@ -85,7 +85,7 @@ pub fn Revision.next(r: Revision) -> Revision {
     Revision { value: r.value + 1 }
 }
 
-@derive(Copy, Eq, Ord, Hash, bind.Pack, std.Json)
+@derive(Copy, Eq, Ord, Hash, std.Json)
 @std.Json(transparent)
 pub struct SyncSeq { pub value: u64 }
 
@@ -93,19 +93,19 @@ pub fn SyncSeq.next(s: SyncSeq) -> SyncSeq {
     SyncSeq { value: s.value + 1 }
 }
 
-@derive(Copy, Eq, Ord, Hash, bind.Pack, std.Json)
+@derive(Copy, Eq, Ord, Hash, std.Json)
 @std.Json(transparent)
 pub struct EntryPos { pub value: u64 }
 
-@derive(Copy, Eq, Ord, Hash, bind.Pack, std.Json)
+@derive(Copy, Eq, Ord, Hash, std.Json)
 @std.Json(transparent)
 pub struct Cursor { pub value: u64 }
 
-@derive(Copy, Eq, Ord, Hash, bind.Pack, std.Json)
+@derive(Copy, Eq, Ord, Hash, std.Json)
 @std.Json(transparent)
 pub struct Timestamp { pub value: u64 }
 
-@derive(Copy, Eq, Ord, Hash, bind.Pack, std.Json)
+@derive(Copy, Eq, Ord, Hash, std.Json)
 pub struct Target {
     pub project: Option<Project> = .None
     pub thread: Thread
@@ -118,7 +118,7 @@ pub fn Target.project_u64(t: Target) -> Option<u64> {
     }
 }
 
-@derive(Copy, Eq, Ord, Hash, bind.Pack)
+@derive(Copy, Eq, Ord, Hash, std.Json)
 pub enum Scope {
     All
     Project(Project)
@@ -133,7 +133,7 @@ pub fn Scope.includes(scope: Scope, t: Target) -> bool {
     }
 }
 
-@derive(Copy, Eq, Hash, bind.Pack, std.Json)
+@derive(Copy, Eq, Hash, std.Json)
 pub struct Operation {
     pub session: SessionId
     pub sequence: u64
@@ -144,20 +144,32 @@ pub struct CommandHash {
     pub bytes: [u8; 32]
 }
 
-impl bind.Pack for CommandHash {
-    fn pack(x: CommandHash, mut out: buf<u8>) {
-        for i in 0u64..32u64 {
-            out.push(x.bytes[i])
-        }
+impl std.Json for CommandHash {
+    fn to_json(x: CommandHash, mut out: [u8], mut at: u64) {
+        std.Json.to_json(std.enc.hex_32(x.bytes), mut out, mut at)
     }
 
-    fn unpack(bytes: [u8], mut r: bind.Reader) -> CommandHash fails { std.Malformed } {
-        bind.charge(mut r, 32u64)?
-        let out: [u8; 32] = [0u8; 32]
-        for i in 0u64..32u64 {
-            out[i] = bind.byte(bytes, mut r)?
+    fn from_json(bytes: [u8], mut at: u64) -> CommandHash fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> CommandHash fails { std.json.Bad } {
+        let start = at
+        let raw: str = std.Json.from_json_at(bytes, mut at, depth)?
+        if raw.len() != 64u64 {
+            fail std.json.Bad { at: start, expected: "64-char hex command hash", found: .Str }
         }
-        CommandHash { bytes: out }
+        let decoded = std.enc.hex_decode_vec(raw) catch {
+            _ => fail std.json.Bad { at: start, expected: "64-char hex command hash", found: .Str }
+        }
+        let .Some(hash) = CommandHash.from_bytes(decoded.view_of()) else {
+            fail std.json.Bad { at: start, expected: "32-byte command hash", found: .Str }
+        }
+        hash
+    }
+
+    fn absent() -> CommandHash fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "command hash", found: .Missing }
     }
 }
 
@@ -178,7 +190,7 @@ pub fn CommandHash.from_bytes(raw: [u8]) -> Option<CommandHash> {
     .Some(CommandHash { bytes })
 }
 
-@derive(Copy, Eq, Ord, Hash, bind.Pack)
+@derive(Copy, Eq, Ord, Hash, std.Json)
 pub enum CatalogTarget {
     Project(Project)
     Thread(Thread)
@@ -191,7 +203,7 @@ pub fn CatalogTarget.to_scope(t: CatalogTarget) -> Scope {
     }
 }
 
-@derive(Eq, bind.Pack)
+@derive(Eq, std.Json)
 pub enum Intent {
     NewProject { name: str, cwd: str }
     StartThread {
@@ -231,7 +243,7 @@ pub enum Intent {
     RelayMessage { from: Thread, to: Thread, body: str }
 }
 
-@derive(Eq, bind.Pack)
+@derive(Eq, std.Json)
 pub struct Command {
     pub id: Operation
     pub machine: Machine
@@ -239,12 +251,10 @@ pub struct Command {
 }
 
 pub fn Command.hash(cmd: Command) -> CommandHash {
-    let b = std.bytes.Bytes.new()
-    b.with_vec { mut v => bind.Pack.pack(cmd, mut v.items) }
-    CommandHash { bytes: std.hash.blake3(b.view_of()) }
+    CommandHash { bytes: std.hash.blake3(std.json.encode(cmd)) }
 }
 
-@derive(Copy, Eq, Show, bind.Pack)
+@derive(Copy, Eq, Show, std.Json)
 pub enum Refusal {
     WrongMachine
     AlreadyCreated
@@ -257,20 +267,20 @@ pub enum Refusal {
     HasChildren
 }
 
-@derive(Copy, Eq, bind.Pack)
+@derive(Copy, Eq, std.Json)
 pub enum Decision {
     Accepted(Revision)
     Refused(Refusal)
 }
 
-@derive(Copy, Eq, bind.Pack)
+@derive(Copy, Eq, std.Json)
 pub enum SubmissionDisposition {
     Started(Operation)
     Queued(QueueId)
     Steering(QueueId)
 }
 
-@derive(Copy, Eq, bind.Pack)
+@derive(Copy, Eq, std.Json)
 pub enum AllocatedResource {
     Project(Project)
     Thread(Target)
@@ -278,7 +288,7 @@ pub enum AllocatedResource {
     Watch(SubscriptionId)
 }
 
-@derive(Eq, bind.Pack)
+@derive(Eq, std.Json)
 pub struct Reply {
     pub id: Operation
     pub command_hash: CommandHash
@@ -290,7 +300,7 @@ pub struct Reply {
     pub result: Decision
 }
 
-@derive(Copy, Eq, Show, bind.Pack, std.Json)
+@derive(Copy, Eq, Show, std.Json)
 @std.Json(rename_all: "snake_case")
 pub enum Status { Accepted, Running, Stopping, Completed, Cancelled, Interrupted }
 
@@ -305,7 +315,7 @@ pub fn Status.as_str(s: Status) -> str {
     }
 }
 
-@derive(Eq, bind.Pack)
+@derive(Eq, std.Json)
 pub struct Turn {
     pub target: Target
     pub status: Status = .Accepted
@@ -318,7 +328,7 @@ pub struct Turn {
     pub accepted_at: Timestamp
 }
 
-@derive(Eq, bind.Pack)
+@derive(Eq, std.Json)
 pub struct Snapshot {
     pub catalog: Catalog = Catalog {}
     pub agents: AgentCatalog = AgentCatalog {}
@@ -420,7 +430,7 @@ pub fn Snapshot.remove_watch(mut s: Snapshot, id: SubscriptionId) {
     s.watches = s.watches.filter { w => w.id != id }
 }
 
-@derive(Eq, bind.Pack)
+@derive(Eq, std.Json)
 pub enum Delta {
     Revision(Revision)
     Catalog { revision: Revision, catalog: Catalog }

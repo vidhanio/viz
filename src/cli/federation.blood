@@ -3,7 +3,8 @@ namespace viz
 /// Typed transport endpoint for a configured local or remote machine.
 pub enum MachineEndpoint {
     Local { socket: str }
-    Remote { host: str, ssh_cmd: std.sys.Command }
+    Http { url: str, bearer: Option<std.Redacted<str>> }
+    Ssh { target: viz.runtime.SshForwardTarget }
 }
 
 /// Configured local or remote machine target passed to `run_federated`.
@@ -59,7 +60,7 @@ priv struct FederatedSearchJson {
     priv missed_machines: Vec<str>
 }
 
-priv fn peer_reason(err: viz.runtime.wire.Error, stderr: str) -> str {
+priv fn peer_reason(err: viz.runtime.HttpClientError, stderr: str) -> str {
     let msg = std.text.show(err)
     if !stderr.is_empty() && !msg.contains(stderr) {
         if msg.is_empty() { stderr } else { "$msg ($stderr)" }
@@ -82,17 +83,12 @@ priv fn remaining_ns(deadline: u64) -> Option<u64> needs { std.sys.Clock } {
 priv fn open_endpoint(
     endpoint: MachineEndpoint,
     timeout_ns: u64,
-) -> viz.runtime.wire.PeerLink needs { std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Poll } fails { viz.runtime.wire.Error } {
+) -> viz.runtime.HttpClient needs { std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock } fails { viz.runtime.HttpClientError } {
     match endpoint {
-        .Local { socket } => viz.runtime.wire.PeerLink.open_unix_within(socket, timeout_ns)?
-        .Remote { ssh_cmd, .. } => viz.runtime.wire.PeerLink.open_command(ssh_cmd, timeout_ns)?
+        .Local { socket } => viz.runtime.HttpClient.open_unix(socket)
+        .Http { url, bearer } => viz.runtime.HttpClient.open_http(url, bearer)
+        .Ssh { target } => viz.runtime.HttpClient.open_ssh(target, timeout_ns)?
     }
-}
-
-priv enum ProbeStep {
-    Ok(viz.runtime.wire.Delivery)
-    Incompatible(str)
-    Partitioned(str)
 }
 
 priv enum PeerSearchStatus {
@@ -127,12 +123,12 @@ priv enum ProbeResultTag {
 }
 
 priv fn probe_query(
-    mut link: viz.runtime.wire.PeerLink,
+    mut link: viz.runtime.HttpClient,
     mut tmp: viz.core.client.Client,
     machine_name: viz.core.MachineName,
     s_args: FederatedSearchQuery,
     deadline: u64,
-) -> ProbeResultTag needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+) -> ProbeResultTag needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns } {
     let limit: u64 = if s_args.limit is .Some(l) { l.value } else { DEFAULT_FEDERATED_SEARCH_SIZE }
     let scope: viz.core.Scope = match s_args.project {
         .None => .All
@@ -152,10 +148,9 @@ priv fn probe_query(
     let .Some(rem) = remaining_ns(deadline) else {
         return .Partitioned("timed out")
     }
-    match (try link.read_within(mut tmp, q, rem)) {
+    match (try link.history(q, rem)) {
         .Ok(page) => .Online(.Matched(move page))
         .Err(.Transport(.Incompatible(reason))) => .Incompatible(reason.clone())
-        .Err(.Transport(.Busy)) => .Online(.Refused("search request refused on '${machine_name.value}'"))
         .Err(.Transport(err)) => {
             let reason = peer_reason(err, link.recent_stderr())
             .Partitioned(if reason.is_empty() { "search read failed" } else { reason })
@@ -165,7 +160,7 @@ priv fn probe_query(
     }
 }
 
-priv fn map_probe_failure(err: viz.runtime.wire.Failure, stderr: str, label: str) -> ProbeStep {
+priv fn map_probe_failure(err: viz.runtime.ClientFailure, stderr: str, label: str) -> ProbeResultTag {
     match err {
         .Transport(.Incompatible(reason)) => .Incompatible(reason.clone())
         .Transport(e) => .Partitioned(peer_reason(e, stderr))
@@ -175,20 +170,12 @@ priv fn map_probe_failure(err: viz.runtime.wire.Failure, stderr: str, label: str
     }
 }
 
-priv fn step_err(step: ProbeStep, want: viz.runtime.wire.Delivery, bad_msg: str) -> Option<ProbeResultTag> {
-    match step {
-        .Ok(d) => if d == want { .None } else { .Some(.Partitioned(bad_msg.clone())) }
-        .Incompatible(reason) => .Some(.Incompatible(reason.clone()))
-        .Partitioned(reason) => .Some(.Partitioned(reason.clone()))
-    }
-}
-
 priv fn probe_one(
     target: MachineTarget,
     sess_id: u64,
     timeout_ns: u64,
     search_opt: Option<FederatedSearchQuery>,
-) -> PeerProbeOutcome needs { std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Poll } {
+) -> PeerProbeOutcome needs { std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Process, std.sys.Clock, std.sys.Poll } {
     let deadline = std.u64.saturating_add(std.sys.Clock.now(), timeout_ns)
     let .Some(open_rem) = remaining_ns(deadline) else { return .Partitioned("timed out") }
     let link = match (try open_endpoint(target.endpoint, open_rem)) {
@@ -198,25 +185,25 @@ priv fn probe_one(
     }
     let tmp = viz.core.client.Client.new(viz.core.SessionId { value: sess_id }, target.id)
     let tag: ProbeResultTag = {
-        defer viz.runtime.wire.PeerLink.close(move link, mut tmp)
-        let hello_step: ProbeStep = match remaining_ns(deadline) {
-            .None => .Partitioned("timed out")
-            .Some(rem) => match (try link.exchange_within(mut tmp, rem)) {
-                .Ok(d) => .Ok(d)
-                .Err(err) => map_probe_failure(err, link.recent_stderr(), "handshake")
+        defer viz.runtime.HttpClient.close(move link)
+        let connect_err: Option<ProbeResultTag> = match remaining_ns(deadline) {
+            .None => .Some(.Partitioned("timed out"))
+            .Some(rem) => match (try link.connect(mut tmp, rem)) {
+                .Ok(_) => .None
+                .Err(err) => .Some(map_probe_failure(err, link.recent_stderr(), "handshake"))
             }
         }
-        if step_err(hello_step, .Connected, "unexpected handshake response") is .Some(early) {
+        if connect_err is .Some(early) {
             early
         } else {
-            let sub_step: ProbeStep = match remaining_ns(deadline) {
-                .None => .Partitioned("timed out")
-                .Some(rem) => match (try link.refresh_within(mut tmp, rem)) {
-                    .Ok(d) => .Ok(d)
-                    .Err(err) => map_probe_failure(err, link.recent_stderr(), "subscribe")
+            let snap_err: Option<ProbeResultTag> = match remaining_ns(deadline) {
+                .None => .Some(.Partitioned("timed out"))
+                .Some(rem) => match (try link.sync_snapshot(mut tmp, rem)) {
+                    .Ok(_) => .None
+                    .Err(err) => .Some(map_probe_failure(err, link.recent_stderr(), "snapshot"))
                 }
             }
-            if step_err(sub_step, .Snapshot, "unexpected subscribe response") is .Some(early) {
+            if snap_err is .Some(early) {
                 early
             } else if tmp.store_id().is_none() {
                 .Partitioned("missing store ID after handshake")
@@ -245,7 +232,7 @@ priv fn probe_peers(
     targets: [MachineTarget],
     timeout_ns: u64,
     search_opt: Option<FederatedSearchQuery>,
-) -> ProbeBatch needs { std.tasks.Tasks, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { viz.core.client.RouteError } {
+) -> ProbeBatch needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { viz.core.client.RouteError } {
     let base_seed: u64 = match (try std.sys.Random.bytes(8)) {
         .Ok(b) => std.bytes.load_u64_be(b, 0)
         .Err(_) => 1u64
@@ -327,8 +314,10 @@ priv fn write_machines_output(
 ) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let hosts_by_id: Map<viz.core.Machine, str> = Map.new()
     for t in targets {
-        if t.endpoint is .Remote { host, .. } {
-            hosts_by_id.insert(t.id, host.clone())
+        match t.endpoint {
+            .Http { url, .. } => hosts_by_id.insert(t.id, url.clone())
+            .Ssh { target } => hosts_by_id.insert(t.id, target.destination())
+            .Local { .. } => {}
         }
     }
     let rows: Vec<MachineStatusJson> = []
@@ -573,20 +562,20 @@ fn run_federated(
     command: FederatedCommand,
     targets: Vec<MachineTarget>,
     json: bool = false,
-) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
     try {
         match command {
             .Machines => {
-                let batch = probe_peers(targets.view_of(), viz.runtime.wire.SSH_PROBE_TIMEOUT_NS, .None)?
+                let batch = probe_peers(targets.view_of(), viz.runtime.HTTP_PROBE_TIMEOUT_NS, .None)?
                 write_machines_output(batch.fed, targets.view_of(), json)?
                 EXIT_OK
             }
             .List(args) => {
-                let batch = probe_peers(targets.view_of(), viz.runtime.wire.SSH_PROBE_TIMEOUT_NS, .None)?
+                let batch = probe_peers(targets.view_of(), viz.runtime.HTTP_PROBE_TIMEOUT_NS, .None)?
                 write_federated_list(batch.fed, args, json)?
             }
             .ProjectList => {
-                let batch = probe_peers(targets.view_of(), viz.runtime.wire.SSH_PROBE_TIMEOUT_NS, .None)?
+                let batch = probe_peers(targets.view_of(), viz.runtime.HTTP_PROBE_TIMEOUT_NS, .None)?
                 write_federated_projects(batch.fed, json)?
             }
             .Search { term, project, limit } => {
@@ -596,7 +585,7 @@ fn run_federated(
                     return EXIT_REFUSED
                 }
                 let q = FederatedSearchQuery { term: term.clone(), project: project.clone(), limit }
-                let batch = probe_peers(targets.view_of(), viz.runtime.wire.SSH_COMMAND_TIMEOUT_NS, .Some(q.clone()))?
+                let batch = probe_peers(targets.view_of(), viz.runtime.HTTP_COMMAND_TIMEOUT_NS, .Some(q.clone()))?
                 write_federated_search(batch, q, json)?
             }
         }
@@ -612,7 +601,7 @@ fn run_federated(
 
 // Multi-machine CLI routing and federation dispatch.
 
-priv fn load_machine_targets(state_dir: str, config_path: str) -> Result<Vec<MachineTarget>, u8> needs { std.sys.Fs, std.sys.Stdio } {
+priv fn load_machine_targets(state_dir: str, config_path: str) -> Result<Vec<MachineTarget>, u8> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let (local_machine, remotes) = match (try viz.runtime.load_configured_machines(config_path)) {
         .Ok(pair) => pair
         .Err(err) => { std.sys.Stdio.eprintln("invalid config in $config_path: ${std.text.show(err)}"); return .Err(EXIT_FAILURE) }
@@ -627,17 +616,26 @@ priv fn load_machine_targets(state_dir: str, config_path: str) -> Result<Vec<Mac
             std.sys.Stdio.eprintln("invalid machine name '${remote.name}'")
             return .Err(EXIT_USAGE)
         }
-        let ssh_cmd = match (try remote.ssh.build_command()) {
-            .Ok(c) => c
-            .Err(_) => { std.sys.Stdio.eprintln("invalid SSH configuration for machine '${remote.name}'"); return .Err(EXIT_USAGE) }
+        let endpoint: MachineEndpoint = match remote.transport {
+            .Http { url, token_env } => {
+                let bearer: Option<std.Redacted<str>> = match token_env {
+                    .Some(env_ref) => match std.sys.Env.var_non_empty(env_ref.env_var) {
+                        .Some(tok) => .Some(std.Redacted.new(tok))
+                        .None => .None
+                    }
+                    .None => .None
+                }
+                .Http { url: url.value.clone(), bearer }
+            }
+            .Ssh(ssh) => .Ssh { target: ssh.clone() }
         }
-        targets.push(MachineTarget { id: remote.id, name: r_name, endpoint: .Remote { host: remote.ssh.destination(), ssh_cmd } })
+        targets.push(MachineTarget { id: remote.id, name: r_name, endpoint })
     }
     .Ok(targets)
 }
 
 /// Routes a server-backed CLI command to `"local"` (Unix socket) or a configured remote
-/// machine (`[machines.<name>]` over SSH `viz server stdio`). Fails cleanly on malformed
+/// machine (`[machines.<name>]` over HTTP(S) or SSH `-L` forward). Fails cleanly on malformed
 /// `config.toml`, unknown machines (exit 2), or unreachable remotes (exit 4, never falling back).
 fn run_on_machine(
     action: Action,
@@ -646,14 +644,14 @@ fn run_on_machine(
     state_dir: str,
     config_path: str,
     caller: Option<PositiveId> = .None,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
     let targets = match load_machine_targets(state_dir, config_path) { .Ok(t) => t, .Err(code) => return code }
     let lower_target = std.text.ascii_lower_str(machine_name.value)
     for t in targets {
         if std.text.ascii_lower_str(t.name.value) != lower_target { continue }
         return match t.endpoint {
             .Local { socket } => run_action(action, socket, json, .Some(t.id), caller)?
-            .Remote { ssh_cmd, .. } => run_action_ssh(action, ssh_cmd, t.name, t.id, json, caller)?
+            .Http { .. } | .Ssh { .. } => dispatch_action(action, t.endpoint, .Some(t.id), .Some(t.name.clone()), json, caller)?
         }
     }
     std.sys.Stdio.eprintln("unknown machine '${machine_name.value}' (configure [machines.${machine_name.value}] in $config_path)")
@@ -668,7 +666,7 @@ fn run_federated_command(
     json: bool,
     state_dir: str,
     config_path: str,
-) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
+) -> u8 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
     let targets = match load_machine_targets(state_dir, config_path) { .Ok(t) => t, .Err(code) => return code }
     run_federated(command, targets, json)?
 }

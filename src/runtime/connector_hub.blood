@@ -1,47 +1,158 @@
-/// Unified runtime hub owning all configured external connector drivers.
+/// Generic, transport-agnostic external connector hub.
+///
+/// Coordinates configured connector drivers (currently Discord; designed for future Slack,
+/// iMessage/BlueBubbles, etc.) with generic SQLite `connector_bindings` inbound routing,
+/// shared caller-to-profile resolution for `http.WorkerLane` outbound handlers, and unified
+/// `ConnectorInfo` status projection.
 namespace viz.runtime
 
-/// Coordinates configured external connector drivers behind a single poll/RPC interface.
+/// Typed classification for external connector RPC rejections.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ConnectorErrorKind {
+    Usage
+    Refused
+}
+
+/// Structured error returned by outbound connector worker handlers.
+@derive(Eq, Show, std.Json)
+pub struct ConnectorRpcError {
+    pub kind: ConnectorErrorKind = .Refused
+    pub message: str
+}
+
+/// Attachment descriptor for outbound connector sends, preserving caller filename and optional MIME.
+@derive(Eq, std.Json)
+pub struct ConnectorUpload {
+    pub digest: viz.core.BlobDigest
+    pub filename: viz.core.UploadFilename
+    pub mime: Option<str> = .None
+}
+
+/// Outcome of routing an authorized inbound connector message to its bound `.Lead`/`.Bot` thread.
+@derive(Copy, Eq)
+pub enum InboundRouteResult {
+    Routed { target: viz.core.Target }
+    Unbound
+    Paused { target: viz.core.Target }
+    Refused { target: viz.core.Target, reason: viz.core.Refusal }
+}
+
+/// Generic inbound connector router: looks up the bound `.Lead`/`.Bot` thread in SQLite
+/// `connector_bindings` and enqueues `prompt` if not paused. Zero connector-specific logic
+/// leaks into `Store` or `serve.blood`.
+pub fn route_inbound_message(
+    mut r: Runtime,
+    binding: viz.core.ConnectorRef,
+    prompt: str,
+    op: viz.core.Operation,
+    wall_now: viz.core.Timestamp,
+) -> InboundRouteResult needs { sql.Db, std.sys.Fs } fails { Error } {
+    let .Some((target, paused)) = r.find_thread_for_connector(binding) else {
+        return .Unbound
+    }
+    if paused {
+        return .Paused { target }
+    }
+    let cmd = viz.core.Command {
+        id: op,
+        machine: r.machine(),
+        intent: .Queue { thread: target.thread, prompt: prompt.clone() },
+    }
+    let reply = r.submit_internal(cmd, wall_now)?
+    match reply.result {
+        .Accepted(_) => .Routed { target }
+        .Refused(reason) => .Refused { target, reason }
+    }
+}
+
+/// Shareable snapshot of `(ConnectorKind, Thread) -> ConnectorProfile` synced from SQLite
+/// `connector_bindings` so `http.WorkerLane` outbound handlers resolve caller bindings
+/// without touching the reactor's `sql.Db` connection.
+pub struct ConnectorBindingsCache {
+    priv inner: std.sync.Shared<std.sync.Mutex<Map<(viz.core.ConnectorKind, viz.core.Thread), viz.core.ConnectorProfile>>>
+}
+
+pub fn ConnectorBindingsCache.new() -> ConnectorBindingsCache {
+    ConnectorBindingsCache {
+        inner: std.sync.Shared.new_mutex(Map.new<(viz.core.ConnectorKind, viz.core.Thread), viz.core.ConnectorProfile>()),
+    }
+}
+
+pub fn ConnectorBindingsCache.share(c: ConnectorBindingsCache) -> ConnectorBindingsCache {
+    ConnectorBindingsCache { inner: std.sync.Shared.share(c.inner) }
+}
+
+pub fn ConnectorBindingsCache.release(move c: ConnectorBindingsCache) {
+    let ConnectorBindingsCache { inner } = move c
+    std.sync.Shared.release_mutex(move inner)
+}
+
+pub fn ConnectorBindingsCache.sync_from_catalog(c: ConnectorBindingsCache, catalog: view viz.core.Catalog) {
+    let fresh = Map.new<(viz.core.ConnectorKind, viz.core.Thread), viz.core.ConnectorProfile>()
+    for conv in catalog.threads {
+        if !conv.kind.is_persistent() { continue }
+        for binding in conv.connectors {
+            fresh.insert((binding.kind, conv.target.thread), binding.profile.clone())
+        }
+    }
+    c.inner.with_mutex { mut map =>
+        map = move fresh
+    }
+}
+
+pub fn ConnectorBindingsCache.find(
+    c: ConnectorBindingsCache,
+    kind: viz.core.ConnectorKind,
+    thread: viz.core.Thread,
+) -> Option<viz.core.ConnectorProfile> {
+    c.inner.with_mutex { map =>
+        map.lookup((kind, thread))
+    }
+}
+
+/// Shareable outbound connector REST hub passed to `http.WorkerHandler` (runs concurrently
+/// on `http.WorkerLane.FromPool` without blocking the main reactor).
+pub struct ConnectorWorkerHub {
+    pub discord: DiscordRestHub
+}
+
+pub fn ConnectorWorkerHub.share(h: ConnectorWorkerHub) -> ConnectorWorkerHub {
+    ConnectorWorkerHub { discord: h.discord.share() }
+}
+
+pub fn ConnectorWorkerHub.release(move h: ConnectorWorkerHub) {
+    let ConnectorWorkerHub { discord } = move h
+    discord.release()
+}
+
+/// Reactor-owned external connector coordinator driving inbound streams/gateways on `Ticker`
+/// and exposing `ConnectorWorkerHub` for concurrent outbound REST execution.
 pub linear struct ConnectorHub {
     priv discord: DiscordDriver
+    priv bindings: ConnectorBindingsCache
 }
 
 pub fn ConnectorHub.new(
     config: LoadedConfig,
+    blobs: BlobStore,
     discord_buckets: discord.BucketConfig = discord.BucketConfig {},
 ) -> ConnectorHub needs { std.sys.Env, std.sys.Random } {
-    ConnectorHub {
-        discord: DiscordDriver.new(config.discord.view_of(), discord_buckets),
-    }
+    let bindings = ConnectorBindingsCache.new()
+    let discord = DiscordDriver.new(config.discord.view_of(), blobs, bindings.share(), discord_buckets)
+    ConnectorHub { discord, bindings }
 }
 
-pub fn ConnectorHub.has_pending_rpc_for_peer(h: ConnectorHub, peer: viz.runtime.wire.PeerId) -> bool {
-    h.discord.has_pending_rpc_for_peer(peer)
+pub fn ConnectorHub.worker_hub(h: ConnectorHub) -> ConnectorWorkerHub {
+    ConnectorWorkerHub { discord: h.discord.rest_hub() }
 }
 
-pub fn ConnectorHub.pending_rpc_peers(h: ConnectorHub) -> Vec<viz.runtime.wire.PeerId> {
-    h.discord.pending_rpc_peers()
-}
-
-pub fn ConnectorHub.next_deadline_ns(h: ConnectorHub, now_ns: u64) -> Option<u64> {
-    h.discord.next_deadline_ns(now_ns)
+pub fn ConnectorHub.sync_bindings(h: ConnectorHub, catalog: view viz.core.Catalog) {
+    h.bindings.sync_from_catalog(catalog)
 }
 
 pub fn ConnectorHub.connector_infos(h: ConnectorHub, catalog: view viz.core.Catalog) -> Vec<viz.core.ConnectorInfo> {
     h.discord.connector_infos(catalog)
-}
-
-pub fn ConnectorHub.start_peer_rpc(
-    mut h: ConnectorHub,
-    peer: viz.runtime.wire.PeerId,
-    req: viz.runtime.wire.ConnectorRequest,
-    r: Runtime,
-    ops: ServerOps,
-    now_ns: u64,
-) -> Option<viz.runtime.wire.Response> needs { sql.Db, std.Log, std.sys.Fs, std.sys.Clock } {
-    match req {
-        .Discord { profile, caller, action } => h.discord.start_peer_rpc(peer, profile, caller, action, r, ops, now_ns)
-    }
 }
 
 pub fn ConnectorHub.step(
@@ -50,11 +161,12 @@ pub fn ConnectorHub.step(
     ops: ServerOps,
     now_ns: u64,
     wall_now: viz.core.Timestamp,
-) -> bool needs { DiscordTransport, sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net } fails { Error } {
+) -> bool needs { DiscordTransport, sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     h.discord.step(mut r, ops, now_ns, wall_now)?
 }
 
 pub fn ConnectorHub.close(move h: ConnectorHub) needs { DiscordTransport } {
-    let ConnectorHub { discord } = move h
+    let ConnectorHub { discord, bindings } = move h
     DiscordDriver.close(move discord)
+    bindings.release()
 }

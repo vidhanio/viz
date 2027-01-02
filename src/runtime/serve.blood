@@ -116,18 +116,11 @@ priv fn project_log_fields(target: viz.core.Target, move extra: Vec<std.log.Owne
     if target.project is .Some(p) {
         fields.push(std.log.OwnedField.uint("project_id", p.value))
     }
-    for f in move extra {
-        fields.push(move f)
-    }
+    for f in move extra { fields.push(move f) }
     fields
 }
 
-pub fn ServerOps.log_turn_started(
-    ops: ServerOps,
-    target: viz.core.Target,
-    op: viz.core.Operation,
-    harness: str,
-) needs { std.Log, std.sys.Fs, std.sys.Clock } {
+pub fn ServerOps.log_turn_started(ops: ServerOps, target: viz.core.Target, op: viz.core.Operation, harness: str) needs { std.Log, std.sys.Fs, std.sys.Clock } {
     let _ = ops.log_event(LogEvent {
         level: .Info,
         thread_id: .Some(target.thread),
@@ -141,12 +134,7 @@ pub fn ServerOps.log_turn_started(
     })
 }
 
-pub fn ServerOps.log_turn_finished(
-    ops: ServerOps,
-    target: viz.core.Target,
-    op: viz.core.Operation,
-    outcome: str,
-) needs { std.Log, std.sys.Fs, std.sys.Clock } {
+pub fn ServerOps.log_turn_finished(ops: ServerOps, target: viz.core.Target, op: viz.core.Operation, outcome: str) needs { std.Log, std.sys.Fs, std.sys.Clock } {
     let level: std.log.Level = if outcome == "completed" { .Info } else { .Warn }
     let _ = ops.log_event(LogEvent {
         level,
@@ -161,13 +149,7 @@ pub fn ServerOps.log_turn_finished(
     })
 }
 
-pub fn ServerOps.log_worker_spawned(
-    ops: ServerOps,
-    target: viz.core.Target,
-    harness: str,
-    session_gen: u64,
-    pid: u32,
-) needs { std.Log, std.sys.Fs, std.sys.Clock } {
+pub fn ServerOps.log_worker_spawned(ops: ServerOps, target: viz.core.Target, harness: str, session_gen: u64, pid: u32) needs { std.Log, std.sys.Fs, std.sys.Clock } {
     let _ = ops.log_event(LogEvent {
         level: .Info,
         thread_id: .Some(target.thread),
@@ -182,44 +164,29 @@ pub fn ServerOps.log_worker_spawned(
     })
 }
 
-pub fn ServerOps.log_worker_evicted(
-    ops: ServerOps,
-    target: viz.core.Target,
-    reason: str,
-) needs { std.Log, std.sys.Fs, std.sys.Clock } {
+pub fn ServerOps.log_worker_evicted(ops: ServerOps, target: viz.core.Target, reason: str) needs { std.Log, std.sys.Fs, std.sys.Clock } {
     let _ = ops.log_event(LogEvent {
         level: .Info,
         thread_id: .Some(target.thread),
         component: "worker",
         event: "worker_evicted",
         detail: "project=${if target.project is .Some(p) { "${p.value}" } else { "none" }} reason=$reason",
-        fields: project_log_fields(target, [
-            std.log.OwnedField.str("reason", reason),
-        ]),
+        fields: project_log_fields(target, [std.log.OwnedField.str("reason", reason)]),
     })
 }
 
-pub fn ServerOps.log_timer_fired(
-    ops: ServerOps,
-    target: viz.core.Target,
-    timer_id: viz.core.TimerId,
-) needs { std.Log, std.sys.Fs, std.sys.Clock } {
+pub fn ServerOps.log_timer_fired(ops: ServerOps, target: viz.core.Target, timer_id: viz.core.TimerId) needs { std.Log, std.sys.Fs, std.sys.Clock } {
     let _ = ops.log_event(LogEvent {
         level: .Info,
         thread_id: .Some(target.thread),
         component: "scheduler",
         event: "timer_fired",
         detail: "project=${if target.project is .Some(p) { "${p.value}" } else { "none" }} timer_id=${timer_id.value}",
-        fields: project_log_fields(target, [
-            std.log.OwnedField.uint("timer_id", timer_id.value),
-        ]),
+        fields: project_log_fields(target, [std.log.OwnedField.uint("timer_id", timer_id.value)]),
     })
 }
 
-pub fn ServerOps.log_wakeup_delivered(
-    ops: ServerOps,
-    target: viz.core.Target,
-) needs { std.Log, std.sys.Fs, std.sys.Clock } {
+pub fn ServerOps.log_wakeup_delivered(ops: ServerOps, target: viz.core.Target) needs { std.Log, std.sys.Fs, std.sys.Clock } {
     let _ = ops.log_event(LogEvent {
         level: .Info,
         thread_id: .Some(target.thread),
@@ -230,33 +197,21 @@ pub fn ServerOps.log_wakeup_delivered(
     })
 }
 
-/// Begins orderly server shutdown: logs `server_stopping`, notifies systemd stopping,
-/// and drops all live peer connections. Linear ownership of `Worker`, `Runtime`, `sql.sqlite.Open`,
-/// and `StoreLock` enforces the remaining teardown order at compile time.
-pub fn begin_server_shutdown(
-    mut ops: ServerOps,
-    mut r: Runtime,
-) needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net } {
-    let peers = r.peer_ids()
-    if !ops.stopping_logged {
-        ops.stopping_logged = true
-        if (try ops.systemd.notify_stopping(.Some("stopping"))) is .Err(err) {
-            ops.log_systemd_err("stopping", err)
-        }
-        let _ = ops.log_event(LogEvent {
-            level: .Info,
-            thread_id: .None,
-            component: "server",
-            event: "server_stopping",
-            detail: "peers=${peers.len()}",
-            fields: [
-                std.log.OwnedField.uint("peers", peers.len()),
-            ],
-        })
+/// Logs `server_stopping` and notifies systemd stopping once during orderly teardown.
+pub fn begin_server_shutdown(mut ops: ServerOps) needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if ops.stopping_logged { return }
+    ops.stopping_logged = true
+    if (try ops.systemd.notify_stopping(.Some("stopping"))) is .Err(err) {
+        ops.log_systemd_err("stopping", err)
     }
-    for peer in peers {
-        r.drop_peer(peer)
-    }
+    let _ = ops.log_event(LogEvent {
+        level: .Info,
+        thread_id: .None,
+        component: "server",
+        event: "server_stopping",
+        detail: "shutting down",
+        fields: [],
+    })
 }
 
 priv fn shutdown_workers_and_children(
@@ -306,7 +261,6 @@ priv fn Runtime.recover(mut r: Runtime, wall_now: viz.core.Timestamp) needs { sq
     r.cancel_all_pending_questions()?
 }
 
-/// Promotes ready `.Waiting` queue items directly from SQLite.
 priv fn Runtime.promote_ready_queued(mut r: Runtime, now: viz.core.Timestamp) -> bool needs { sql.Db } fails { Error } {
     let ready = r.store.ready_queued_work() catch { _ => fail Error.Storage }
     if ready.is_empty() { return false }
@@ -351,9 +305,6 @@ priv fn retire_all_target_tasks(mut r: Runtime, target: viz.core.Target, wall_no
     r.store.retire_all_target_tasks(target, wall_now)
 }
 
-/// Single worker-eviction funnel ensuring active tasks are retired, pending idle questions
-/// are withdrawn, commands/controls/warm pool are cleared, eviction is logged, and child
-/// teardown ALWAYS executes together.
 fn Runtime.evict_worker(
     mut r: Runtime,
     mut workers: Vec<Worker>,
@@ -449,7 +400,6 @@ priv fn load_attachment_bytes(blobs: BlobStore, attachments: [viz.core.Attachmen
     loaded
 }
 
-/// Dispatches pending unattempted turns in a single O(turns + threads) pass.
 fn Runtime.dispatch(
     mut r: Runtime,
     mut workers: Vec<Worker>,
@@ -856,9 +806,7 @@ fn Runtime.drive(
                                 retire_reason = .Some(.Stopped)
                             }
                         }
-                        .Err(_) => {
-                            retire_reason = .Some(.Stopped)
-                        }
+                        .Err(_) => { retire_reason = .Some(.Stopped) }
                     }
                 }
             } else if active is .Some(job) {
@@ -892,8 +840,6 @@ fn Runtime.drive(
         let final_event: Option<Progress> = .None
         let bg_text = ""
 
-        // Apply already-decoded events BEFORE handling any terminal failure so steering
-        // acknowledgements, final token usage, notices, and task updates are never lost.
         for ev in move events {
             match move ev {
                 .SessionOpened => {
@@ -944,11 +890,7 @@ fn Runtime.drive(
                     }) catch { _ => fail Error.Storage }
                 }
                 .TaskCancelResult { kind, id, succeeded } => {
-                    let outcome: TaskCancelResolution = if succeeded {
-                        .Cancelled
-                    } else {
-                        .Reverted { cancellable: is_v2 }
-                    }
+                    let outcome: TaskCancelResolution = if succeeded { .Cancelled } else { .Reverted { cancellable: is_v2 } }
                     r.store.resolve_task_cancel(dest, kind, id, session_gen, outcome, wall_now)
                 }
                 .Notice(nev) => {
@@ -1034,9 +976,7 @@ fn Runtime.drive(
                                 component: "worker",
                                 event: "usage_persist_failed",
                                 detail: "failed to persist thread usage: $err_str",
-                                fields: project_log_fields(dest, [
-                                    std.log.OwnedField.str("error", err_str),
-                                ]),
+                                fields: project_log_fields(dest, [std.log.OwnedField.str("error", err_str)]),
                             })
                         }
                     }
@@ -1055,16 +995,10 @@ fn Runtime.drive(
         }
 
         if failed {
-            let diag_msg = if active.is_some() {
-                Worker.diagnostic(mut workers[index], failure)
-            } else {
-                ""
-            }
+            let diag_msg = if active.is_some() { Worker.diagnostic(mut workers[index], failure) } else { "" }
             r.evict_worker(mut workers, mut pool, mut ops, index, .Stopped, "failed", wall_now)?
             if active is .Some(job) {
-                if !coalesced_chunk.is_empty() {
-                    r.progress(job, .Chunk(coalesced_chunk), wall_now)?
-                }
+                if !coalesced_chunk.is_empty() { r.progress(job, .Chunk(coalesced_chunk), wall_now)? }
                 let _ = ops.log_event(LogEvent {
                     level: .Warn,
                     thread_id: .Some(dest.thread),
@@ -1079,9 +1013,7 @@ fn Runtime.drive(
             continue
         }
 
-        if r.drive_worker_controls(mut workers[index], dest, active, now, wall_now)? {
-            did_work = true
-        }
+        if r.drive_worker_controls(mut workers[index], dest, active, now, wall_now)? { did_work = true }
         if session_lost {
             let .Some(job) = active else { fail .Unavailable }
             let .Some(rev) = turn_revision else { fail .Unavailable }
@@ -1093,9 +1025,7 @@ fn Runtime.drive(
                 .Send { prompt: p, attachments: atts, .. } => (p, atts)
                 _ => fail .Unavailable
             }
-            if !coalesced_chunk.is_empty() {
-                r.progress(job, .Chunk(coalesced_chunk), wall_now)?
-            }
+            if !coalesced_chunk.is_empty() { r.progress(job, .Chunk(coalesced_chunk), wall_now)? }
             let .Ok(_) = try delete_session(dest, workers[index].core.harness_name) else { fail .Storage }
             let to_harness = workers[index].core.harness_name.clone()
             let cat = r.catalog()?
@@ -1139,11 +1069,7 @@ fn Runtime.drive(
                 } else {
                     ""
                 }
-                let save_binding: Option<Binding> = if current_instr == workers[index].core.instructions {
-                    .Some(current_b)
-                } else {
-                    .None
-                }
+                let save_binding: Option<Binding> = if current_instr == workers[index].core.instructions { .Some(current_b) } else { .None }
                 r.progress(job, change, wall_now, save_binding, .Some(dispatched_sel))?
                 if save_binding.is_some() { workers[index].core.needs_binding_save = false }
                 r.record_discovered_version(workers[index].core.harness_name, discovered_ver, workers[index].core.caps_steering, [])
@@ -1182,482 +1108,75 @@ fn Runtime.drive(
     did_work
 }
 
-priv fn is_transient_accept_io(kind: std.sys.IoKind) -> bool {
-    match kind {
-        .WouldBlock | .BrokenPipe | .TimedOut => true
-        .Other { code } => code == std.os.EINTR
-            || code == std.os.ECONNABORTED
-            || code == std.os.ECONNRESET
-            || code == std.os.EPIPE
-            || code == std.os.EAGAIN
-            || code == std.os.EPROTO
-        _ => false
-    }
+// --- Native `http.BoundServer` + `http.Ticker` reactor loop ---
+
+priv const SERVER_TICK_MS: u64 = 5u64
+priv const SERVER_DRAIN_MS: u64 = 500u64
+
+priv linear struct TickerCore {
+    priv workers: Vec<Worker>
+    priv pool: WarmPool
+    priv ops: ServerOps
+    priv next_session_gen: u64 = 1u64
 }
 
-@derive(Copy, Eq)
-priv enum AcceptOutcome {
-    Accepted(viz.runtime.wire.PeerId)
-    Done
-    Exhausted(i32)
-}
-
-priv fn Runtime.try_accept_peer(mut r: Runtime, now_ns: u64 = 0u64) -> AcceptOutcome needs { std.sys.Unix, std.sys.Net } fails { Error } {
-    try {
-        .Accepted(r.accept(now_ns)?)
-    } catch {
-        std.sys.IoError { kind: .Other { code }, .. } if code == std.os.EMFILE || code == std.os.ENFILE => .Exhausted(code)
-        std.sys.IoError { kind, .. } if is_transient_accept_io(kind) => .Done
-        _ => fail .Unavailable
-    }
-}
-
-priv fn fail_peer_storage(ops: ServerOps, id: viz.runtime.wire.PeerId, err: Error) -> bool needs { std.Log, std.sys.Fs, std.sys.Clock } fails { Error } {
-    let err_str = std.text.show(err)
-    let _ = ops.log_event(LogEvent {
-        level: .Error,
-        thread_id: .None,
-        component: "server",
-        event: "peer_storage_error",
-        detail: "peer=${id.value} error=$err_str",
-        fields: [std.log.OwnedField.uint("peer", id.value)],
-    })
-    fail err
-}
-
-/// Pumps one peer request and classifies failures explicitly:
-/// - Peer-local transport/wire/IO errors drop only that peer (already handled by `errdefer` in
-///   `step_with_connectors`), log a warning on abnormal failures, and continue serving other peers.
-/// - Server-wide `Error.Storage` / `Error.Stale` / `Error.Locked` errors log an `.Error` event
-///   and propagate out of the serve loop instead of being silently swallowed.
-fn Runtime.step_peer_checked(
-    mut r: Runtime,
-    id: viz.runtime.wire.PeerId,
-    mut connectors: ConnectorHub,
-    ops: ServerOps,
-    wall_now: viz.core.Timestamp,
-    step_now: u64,
-) -> bool needs { sql.Db, std.Log, std.sys.Clock, std.sys.Net, std.sys.Fs } fails { Error } {
-    try {
-        r.step_with_connectors(id, mut connectors, ops, wall_now, step_now)?
-    } catch {
-        Error.Storage => fail_peer_storage(ops, id, .Storage)?
-        Error.Stale => fail_peer_storage(ops, id, .Stale)?
-        Error.Locked => fail_peer_storage(ops, id, .Locked)?
-        Error.Unavailable => {
-            let _ = ops.log_event(LogEvent {
-                level: .Warn,
-                thread_id: .None,
-                component: "server",
-                event: "peer_dropped",
-                detail: "peer=${id.value} error=Unavailable",
-                fields: [std.log.OwnedField.uint("peer", id.value)],
-            })
-            true
-        }
-        std.sys.IoError { kind, .. } => {
-            let _ = ops.log_event(LogEvent {
-                level: .Warn,
-                thread_id: .None,
-                component: "server",
-                event: "peer_dropped",
-                detail: "peer=${id.value} io=${kind.message()}",
-                fields: [std.log.OwnedField.uint("peer", id.value)],
-            })
-            true
-        }
-        wire_err => {
-            if wire_err != viz.runtime.wire.Error.Closed("") {
-                let _ = ops.log_event(LogEvent {
-                    level: .Warn,
-                    thread_id: .None,
-                    component: "server",
-                    event: "peer_dropped",
-                    detail: "peer=${id.value} wire=${std.text.show(wire_err)}",
-                    fields: [std.log.OwnedField.uint("peer", id.value)],
-                })
-            }
-            true
-        }
-    }
-}
-
-priv const POLL_TOKEN_LISTENER: u64 = 0u64
-priv const POLL_TOKEN_SIGNAL: u64 = 1u64
-priv const POLL_TOKEN_CONNECTORS: u64 = 2u64
-priv const POLL_TOKEN_PEER_BASE: u64 = 16u64
-priv const IDLE_POLL_CEILING_NS: u64 = 60_000_000_000u64
-priv const ACTIVE_WORKER_POLL_NS: u64 = 5_000_000u64
-priv const IDLE_WARM_WORKER_POLL_NS: u64 = 100_000_000u64
-priv const FLUSH_WORKER_POLL_NS: u64 = 1_000_000u64
-priv const PEER_STALL_SWEEP_INTERVAL_NS: u64 = 1_000_000_000u64
-priv const ACCEPT_EXHAUSTED_BACKOFF_NS: u64 = 100_000_000u64
-
-@derive(Copy, Eq)
-priv struct RegisteredPeerPoll {
-    priv id: viz.runtime.wire.PeerId
-    priv want_write: bool
-}
-
-priv fn deregister_poll_fd(mut poller: std.sys.Poller, fd: i32) -> bool needs { std.sys.Poll } {
-    try {
-        std.sys.Poll.deregister(mut poller, fd)?
-        true
-    } catch {
-        std.sys.IoError { kind: .NotFound, .. } => true
-        std.sys.IoError { kind: .Other { code }, .. } if code == std.os.EBADF || code == std.os.ENOENT => true
-        std.sys.IoError { .. } => false
-    }
-}
-
-/// Synchronizes live peer FDs with `poller`, returning any `PeerId`s whose poll
-/// registration or modification failed so the server drops them instead of leaving zombies.
-priv fn sync_poll_peers(
-    mut poller: std.sys.Poller,
-    mut registered: Map<i32, RegisteredPeerPoll>,
-    entries: [viz.runtime.wire.PeerPollEntry],
-) -> Vec<viz.runtime.wire.PeerId> needs { std.sys.Poll } {
-    let failed: Vec<viz.runtime.wire.PeerId> = []
-    let live_fds = Set.new<i32>()
-    for e in entries {
-        let _ = live_fds.insert(e.fd)
-        let interest = if e.want_write {
-            std.sys.Interest.of(.Readable).with(.Writable)
-        } else {
-            std.sys.Interest.of(.Readable)
-        }
-        let token = std.sys.Token { raw: POLL_TOKEN_PEER_BASE + e.id.value }
-        let target_state = RegisteredPeerPoll { id: e.id, want_write: e.want_write }
-        match registered.lookup(e.fd) {
-            .None => {
-                if (try std.sys.Poll.register(mut poller, e.fd, token, interest)).is_ok() {
-                    registered.insert(e.fd, target_state)
-                } else {
-                    failed.push(e.id)
-                }
-            }
-            .Some(prev) if prev.id != e.id => {
-                // Reused OS fd after peer close: Linux already removed the old epoll entry on close(),
-                // so deregister best-effort and register the new peer identity cleanly.
-                let _ = deregister_poll_fd(mut poller, e.fd)
-                if (try std.sys.Poll.register(mut poller, e.fd, token, interest)).is_ok() {
-                    registered.insert(e.fd, target_state)
-                } else {
-                    let _ = registered.remove(e.fd)
-                    failed.push(e.id)
-                }
-            }
-            .Some(prev) if prev.want_write != e.want_write => {
-                let ok = match (try std.sys.Poll.modify(mut poller, e.fd, token, interest)) {
-                    .Ok(_) => true
-                    .Err(_) => (try std.sys.Poll.register(mut poller, e.fd, token, interest)).is_ok()
-                }
-                if ok {
-                    registered.insert(e.fd, target_state)
-                } else {
-                    let _ = registered.remove(e.fd)
-                    failed.push(e.id)
-                }
-            }
-            .Some(_) => {}
-        }
-    }
-    let stale: Vec<i32> = []
-    for fd in registered.keys_view() {
-        if !live_fds.contains(fd) { stale.push(fd) }
-    }
-    for fd in stale {
-        if deregister_poll_fd(mut poller, fd) { let _ = registered.remove(fd) }
-    }
-    failed
-}
-
-priv fn min_wait_from_deadline(current: u64, deadline_ns: Option<u64>, now_ns: u64) -> u64 {
-    let .Some(dl) = deadline_ns else { return current }
-    if dl <= now_ns { return 0u64 }
-    std.num.min(current, dl - now_ns)
-}
-
-priv fn compute_poll_wait_ns(
-    r: Runtime,
-    workers: Vec<Worker>,
-    pool: WarmPool,
-    connectors: ConnectorHub,
-    ops: ServerOps,
-    has_live_peers: bool,
-    accept_backoff_until_ns: u64,
-    now_ns: u64,
-    wall_now: viz.core.Timestamp,
-) -> u64 needs { sql.Db } {
-    let wait_ns = IDLE_POLL_CEILING_NS
-    if has_live_peers {
-        wait_ns = std.num.min(wait_ns, viz.runtime.wire.PEER_FLUSH_TIMEOUT_NS)
-    }
-    if accept_backoff_until_ns > 0u64 {
-        wait_ns = min_wait_from_deadline(wait_ns, .Some(accept_backoff_until_ns), now_ns)
-    }
-    if r.next_timer_wait_ns(now_ns, wall_now) is .Some(timer_wait) {
-        wait_ns = std.num.min(wait_ns, timer_wait)
-    }
-    wait_ns = min_wait_from_deadline(wait_ns, r.next_pending_next_deadline_ns(), now_ns)
-    wait_ns = min_wait_from_deadline(wait_ns, ops.next_watchdog_deadline_ns(), now_ns)
-    wait_ns = min_wait_from_deadline(wait_ns, connectors.next_deadline_ns(now_ns), now_ns)
-    wait_ns = min_wait_from_deadline(wait_ns, pool.next_expiry_ns(), now_ns)
-    if !workers.is_empty_linear() {
-        let has_buffered = false
-        let has_flush = false
-        let has_busy = false
-        for i in 0..workers.len_linear() {
-            if workers[i].has_buffered_frames() { has_buffered = true }
-            if workers[i].has_pending_write() { has_flush = true }
-            if workers[i].core.is_busy() {
-                has_busy = true
-            }
-        }
-        if has_buffered { return 0u64 }
-        let slice = if has_flush {
-            FLUSH_WORKER_POLL_NS
-        } else if has_busy {
-            ACTIVE_WORKER_POLL_NS
-        } else {
-            IDLE_WARM_WORKER_POLL_NS
-        }
-        wait_ns = std.num.min(wait_ns, slice)
-    }
-    wait_ns
-}
-
-@derive(Copy)
-struct ListenerPollState {
-    priv registered: bool = true
-    priv accept_needed: bool = true
-    priv backoff_until_ns: u64 = 0u64
-}
-
-fn ListenerPollState.step_accept(
-    mut st: ListenerPollState,
-    mut r: Runtime,
-    mut poller: std.sys.Poller,
-    ops: ServerOps,
-    mut ready_peers: Set<viz.runtime.wire.PeerId>,
-    loop_now: u64,
-) -> bool needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.Log, std.sys.Fs, std.sys.Clock } fails { Error } {
-    let did_work = false
-    if st.backoff_until_ns > 0u64 && loop_now >= st.backoff_until_ns {
-        if !st.registered {
-            match (try std.sys.Poll.register_fd(mut poller, r.listener_fd(), std.sys.Token { raw: POLL_TOKEN_LISTENER }, std.sys.Interest.of(.Readable))) {
-                .Ok(_) => {
-                    st.registered = true
-                    st.backoff_until_ns = 0u64
-                    st.accept_needed = true
-                }
-                .Err(err) => {
-                    let err_msg = err.kind.message()
-                    let _ = ops.log_event(LogEvent {
-                        level: .Warn,
-                        thread_id: .None,
-                        component: "server",
-                        event: "listener_reregister_failed",
-                        detail: "error=$err_msg; re-arming listener accept backoff",
-                        fields: [],
-                    })
-                    st.backoff_until_ns = loop_now.saturating_add(ACCEPT_EXHAUSTED_BACKOFF_NS)
-                    st.accept_needed = true
-                    return false
-                }
-            }
-        } else {
-            st.backoff_until_ns = 0u64
-            st.accept_needed = true
-        }
-    }
-    if st.accept_needed && st.backoff_until_ns == 0u64 {
-        loop {
-            match r.try_accept_peer(loop_now)? {
-                .Accepted(pid) => {
-                    let _ = ready_peers.insert(pid)
-                    did_work = true
-                }
-                .Done => break
-                .Exhausted(code) => {
-                    let _ = ops.log_event(LogEvent {
-                        level: .Warn,
-                        thread_id: .None,
-                        component: "server",
-                        event: "accept_fd_exhausted",
-                        detail: "errno=$code; backing off listener accept",
-                        fields: [std.log.OwnedField.int("errno", code.to_i64())],
-                    })
-                    st.backoff_until_ns = loop_now.saturating_add(ACCEPT_EXHAUSTED_BACKOFF_NS)
-                    if st.registered {
-                        if deregister_poll_fd(mut poller, r.listener_fd().raw_fd()) {
-                            st.registered = false
+priv layer VizTicker(
+    state: VizServerState,
+    ticker_core: std.sync.Shared<std.sync.Mutex<TickerCore>>,
+): http.Ticker needs { http.SseHub, DiscordTransport, sql.Db, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        let now = std.sys.Clock.now()
+        let wall_now = clamped_wall_now()
+        let stop = state.inner.with_mutex { mut st =>
+            ticker_core.with_mutex { mut tc =>
+                let step_res: Result<(), Error> = try {
+                    if tc.ops.next_watchdog_deadline_ns() is .Some(due_ns) && now >= due_ns {
+                        let _ = tc.ops.tick_watchdog(now)
+                    }
+                    let busy_idle_targets: Vec<viz.core.Target> = []
+                    for i in 0..tc.workers.len_linear() {
+                        if !tc.workers[i].core.can_evict_idle() {
+                            busy_idle_targets.push(tc.workers[i].core.target)
                         }
                     }
-                    break
+                    let swept = tc.pool.sweep(now, busy_idle_targets.view_of())
+                    if !swept.is_empty() {
+                        st.rt.close_retired(mut tc.workers, mut tc.pool, swept.view_of(), mut tc.ops, wall_now)?
+                    }
+                    let _ = st.rt.evict_wiped_workers(mut tc.workers, mut tc.pool, mut tc.ops, wall_now)?
+                    if !tc.workers.is_empty_linear() {
+                        let _ = st.rt.drive(mut tc.workers, mut tc.pool, now, wall_now, mut tc.ops)?
+                    }
+                    if !st.connectors.is_empty_linear() {
+                        let _ = st.connectors[0].step(mut st.rt, tc.ops, now, wall_now)?
+                    }
+                    let fired_timers = st.rt.tick_timers(wall_now, now)?
+                    for (target, timer_id) in fired_timers {
+                        tc.ops.log_timer_fired(target, timer_id)
+                    }
+                    let wakeup_targets = st.rt.drain_wakeups(wall_now)?
+                    for target in wakeup_targets {
+                        tc.ops.log_wakeup_delivered(target)
+                    }
+                    let _ = st.rt.promote_ready_queued(wall_now)?
+                    if st.rt.pending_count()? > 0 {
+                        let _ = st.rt.dispatch(mut tc.workers, mut tc.pool, wall_now, mut tc.next_session_gen, mut tc.ops)?
+                    }
+                    .Ok(())
+                } catch {
+                    err => .Err(err)
                 }
-            }
-        }
-        st.accept_needed = false
-    }
-    did_work
-}
-
-priv fn run_serve_loop(
-    mut r: Runtime,
-    mut workers: Vec<Worker>,
-    mut pool: WarmPool,
-    mut connectors: ConnectorHub,
-    watch: std.sys.SignalWatcher,
-    mut ops: ServerOps,
-    connector_waker_slot: WakerSlot,
-) needs { DiscordTransport, sql.Db, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Net, std.sys.Unix } fails { Error, std.sys.IoError } {
-    std.sys.Process.ignore_sigpipe()
-    r.listener.polling()?
-    r.recover(clamped_wall_now())?
-    ops.notify_ready(std.sys.Clock.now())
-
-    let poller = std.sys.Poll.open()?
-    defer { let _ = try std.sys.Poll.close(mut poller) }
-    std.sys.Poll.register_fd(mut poller, r.listener_fd(), std.sys.Token { raw: POLL_TOKEN_LISTENER }, std.sys.Interest.of(.Readable))?
-    if std.sys.Signals.poll_fd(watch) is .Some(sig_fd) {
-        std.sys.Poll.register_fd(mut poller, sig_fd, std.sys.Token { raw: POLL_TOKEN_SIGNAL }, std.sys.Interest.of(.Readable))?
-    }
-    let connector_waker = poller.waker(std.sys.Token { raw: POLL_TOKEN_CONNECTORS })?
-    connector_waker_slot.set(.Some(move connector_waker))
-    defer connector_waker_slot.set(.None)
-
-    let ready = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
-    let registered_peers = Map.new<i32, RegisteredPeerPoll>()
-    let ready_peers = Set.new<viz.runtime.wire.PeerId>()
-    let listener_state = ListenerPollState {}
-    let next_stall_sweep_ns: u64 = 0u64
-    let next_session_gen: u64 = 1
-
-    while std.sys.Signals.try_recv(watch)?.is_none() {
-        let loop_now = std.sys.Clock.now()
-        let did_work = listener_state.step_accept(mut r, mut poller, ops, mut ready_peers, loop_now)?
-        let wall_now = clamped_wall_now()
-        if !ready_peers.is_empty() {
-            let batch = ready_peers.items_view().to_vec()
-            ready_peers.clear()
-            for id in batch {
-                let step_now = std.sys.Clock.now()
-                if r.step_peer_checked(id, mut connectors, ops, wall_now, step_now)? {
-                    did_work = true
-                    if r.listener.is_peer_live(id) && !r.has_pending_next(id) && !connectors.has_pending_rpc_for_peer(id) {
-                        let _ = ready_peers.insert(id)
+                match step_res {
+                    .Ok(()) => false
+                    .Err(err) => {
+                        st.fatal_error = .Some(err)
+                        true
                     }
                 }
             }
         }
-        let now = std.sys.Clock.now()
-        if now >= next_stall_sweep_ns {
-            next_stall_sweep_ns = now.saturating_add(PEER_STALL_SWEEP_INTERVAL_NS)
-            let parked_rpc = connectors.pending_rpc_peers()
-            let stalled = r.sweep_stalled_peers(now, parked_rpc.view_of())
-            if !stalled.is_empty() { did_work = true }
-        }
-        if ops.next_watchdog_deadline_ns() is .Some(due_ns) && now >= due_ns {
-            let _ = ops.tick_watchdog(now)
-        }
-        let busy_idle_targets: Vec<viz.core.Target> = []
-        for i in 0..workers.len_linear() {
-            if !workers[i].core.can_evict_idle() {
-                busy_idle_targets.push(workers[i].core.target)
-            }
-        }
-        let swept = pool.sweep(now, busy_idle_targets.view_of())
-        if !swept.is_empty() {
-            did_work = true
-            r.close_retired(mut workers, mut pool, swept.view_of(), mut ops, wall_now)?
-        }
-        if r.evict_wiped_workers(mut workers, mut pool, mut ops, wall_now)? { did_work = true }
-        if !workers.is_empty_linear() {
-            if r.drive(mut workers, mut pool, now, wall_now, mut ops)? { did_work = true }
-        }
-        if connectors.step(mut r, ops, now, wall_now)? { did_work = true }
-        let fired_timers = r.tick_timers(wall_now, now)?
-        if !fired_timers.is_empty() {
-            did_work = true
-            for (target, timer_id) in fired_timers {
-                ops.log_timer_fired(target, timer_id)
-            }
-        }
-        let wakeup_targets = r.drain_wakeups(wall_now)?
-        if !wakeup_targets.is_empty() {
-            did_work = true
-            for target in wakeup_targets {
-                ops.log_wakeup_delivered(target)
-            }
-        }
-        if r.promote_ready_queued(wall_now)? { did_work = true }
-        if r.pending_count()? > 0 {
-            if r.dispatch(mut workers, mut pool, wall_now, mut next_session_gen, mut ops)? { did_work = true }
-        }
-        // Wake any long-polling `.Next` clients immediately in the same tick!
-        if r.flush_pending_next(std.sys.Clock.now()) { did_work = true }
-
-        // Always synchronize peer poll registrations and execute `Poll.wait` (non-blocking
-        // with timeout 0 whenever work is active) so continuous worker streaming can NEVER
-        // starve listener accepts, signals, live peer control frames, or Discord Waker wakeups.
-        let entries = r.peer_poll_entries()
-        let buffered_ready = false
-        for e in entries {
-            if e.has_ready_frame && !r.has_pending_next(e.id) && !connectors.has_pending_rpc_for_peer(e.id) {
-                let _ = ready_peers.insert(e.id)
-                buffered_ready = true
-            }
-        }
-        let failed_poll_peers = sync_poll_peers(mut poller, mut registered_peers, entries.view_of())
-        for pid in failed_poll_peers {
-            let _ = ops.log_event(LogEvent {
-                level: .Warn,
-                thread_id: .None,
-                component: "server",
-                event: "peer_poll_register_failed",
-                detail: "peer=${pid.value}; dropping un-pollable peer",
-                fields: [std.log.OwnedField.uint("peer", pid.value)],
-            })
-            r.drop_peer(pid)
-            let _ = ready_peers.remove(pid)
-        }
-        let wait_ns = if did_work || buffered_ready || !ready_peers.is_empty() {
-            0u64
-        } else {
-            compute_poll_wait_ns(
-                r, workers, pool, connectors, ops,
-                !entries.is_empty(), listener_state.backoff_until_ns, std.sys.Clock.now(), clamped_wall_now(),
-            )
-        }
-        ready.clear()
-        let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(wait_ns)) catch {
-            std.sys.IoError { kind: .WouldBlock | .TimedOut, .. } => 0u64
-            std.sys.IoError { kind: .Other { code }, .. } if code == std.os.EINTR => 0u64
-            e => fail e
-        }
-        for ev in ready {
-            if ev.token.raw == POLL_TOKEN_LISTENER {
-                listener_state.accept_needed = true
-                continue
-            }
-            if ev.token.raw == POLL_TOKEN_SIGNAL || ev.token.raw == POLL_TOKEN_CONNECTORS {
-                continue
-            }
-            if ev.token.raw < POLL_TOKEN_PEER_BASE { continue }
-            let pid = viz.runtime.wire.PeerId { value: ev.token.raw - POLL_TOKEN_PEER_BASE }
-            if r.has_pending_next(pid) || connectors.has_pending_rpc_for_peer(pid) {
-                // Retire disconnected parked peers immediately and drain any unread bytes
-                // so level-triggered epoll never busy-spins on EOF/HUP.
-                if ev.hangup || ev.error || (ev.readable && !r.probe_parked_peer(pid)) {
-                    r.drop_peer(pid)
-                } else if ev.writable {
-                    let _ = r.flush_parked_peer(pid, std.sys.Clock.now())
-                }
-                continue
-            }
-            let _ = ready_peers.insert(pid)
-        }
+        publish_pending_events(state)
+        if stop { .Stop } else { .Continue }
     }
 }
 
@@ -1667,52 +1186,209 @@ priv enum ServeExit {
     Io(std.sys.IoError)
 }
 
+priv fn viz_server_config() -> http.ServerConfig {
+    http.ServerConfig {
+        config: http.Config {
+            max_body: VIZ_HTTP_MAX_BODY,
+            idle_ms: 60_000u64,
+            write_ms: 30_000u64,
+            max_requests: 0u64,
+        },
+        tick_ms: .Some(SERVER_TICK_MS),
+        drain_ms: SERVER_DRAIN_MS,
+    }
+}
+
+priv fn resolve_server_bearer_token(cfg: ServerListenConfig) -> Option<std.Redacted<str>> needs { std.sys.Env } fails { ConfigError } {
+    let .Some(secret_ref) = cfg.token_env else { return .None }
+    let .Some(raw) = std.sys.Env.var_non_empty(secret_ref.env_var) else {
+        fail .InvalidField {
+            section: "server",
+            field: "token_env",
+            detail: "environment variable '${secret_ref.env_var}' is unset or empty",
+        }
+    }
+    .Some(std.Redacted.new(raw))
+}
+
 priv fn serve_loop(
     lock: StoreLock,
+    state_dir: str,
     sock_path: str,
     blob_dir: str,
     watch: std.sys.SignalWatcher,
-    mut ops: ServerOps,
-    discord_waker_slot: WakerSlot,
-) needs { DiscordTransport, sql.Db, sql.sqlite.Sqlite, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Unix } fails { Error, std.sys.IoError } {
-    let r = Runtime.open(lock, sock_path, ops.config.machine, ops.config.agents, .Some(blob_dir.clone()))?
-    let workers = Vec.new_linear<Worker>()
-    let pool = WarmPool.new(ops.config.idle_timeout_ns)
-    let connectors = ConnectorHub.new(ops.config)
-    defer ConnectorHub.close(move connectors)
-    let run_exit: ServeExit = try {
-        run_serve_loop(mut r, mut workers, mut pool, mut connectors, watch, mut ops, discord_waker_slot)?
-        .Ok
-    } catch {
-        Error.Locked => .Runtime(.Locked)
-        Error.Stale => .Runtime(.Stale)
-        Error.Storage => .Runtime(.Storage)
-        Error.Unavailable => .Runtime(.Unavailable)
-        std.sys.IoError { path, kind } => .Io(std.sys.IoError { path, kind })
+    move ops: ServerOps,
+    tcp_token: Option<std.Redacted<str>>,
+    discord_wake: ServerWakeSlot,
+) needs { DiscordTransport, sql.Db, sql.sqlite.Sqlite, std.tasks.Tasks, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Unix } fails { Error, std.sys.IoError } {
+    std.sys.Process.ignore_sigpipe()
+    let r = Runtime.open(lock, state_dir, ops.config.machine, ops.config.agents, .Some(blob_dir.clone()))?
+    r.recover(clamped_wall_now())?
+    let init_cat = r.catalog()?
+
+    cleanup_stale_socket(sock_path)?
+    let (unix_server, unix_handle) = http.BoundServer.bind_unix(sock_path, viz_server_config())?
+    defer unix_handle.release()
+    defer { let _ = try std.sys.Fs.remove(sock_path) }
+
+    // Bind optional TCP listener BEFORE notify_ready so address/port failures fail fast at startup.
+    let tcp_pair: Option<(http.BoundServer, http.ServerHandle)> = match ops.config.server.listen {
+        .Some(la) => {
+            let tcp_cfg = http.ServerConfig {
+                addr: la.addr,
+                port: la.port,
+                config: http.Config {
+                    max_body: VIZ_HTTP_MAX_BODY,
+                    idle_ms: 60_000u64,
+                    write_ms: 30_000u64,
+                    max_requests: 0u64,
+                },
+                drain_ms: SERVER_DRAIN_MS,
+            }
+            match (try http.BoundServer.bind(tcp_cfg)) {
+                .Ok(pair) => .Some(move pair)
+                .Err(err) => {
+                    unix_server.close()
+                    fail err
+                }
+            }
+        }
+        .None => .None
     }
-    begin_server_shutdown(mut ops, mut r)
-    shutdown_workers_and_children(ops, move workers)
-    let close_res = try Runtime.close(move r)
+
+    let connectors = ConnectorHub.new(ops.config, r.blobs_clone())
+    connectors.sync_bindings(init_cat)
+    let worker_hub = connectors.worker_hub()
+    defer worker_hub.release()
+
+    let sse_hub_cfg = http.SseHubConfig { max_pending_per_conn: 1024u64 }
+    let sse_key = make_sse_hub_key()
+    let state = VizServerState.new(r, .Some(move connectors))
+    let ticker_core = std.sync.Shared.new_mutex(TickerCore {
+        workers: Vec.new_linear<Worker>(),
+        pool: WarmPool.new(ops.config.idle_timeout_ns),
+        ops,
+    })
+
+    let run_exit: ServeExit = provide { http.SseHub.MemoryWithKey(sse_key, sse_hub_cfg), VizWorkerHandler(worker_hub) } {
+        let worker_pool = http.WorkerPool.new(http.WorkerConfig {
+            offload: http.OffloadOptions { max_in_flight: 64u64 },
+            workers: 0u64,
+            max_response_bytes: VIZ_HTTP_MAX_BODY,
+        }) catch {
+            _ => {
+                unix_server.close()
+                if move tcp_pair is .Some((ts, th)) {
+                    ts.close()
+                    th.release()
+                }
+                state.release()
+                std.sync.Shared.release_mutex_with(move ticker_core) { move tc =>
+                    let TickerCore { workers, ops: final_ops, .. } = move tc
+                    shutdown_workers_and_children(final_ops, move workers)
+                }
+                fail Error.Unavailable
+            }
+        }
+        defer worker_pool.release()
+
+        discord_wake.set(.Some(unix_handle.share()))
+        defer discord_wake.set(.None)
+
+        let tcp_bound_ch = std.sync.Channel.new<http.BoundServer>(1u64)
+        defer std.sync.Channel.close_drain(move tcp_bound_ch) { move b => b.close() }
+        let tcp_sock_arg = sock_path.clone()
+        let tcp_tok_arg = tcp_token.clone()
+        scope {
+            let pool_task = fork { worker_pool.run() }
+            let tcp_tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            let tcp_handle_opt: Option<http.ServerHandle> = match move tcp_pair {
+                .Some((tcp_srv, tcp_h)) => match tcp_bound_ch.try_send(move tcp_srv) {
+                    .Ok(_) => {
+                        tcp_tasks.push_linear(fork { run_tcp_proxy(tcp_bound_ch, tcp_sock_arg, tcp_tok_arg) })
+                        .Some(tcp_h)
+                    }
+                    .Err(.Full { item }) | .Err(.Closed { item }) => {
+                        item.close()
+                        tcp_h.release()
+                        .None
+                    }
+                }
+                .None => .None
+            }
+
+            ticker_core.with_mutex { mut tc => tc.ops.notify_ready(std.sys.Clock.now()) }
+
+            let ex_state = state.share()
+            let tick_state = state.share()
+            let tick_core_ref = std.sync.Shared.share(ticker_core)
+            let unix_res: ServeExit = provide {
+                http.WorkerLane.FromPool(worker_pool),
+                http.PipeLane.None,
+                VizExchange(ex_state),
+                VizTicker(tick_state, tick_core_ref),
+            } {
+                try {
+                    unix_server.run_unix_on_signals(watch)?
+                    .Ok
+                } catch {
+                    std.sys.IoError { kind, path } => .Io(std.sys.IoError { kind, path })
+                    http.RouteConflict.Duplicate { .. }
+                    | http.RouteConflict.AmbiguousParam { .. }
+                    | http.RouteConflict.AmbiguousAffix { .. }
+                    | http.RouteConflict.DuplicateRouteId { .. }
+                    | http.RouteConflict.InvalidPattern { .. }
+                    | http.RouteConflict.BacktrackLimitExceeded { .. } => .Runtime(.Unavailable)
+                }
+            }
+            ex_state.release()
+            tick_state.release()
+            std.sync.Shared.release_mutex_with(move tick_core_ref) { move tc =>
+                let TickerCore { workers, ops: final_ops, .. } = move tc
+                shutdown_workers_and_children(final_ops, move workers)
+            }
+
+            if move tcp_handle_opt is .Some(th) {
+                th.shutdown()
+                th.release()
+            }
+            std.Vec.drain_with(move tcp_tasks) { move t => std.tasks.Task.join_ok(move t) }
+            worker_pool.close()
+            std.tasks.Task.join_ok(move pool_task)
+            unix_res
+        }
+    }
+
+    let fatal_err = state.fatal_error()
+    std.sync.Shared.release_mutex_with(move ticker_core) { move tc =>
+        let TickerCore { workers, ops: final_ops, .. } = move tc
+        begin_server_shutdown(mut final_ops)
+        shutdown_workers_and_children(final_ops, move workers)
+    }
+    state.release()
+
+    if fatal_err is .Some(e) { fail e }
     match run_exit {
         .Ok => {}
         .Runtime(e) => fail e
         .Io(io_err) => fail io_err
     }
-    if close_res is .Err(io_err) { fail io_err }
 }
 
 priv fn open_store_and_serve(
     db_path: str,
     lock: StoreLock,
+    state_dir: str,
     sock_path: str,
     blob_dir: str,
     watch: std.sys.SignalWatcher,
-    mut ops: ServerOps,
-    discord_waker_slot: WakerSlot,
-) needs { DiscordTransport, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Unix } fails { Error, std.sys.IoError } {
+    move ops: ServerOps,
+    tcp_token: Option<std.Redacted<str>>,
+    discord_wake: ServerWakeSlot,
+) needs { DiscordTransport, std.tasks.Tasks, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Unix } fails { Error, std.sys.IoError } {
     try {
         provide { sql.sqlite.Open(db_path, .{}) } {
-            serve_loop(lock, sock_path, blob_dir, watch, mut ops, discord_waker_slot)?
+            serve_loop(lock, state_dir, sock_path, blob_dir, watch, move ops, tcp_token, discord_wake)?
         }
     } catch {
         Error.Locked => fail .Locked
@@ -1727,6 +1403,11 @@ priv fn open_store_and_serve(
 pub fn serve(state: str, config: str) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.TlsRoots, std.sys.Unix } fails { Error, ConfigError, SystemdStartupError, std.sys.IoError } {
     let systemd = SystemdBridge.from_current_process()?
     let ops = ServerOps.from_file(state, config, move systemd)?
+    let tcp_token: Option<std.Redacted<str>> = if ops.config.server.listen.is_some() {
+        resolve_server_bearer_token(ops.config.server)?
+    } else {
+        Option.None
+    }
     let watch = std.sys.Signals.open([.Term, .Int])?
     defer std.sys.Signals.close(move watch)?
     if !std.sys.Fs.exists(state)? {
@@ -1755,17 +1436,14 @@ pub fn serve(state: str, config: str) needs { std.tasks.Tasks, std.sys.Clock, st
             http.ClientFetch(http.ClientFetchConfig.default()),
         } {
             ops.enable_ambient_server_log()
-            let LiveDiscordSetup { bus, rest_in, rest_out_tx, ws_cmd_in, waker } = live_discord_setup()
-            defer std.sync.Channel.release(move rest_in)
-            defer std.sync.Sink.release(move rest_out_tx)
+            let LiveDiscordSetup { bus, ws_cmd_in, wake } = live_discord_setup()
             defer std.sync.Channel.close_drain(move ws_cmd_in) { move cmd => LiveWsOpenCmd.release(move cmd) }
-            defer waker.release()
+            defer wake.release()
             let exit_err: ServeExit = scope {
-                let rest_worker = fork { live_rest_worker(rest_in, rest_out_tx, waker) }
-                let ws_worker = fork { live_ws_supervisor(ws_cmd_in, waker) }
-                let res: ServeExit = provide { LiveDiscordTransport(move bus) } {
+                let ws_worker = fork { live_ws_supervisor(ws_cmd_in, wake) }
+                let res: ServeExit = provide { LiveDiscordTransport(bus) } {
                     try {
-                        open_store_and_serve(db_path, lock, sock_path, blob_dir, watch, mut ops, waker)?
+                        open_store_and_serve(db_path, lock, state, sock_path, blob_dir, watch, move ops, tcp_token, wake)?
                         .Ok
                     } catch {
                         Error.Locked => .Runtime(.Locked)
@@ -1775,8 +1453,8 @@ pub fn serve(state: str, config: str) needs { std.tasks.Tasks, std.sys.Clock, st
                         std.sys.IoError { path, kind } => .Io(std.sys.IoError { path, kind })
                     }
                 }
-                // `LiveDiscordBus` is closed before joining background workers; `StoreLock` releases on return.
-                std.tasks.Task.join_ok(move rest_worker)
+                bus.close_all()
+                LiveDiscordBus.release(move bus)
                 std.tasks.Task.join_ok(move ws_worker)
                 res
             }

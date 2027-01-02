@@ -63,7 +63,7 @@ priv fn write_thread_output(
     c: viz.core.client.Client,
     thread: viz.core.Thread,
     mode: ThreadOutputMode,
-) needs { std.sys.Stdio } fails { viz.runtime.wire.Failure, std.sys.IoError } {
+) needs { std.sys.Stdio } fails { viz.runtime.ClientFailure, std.sys.IoError } {
     match mode {
         .Json => write_thread_json(c, thread)?
         .PlainId => std.sys.Stdio.write_out("${thread.value}\n")?
@@ -73,8 +73,8 @@ priv fn write_thread_output(
 
 fn connectors_command(
     json: bool,
-    mut link: viz.runtime.wire.PeerLink,
-) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { viz.runtime.wire.Failure, std.sys.IoError } {
+    mut link: viz.runtime.HttpClient,
+) needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { viz.runtime.ClientFailure, std.sys.IoError } {
     let items = link.connectors()?
     if json {
         write_json_line(items)?
@@ -105,9 +105,9 @@ fn connectors_command(
 fn bot_command(
     action: BotAction,
     json: bool,
-    mut link: viz.runtime.wire.PeerLink,
+    mut link: viz.runtime.HttpClient,
     mut c: viz.core.client.Client,
-) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
+) needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
     match action {
         .Create { dir, instructions, connector, project, title } => {
             let project_opt: Option<viz.core.Project> = match project {
@@ -168,9 +168,9 @@ fn bot_command(
 fn watch_command(
     action: WatchAction,
     json: bool,
-    mut link: viz.runtime.wire.PeerLink,
+    mut link: viz.runtime.HttpClient,
     mut c: viz.core.client.Client,
-) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
+) needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
     match action {
         .Add { mode, from, targets } => {
             let .Some(from_ref) = from else { fail NotFound {} }
@@ -217,9 +217,9 @@ fn message_command(
     to: TargetRef,
     text: str,
     json: bool,
-    mut link: viz.runtime.wire.PeerLink,
+    mut link: viz.runtime.HttpClient,
     mut c: viz.core.client.Client,
-) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
+) needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
     let from_target = c.locate(from.as_key())?
     let to_target = c.locate(to.as_key())?
     let cmd = c.issue(.RelayMessage { from: from_target.thread, to: to_target.thread, body: text.clone() })
@@ -379,7 +379,7 @@ fn write_wait_output(
     }
 }
 
-priv const WAIT_LONG_POLL_MS: u64 = 5_000u64
+priv const WAIT_SSE_IDLE_MS: u64 = 500u64
 
 fn wait_command(
     targets: Vec<TargetRef>,
@@ -387,15 +387,30 @@ fn wait_command(
     brief: bool,
     format: OutputFormat,
     deadline: Option<u64>,
-    mut link: viz.runtime.wire.PeerLink,
+    mut link: viz.runtime.HttpClient,
     mut c: viz.core.client.Client,
-) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
+) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
     let json = format == .Json
     let resolved: Vec<viz.core.Target> = []
     for key in targets {
         let t = c.locate(key.as_key())?
         if !resolved.contains(t) { resolved.push(t) }
     }
+    let idle_ms = match deadline {
+        .Some(end_ns) => {
+            let now = std.sys.Clock.now()
+            if now >= end_ns {
+                let init_states: Vec<WaitThreadJson> = [wait_state_row(c, t) for t in resolved]
+                write_wait_output(mode, WaitOutputOptions { brief, json, timed_out: true }, move init_states)?
+                return EXIT_TIMEOUT
+            }
+            let rem_ms = ((end_ns - now).saturating_add(999_999u64)) / 1_000_000u64
+            std.num.max(1u64, std.num.min(WAIT_SSE_IDLE_MS, rem_ms))
+        }
+        .None => WAIT_SSE_IDLE_MS
+    }
+    let events = link.open_events(.Some(c.snapshot().sync_seq), idle_ms)?
+    defer events.close()
     loop {
         let states: Vec<WaitThreadJson> = []
         for t in resolved {
@@ -411,37 +426,10 @@ fn wait_command(
             write_wait_output(mode, WaitOutputOptions { brief, json, timed_out: false }, move states)?
             return if has_deleted { EXIT_FAILURE } else { EXIT_OK }
         }
-        if deadline is .Some(end_ns) {
-            let now = std.sys.Clock.now()
-            if now >= end_ns {
-                write_wait_output(mode, WaitOutputOptions { brief, json, timed_out: true }, move states)?
-                return EXIT_TIMEOUT
-            }
+        if deadline is .Some(end_ns) && std.sys.Clock.now() >= end_ns {
+            write_wait_output(mode, WaitOutputOptions { brief, json, timed_out: true }, move states)?
+            return EXIT_TIMEOUT
         }
-        // Long-poll directly on server `.Next { wait_ms }` — zero Clock.sleep polling!
-        let refresh_res = match deadline {
-            .Some(end_ns) => {
-                let now = std.sys.Clock.now()
-                if now >= end_ns {
-                    write_wait_output(mode, WaitOutputOptions { brief, json, timed_out: true }, move states)?
-                    return EXIT_TIMEOUT
-                }
-                let rem_ns = end_ns - now
-                let wait_ms = std.num.max(1u64, std.num.min(WAIT_LONG_POLL_MS, (rem_ns + 999_999u64) / 1_000_000u64))
-                try link.refresh_within(mut c, rem_ns, wait_ms)
-            }
-            .None => try link.refresh(mut c, WAIT_LONG_POLL_MS)
-        }
-        match refresh_res {
-            .Ok(_) => {}
-            .Err(.Transport(.TimedOut)) => {
-                if deadline is .Some(end_ns) && std.sys.Clock.now() >= end_ns {
-                    write_wait_output(mode, WaitOutputOptions { brief, json, timed_out: true }, move states)?
-                    return EXIT_TIMEOUT
-                }
-                fail .Transport(.TimedOut)
-            }
-            .Err(err) => fail err
-        }
+        let _ = events.pump_into(mut link, mut c)?
     }
 }

@@ -14,7 +14,7 @@ priv struct DiscordReactJson {
     priv reacted: bool
 }
 
-priv fn report_connector_failure(err: viz.runtime.wire.Failure) -> u8 needs { std.sys.Stdio } {
+priv fn report_connector_failure(err: viz.runtime.ClientFailure) -> u8 needs { std.sys.Stdio } {
     match err {
         .Connector { kind, message } => {
             std.sys.Stdio.eprintln("connector error: $message")
@@ -26,10 +26,6 @@ priv fn report_connector_failure(err: viz.runtime.wire.Failure) -> u8 needs { st
         .Transport(.TimedOut) => {
             std.sys.Stdio.eprintln("timed out waiting for connector response")
             EXIT_TIMEOUT
-        }
-        .Transport(.Busy) => {
-            std.sys.Stdio.eprintln("server busy")
-            EXIT_REFUSED
         }
         _ => {
             std.sys.Stdio.eprintln("connection lost while talking to connector")
@@ -46,8 +42,8 @@ fn discord_send_command(
     prompt: PromptSource,
     attachments: [PathArg],
     json: bool,
-    mut link: viz.runtime.wire.PeerLink,
-) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { Exit, std.sys.IoError } {
+    mut link: viz.runtime.HttpClient,
+) -> u8 needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { Exit, std.sys.IoError } {
     let text = read_prompt(prompt, attachments.len > 0)?
     let uploads = ingest_connector_uploads(attachments, mut link)?
     let caller = caller_arg.map { move c => viz.core.Thread { value: c.value } }
@@ -107,8 +103,8 @@ fn discord_read_command(
     limit: viz.core.DiscordReadLimit,
     before: Option<viz.core.DiscordMessageId>,
     json: bool,
-    mut link: viz.runtime.wire.PeerLink,
-) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
+    mut link: viz.runtime.HttpClient,
+) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { std.sys.IoError } {
     let caller = caller_arg.map { move c => viz.core.Thread { value: c.value } }
     let msgs = link.discord_read(channel, profile, caller, limit, before) catch {
         err => return report_connector_failure(err)
@@ -128,8 +124,8 @@ fn discord_react_command(
     message: viz.core.DiscordMessageId,
     emoji: viz.core.ReactionEmoji,
     json: bool,
-    mut link: viz.runtime.wire.PeerLink,
-) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
+    mut link: viz.runtime.HttpClient,
+) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { std.sys.IoError } {
     let caller = caller_arg.map { move c => viz.core.Thread { value: c.value } }
     link.discord_react(channel, profile, caller, message, emoji) catch {
         err => return report_connector_failure(err)

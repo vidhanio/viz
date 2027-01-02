@@ -317,13 +317,13 @@ owners = ["not-a-snowflake"]
 """)
     assert bad_sf_err is .InvalidField { section: "connectors.discord.main", field: "owners", .. }
 
-    // 3. Bad [machines.*]: missing host, duplicate ID, SSH option injection.
+    // 3. Bad [machines.*]: missing url/host, duplicate ID, SSH option injection.
     let assert .Err(missing_host_err) = try LoadedConfig.from_toml("""
 harness = "/bin/agent"
 [machines.box1]
 id = 2
 """)
-    assert missing_host_err == .MissingField { section: "machines.box1", field: "host" }
+    assert missing_host_err == .MissingField { section: "machines.box1", field: "url or host" }
 
     let assert .Err(dup_id_err) = try LoadedConfig.from_toml("""
 harness = "/bin/agent"
@@ -362,7 +362,7 @@ host = "primary.example.com"
     assert s_custom.machine == viz.core.Machine { value: 2u64 }
     assert s_custom.machines.len() == 1
     assert s_custom.machines[0].id == viz.core.Machine { value: 1u64 }
-    assert s_custom.machines[0].ssh.destination() == "primary.example.com"
+    assert s_custom.machines[0].display_target() == "primary.example.com"
 
     // Invalid machine_id values (0, negative, string) rejected cleanly.
     assert (try LoadedConfig.from_toml("machine_id = 0\nharness = \"/bin/agent\"\n")) is .Err(.InvalidField { section: "root", field: "machine_id", .. })
@@ -440,7 +440,7 @@ user = "ops"
         assert loaded_remotes.len() == 1
         assert loaded_remotes[0].name == "remote"
         assert loaded_remotes[0].id == viz.core.Machine { value: 4u64 }
-        assert loaded_remotes[0].ssh.destination() == "ops@remote.test"
+        assert loaded_remotes[0].display_target() == "ops@remote.test"
 
         // Client-only config with [machines.*] and NO [harnesses.*] loads cleanly.
         std.sys.write_text("/etc/viz/client-only.toml", """
@@ -504,4 +504,30 @@ available = true
     assert explicit_disabled_default.resolve_endpoint(viz.core.AgentSelection {
         harness: .Some(viz.core.HarnessName.parse("on")?)
     })?.program == "/bin/on"
+}
+
+test "server listen config validates [server] listen and token_env and rejects raw tokens" {
+    let cfg = LoadedConfig.from_toml("""
+harness = "/bin/agent"
+[server]
+listen = "127.0.0.1:7337"
+token_env = "VIZ_API_TOKEN"
+""")?
+    assert(cfg.server.listen_raw == .Some("127.0.0.1:7337"))
+    assert(cfg.server.listen == .Some(ListenAddr { addr: http.LOOPBACK, port: 7337u16 }))
+    assert(cfg.server.token_env == .Some(SecretRef { env_var: "VIZ_API_TOKEN" }))
+
+    let secret = "sk-raw-api-token-999"
+    let assert .Err(raw_err) = try LoadedConfig.from_toml("""
+harness = "/bin/agent"
+[server]
+listen = "127.0.0.1:7337"
+token = "$secret"
+""")
+    assert(raw_err == .RawTokenForbidden { section: "server", field: "token" })
+    assert(!std.text.show(raw_err).contains(secret))
+
+    assert((try LoadedConfig.from_toml("harness = \"/bin/agent\"\n[server]\ntoken_env = \"VIZ_API_TOKEN\"\n")) is .Err(.MissingField { section: "server", field: "listen" }))
+    assert((try LoadedConfig.from_toml("harness = \"/bin/agent\"\n[server]\nlisten = \"not-a-host-port\"\n")) is .Err(.InvalidField { section: "server", field: "listen", .. }))
+    assert((try LoadedConfig.from_toml("harness = \"/bin/agent\"\n[server]\nlisten = \"127.0.0.1:0\"\n")) is .Err(.InvalidField { section: "server", field: "listen", .. }))
 }

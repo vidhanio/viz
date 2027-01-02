@@ -47,7 +47,6 @@ Examples:
   viz server connectors --json
   viz server logs 1 --limit 50 --json
   viz server validate --json
-  viz server stdio
   viz machines --json
   viz --machine remote run "Check remote status"
   viz list --all-machines --json
@@ -352,8 +351,6 @@ pub enum DiscordCliAction {
 pub enum ServerAction {
     /// Run the local viz server.
     Run
-    /// Serve framed transport requests over stdin/stdout (for SSH federation).
-    Stdio
     /// Read offline structured diagnostic logs for the server or one thread.
     Logs {
         @cli.Command(value_name: "N", help: "Maximum number of recent log records to display (default: 100)")

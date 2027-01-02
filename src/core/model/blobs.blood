@@ -22,14 +22,14 @@ impl std.Show for BlobDigestStr {
 
 /// Validated 64-character lowercase hexadecimal SHA-256 content digest.
 @sealed
-@derive(Eq, Ord, Hash, Show, bind.Pack, std.Json)
+@derive(Eq, Ord, Hash, Show, std.Json)
 @std.Json(transparent)
 pub struct BlobDigest {
     pub value: BlobDigestStr
 }
 
 /// Content-addressed reference to an immutable stored blob.
-@derive(Eq, Ord, Hash, Show, bind.Pack, std.Json)
+@derive(Eq, Ord, Hash, Show, std.Json)
 pub struct BlobRef {
     pub digest: BlobDigest
     pub size_bytes: u64
@@ -38,14 +38,14 @@ pub struct BlobRef {
 }
 
 /// Ordered attachment slot preserving explicit position alongside its blob reference.
-@derive(Eq, Ord, Hash, Show, bind.Pack, std.Json)
+@derive(Eq, Ord, Hash, Show, std.Json)
 pub struct AttachmentSlot {
     pub position: u64
     @std.Json(flatten) pub blob: BlobRef
 }
 
 /// Domain errors returned by content-addressed blob storage operations.
-@derive(Copy, Eq, Show, bind.Pack)
+@derive(Copy, Eq, Show, std.Json)
 pub enum BlobError {
     NotFound
     DigestMismatch

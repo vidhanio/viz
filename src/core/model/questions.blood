@@ -1,16 +1,16 @@
 namespace viz.core
 
 /// Monotonic server-assigned identifier for a pending or resolved question.
-@derive(Copy, Eq, Ord, Hash, bind.Pack, std.Json)
+@derive(Copy, Eq, Ord, Hash, std.Json)
 @std.Json(transparent)
 pub struct QuestionId { pub value: u64 }
 
 /// One selectable choice offered by a permission question.
-@derive(Eq, bind.Pack, std.Json)
+@derive(Eq, std.Json)
 pub struct PermissionChoice { pub id: str, pub label: str }
 
 /// Typed kind of interactive question raised by an agent.
-@derive(Eq, bind.Pack, std.Json)
+@derive(Eq, std.Json)
 @std.Json(tag: "kind", rename_all: "snake_case")
 pub enum QuestionKind {
     Permission { title: str, options: Vec<PermissionChoice> }
@@ -25,7 +25,7 @@ pub fn QuestionKind.url(message: str, raw_url: str) -> QuestionKind fails { std.
 }
 
 /// Typed field value submitted in response to a form question.
-@derive(Eq, bind.Pack, std.Json)
+@derive(Eq, std.Json)
 pub enum FormValue {
     Str(str)
     Int(i64)
@@ -128,7 +128,7 @@ pub fn FormValue.matches_schema_type(val: FormValue, schema_json: str, key: str)
 }
 
 /// Typed answer submitted by a user, client, or script.
-@derive(Eq, bind.Pack)
+@derive(Eq, std.Json)
 pub enum AnswerValue {
     AllowOption(str)
     FormSubmit(Vec<(str, FormValue)>)
@@ -137,7 +137,7 @@ pub enum AnswerValue {
 }
 
 /// Lifecycle state of a tracked question.
-@derive(Copy, Eq, Hash, Show, bind.Pack)
+@derive(Copy, Eq, Hash, Show, std.Json)
 pub enum QuestionStatus { Pending, Answered, Declined, Cancelled }
 
 pub fn QuestionStatus.as_str(s: QuestionStatus) -> str {
@@ -150,7 +150,7 @@ pub fn QuestionStatus.as_str(s: QuestionStatus) -> str {
 }
 
 /// Server-owned record of a pending question asked on a thread.
-@derive(Eq, bind.Pack, std.Json)
+@derive(Eq, std.Json)
 pub struct PendingQuestion {
     pub id: QuestionId
     @std.Json(flatten) pub target: Target
@@ -218,7 +218,7 @@ pub fn format_answer_command(q: PendingQuestion, machine: Option<MachineName> = 
 }
 
 /// Kind of live background task reported by an agent worker.
-@derive(Copy, Eq, Show, bind.Pack, std.Json)
+@derive(Copy, Eq, Show, std.Json)
 @std.Json(rename_all: "snake_case")
 pub enum TaskKind { Tool, Terminal }
 
@@ -230,7 +230,7 @@ pub fn TaskKind.as_str(k: TaskKind) -> str {
 }
 
 /// Selector targeting either an exact `(kind, id)` task or an unambiguous bare `id`.
-@derive(Eq, bind.Pack)
+@derive(Eq, std.Json)
 pub enum TaskSelector {
     Exact { kind: TaskKind, id: TaskId }
     ById(TaskId)
@@ -256,7 +256,7 @@ impl cli.Value for TaskSelector {
 
 /// Identifier of a live tool or terminal task reported by an agent worker.
 @sealed
-@derive(Eq, Ord, Hash, Show, bind.Pack, std.Json)
+@derive(Eq, Ord, Hash, Show, std.Json)
 @std.Json(transparent)
 pub struct TaskId { pub value: LabelStr }
 
@@ -266,7 +266,7 @@ pub fn TaskId.parse(raw: str) -> TaskId fails { std.Malformed } {
 }
 
 /// Lifecycle status of a live background task.
-@derive(Copy, Eq, Hash, Show, bind.Pack, std.Json)
+@derive(Copy, Eq, Hash, Show, std.Json)
 @std.Json(rename_all: "snake_case")
 pub enum TaskStatus { Pending, Running, Cancelling, Completed, Cancelled, Failed }
 
@@ -298,7 +298,7 @@ pub fn TaskStatus.from_acp_str(raw: str) -> TaskStatus {
 }
 
 /// Severity of an agent notice or unsolicited background output entry.
-@derive(Copy, Eq, Hash, Show, bind.Pack, std.Json)
+@derive(Copy, Eq, Hash, Show, std.Json)
 @std.Json(rename_all: "snake_case")
 pub enum NoticeSeverity { Info, Warning, Error, Output }
 
@@ -322,12 +322,12 @@ pub fn NoticeSeverity.from_acp_str(raw: str) -> NoticeSeverity {
 }
 
 /// Monotonic worker session generation tagging provenance of live activity entries.
-@derive(Copy, Eq, Ord, Hash, Show, bind.Pack, std.Json)
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
 @std.Json(transparent)
 pub struct SessionGen { pub value: u64 }
 
 /// Live tool or terminal task tracked with session provenance.
-@derive(Eq, bind.Pack, std.Json)
+@derive(Eq, std.Json)
 pub struct BackgroundTask {
     pub id: TaskId
     @std.Json(flatten) pub target: Target
@@ -343,7 +343,7 @@ pub struct BackgroundTask {
 }
 
 /// Agent notice or unsolicited background output attributed to its originating session.
-@derive(Eq, bind.Pack, std.Json)
+@derive(Eq, std.Json)
 pub struct NoticeEntry {
     @std.Json(flatten) pub target: Target
     pub severity: NoticeSeverity
@@ -356,7 +356,7 @@ pub struct NoticeEntry {
 }
 
 /// Slash command advertised by an active agent session for a thread.
-@derive(Eq, bind.Pack, std.Json)
+@derive(Eq, std.Json)
 pub struct AgentCommandInfo {
     @std.Json(flatten) pub target: Target
     pub name: str

@@ -230,50 +230,47 @@ test "uncertain worktree admission preserves worktree when server drops after St
 
         let (code, stderr_out, saw_start_thread) = scope {
             let srv = fork {
-                let listener = viz.runtime.wire.Listener.bind(srv_sock)?
-                defer {
-                    let close_res: Option<()> = try viz.runtime.wire.Listener.close(move listener)
-                    let _ = close_res
-                }
-                let pid = listener.accept(0u64)?
-                let poller = std.sys.Poll.open()?
-                defer {
-                    let pclose: Option<()> = try std.sys.Poll.close(mut poller)
-                    let _ = pclose
-                }
-                let entries = listener.peer_poll_entries()
-                if !entries.is_empty() {
-                    std.sys.Poll.register(mut poller, entries[0].fd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
-                }
-                let ready = Vec.with_capacity<std.sys.PollEvent>(1u64)
+                let listener = std.sys.Unix.listen(srv_sock, 4i32)?
+                defer std.sys.Net.close_quiet(move listener)
                 let machine = viz.core.Machine { value: 1 }
+                let health_body = std.json.encode(viz.runtime.HealthResponse {
+                    machine,
+                    instance: viz.core.StoreId { value: 1 },
+                    version: viz.runtime.API_VERSION,
+                })
+                let snap_body = std.json.encode(viz.core.Snapshot { machine })
                 let saw_start = false
-                for _ in 0u64..100u64 {
-                    let read_opt: Option<Option<viz.runtime.wire.Request>> = try listener.read(pid, 0u64)
-                    match read_opt {
-                        .Some(.Some(.Hello(_))) => {
-                            let ok: Option<()> = try listener.write(pid, .Welcome(machine, viz.core.StoreId { value: 1 }), 0u64)
-                            if ok.is_none() { break }
-                        }
-                        .Some(.Some(.Subscribe)) => {
-                            let ok: Option<()> = try listener.write(pid, .Snapshot(viz.core.Snapshot { machine }), 0u64)
-                            if ok.is_none() { break }
-                        }
-                        .Some(.Some(.Submit(cmd))) => {
-                            if cmd.intent is .StartThread { .. } {
-                                // Simulate durable StartThread reception followed by immediate
-                                // connection drop before Reply reaches the client!
-                                saw_start = true
-                                listener.drop_peer(pid)
+                for _ in 0u64..8u64 {
+                    let conn = std.sys.Unix.accept(listener)?
+                    defer std.sys.Net.close_quiet(move conn)
+                    let req_buf = std.bytes.Bytes.new()
+                    let chunk = std.bytes.Bytes.new()
+                    for _ in 0u64..32u64 {
+                        chunk.clear()
+                        let n = (try std.sys.Net.recv(conn, mut chunk)).ok() ?? 0u64
+                        if n == 0u64 { break }
+                        req_buf.push_bytes(chunk.view_of())
+                        let txt = std.text.from_utf8_lossy(req_buf.view_of())
+                        if txt.contains("\r\n\r\n") {
+                            if txt.starts_with("POST /v1/commands ") {
+                                if txt.contains("StartThread") { break }
+                            } else {
                                 break
                             }
                         }
-                        .Some(.Some(_)) => {}
-                        .Some(.None) => {
-                            ready.clear()
-                            let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(std.time.seconds(5).ns.to_u64()))?
-                        }
-                        .None => break
+                    }
+                    let req_text = std.text.from_utf8_lossy(req_buf.view_of())
+                    if req_text.starts_with("GET /v1/health ") {
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${health_body.len()}\r\nConnection: close\r\n\r\n$health_body"
+                        let _ = try std.sys.Net.send(conn, std.bytes.of_str(resp).view_of())
+                    } else if req_text.starts_with("GET /v1/snapshot ") {
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${snap_body.len()}\r\nConnection: close\r\n\r\n$snap_body"
+                        let _ = try std.sys.Net.send(conn, std.bytes.of_str(resp).view_of())
+                    } else if req_text.starts_with("POST /v1/commands ") {
+                        // Simulate durable StartThread reception followed by immediate
+                        // connection drop before Reply reaches the client!
+                        saw_start = true
+                        break
                     }
                 }
                 saw_start

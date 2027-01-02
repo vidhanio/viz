@@ -43,7 +43,7 @@ priv fn write_transcript(page: view viz.core.Page, mut out: std.io.StdoutWriter)
     last
 }
 
-fn show_command(thread: TargetRef, mode: Option<ShowPage>, limit_opt: Option<PageLimit>, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
+fn show_command(thread: TargetRef, mode: Option<ShowPage>, limit_opt: Option<PageLimit>, json: bool, mut link: viz.runtime.HttpClient, mut c: viz.core.client.Client) needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
     let key = thread.as_key()
     if mode.is_none() && limit_opt.is_none() {
         history(key, json, mut link, mut c)?
@@ -58,7 +58,7 @@ fn show_command(thread: TargetRef, mode: Option<ShowPage>, limit_opt: Option<Pag
         .Some(.At(entry)) => viz.core.client.page(t.thread, .At, entry.value, limit)
         .Some(.Turn(rev)) => viz.core.client.page(t.thread, .Turn, rev.value, limit)
     }
-    let page = link.read(mut c, query)?
+    let page = link.history(query)?
     if json {
         write_json_line(page.entries)?
         return
@@ -74,9 +74,9 @@ fn search_command(
     before: Option<u64>,
     limit_opt: Option<PageLimit>,
     json: bool,
-    mut link: viz.runtime.wire.PeerLink,
+    mut link: viz.runtime.HttpClient,
     mut c: viz.core.client.Client,
-) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
+) needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
     let wire_scope: viz.core.Scope = match scope {
         .All => .All
         .Thread(key) => .Thread(c.locate(key.as_key())?.thread)
@@ -85,7 +85,7 @@ fn search_command(
     let cursor: u64 = before ?? 0u64
     let limit: u64 = if limit_opt is .Some(parsed) { parsed.value } else { 24 }
     let query = viz.core.client.search(wire_scope, term, cursor, limit)?
-    let page = link.read(mut c, query)?
+    let page = link.history(query)?
     if json {
         write_json_line(page.entries)?
         return
@@ -100,9 +100,9 @@ fn search_command(
 
 // Fix the final entry before walking forward so a busy conversation cannot
 // extend a history invocation indefinitely.
-fn history(key: str, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
+fn history(key: str, json: bool, mut link: viz.runtime.HttpClient, mut c: viz.core.client.Client) needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
     let t = c.locate(key)?
-    let tail_page = link.read(mut c, viz.core.client.page(t.thread, .Before, 0, 1))?
+    let tail_page = link.history(viz.core.client.page(t.thread, .Before, 0, 1))?
     if tail_page.entries.is_empty() {
         if json { std.sys.Stdio.write_out("[]\n")? }
         return
@@ -112,7 +112,7 @@ fn history(key: str, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz
     let out = std.io.StdoutWriter.new()
     let cursor: u64 = 0
     while cursor < last {
-        let page = link.read(mut c, viz.core.client.page(t.thread, .After, cursor, last - cursor))?
+        let page = link.history(viz.core.client.page(t.thread, .After, cursor, last - cursor))?
         if page.entries.is_empty() { fail .Transport(.Closed("")) }
         let next_cursor = if json {
             let cur = cursor
@@ -134,7 +134,7 @@ priv struct TurnState {
     priv diagnostic: str
 }
 
-priv fn turn_state_from_page(page: view viz.core.Page) -> TurnState fails { viz.runtime.wire.Failure } {
+priv fn turn_state_from_page(page: view viz.core.Page) -> TurnState fails { viz.runtime.ClientFailure } {
     let assistant_text = ""
     let found_state: Option<(viz.core.Status, str)> = .None
     for e in page.entries {
@@ -288,7 +288,7 @@ priv fn emit_follow_slice(text: str, json: bool, mut full_output: str) needs { s
     }
 }
 
-priv const FOLLOW_LONG_POLL_MS: u64 = 5_000u64
+priv const FOLLOW_SSE_IDLE_MS: u64 = 5_000u64
 
 priv fn emit_turn_chunks(
     chunks: [viz.core.client.StreamedChunk],
@@ -348,12 +348,14 @@ fn follow_sent(
     op: viz.core.Operation,
     turn: viz.core.Revision,
     json: bool,
-    mut link: viz.runtime.wire.PeerLink,
+    mut link: viz.runtime.HttpClient,
     mut c: viz.core.client.Client,
     machine: Option<viz.core.MachineName> = .None,
-) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { viz.runtime.wire.Failure, std.sys.IoError } {
+) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { viz.runtime.ClientFailure, std.sys.IoError } {
     c.watch_chunks(.Some(op))
     defer c.watch_chunks(.None)
+    let events = link.open_events(.Some(c.snapshot().sync_seq), FOLLOW_SSE_IDLE_MS)?
+    defer events.close()
     let offset: u64 = 0
     let full_output = ""
     loop {
@@ -380,7 +382,7 @@ fn follow_sent(
                 return finish_follow_exit(target, turn, label, diag, code, json, move full_output)?
             }
         } else if c.snapshot().revision >= turn {
-            let page = link.read(mut c, viz.core.client.page(target.thread, .Turn, turn.value, std.i64.MAX.to_u64()))?
+            let page = link.history(viz.core.client.page(target.thread, .Turn, turn.value, std.i64.MAX.to_u64()))?
             let state = turn_state_from_page(page)?
             offset = emit_turn_chunks(chunks.view_of(), state.output, json, mut offset, mut full_output)?
             if state.exit_code.is_none() && has_pending_question(c, target) {
@@ -395,8 +397,7 @@ fn follow_sent(
         } else if has_pending_question(c, target) && check_pending_question_exit(c, target, turn, "", json, machine)? {
             return EXIT_REFUSED
         }
-        // Long-poll directly on server `.Next { wait_ms }` — zero Clock.sleep polling!
-        let _ = link.refresh(mut c, FOLLOW_LONG_POLL_MS)?
+        let _ = events.pump_into(mut link, mut c)?
     }
 }
 
@@ -404,10 +405,10 @@ fn complete_submission(
     target: viz.core.Target,
     cmd_id: viz.core.Operation,
     json: bool,
-    mut link: viz.runtime.wire.PeerLink,
+    mut link: viz.runtime.HttpClient,
     mut c: viz.core.client.Client,
     machine: Option<viz.core.MachineName> = .None,
-) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { viz.runtime.wire.Failure, std.sys.IoError } {
+) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { viz.runtime.ClientFailure, std.sys.IoError } {
     let .Some(resolved) = c.take_outcome(cmd_id) else { fail .Transport(.Closed("")) }
     let .Accepted(turn_rev) = resolved.result else { fail .Transport(.Closed("")) }
     let .Some(disp) = resolved.disposition else { fail .Transport(.Closed("")) }
@@ -420,6 +421,8 @@ fn complete_submission(
             c.watch_steering(.Some(qid))
             defer c.watch_steering(.None)
             refresh_to_sync(mut link, mut c, resolved.sync_seq)?
+            let events = link.open_events(.Some(c.snapshot().sync_seq), FOLLOW_SSE_IDLE_MS)?
+            defer events.close()
             loop {
                 if c.take_steering_resolution(qid) is .Some((outcome, note)) {
                     return write_steering_resolved(target, qid, outcome, note, json)?
@@ -466,7 +469,7 @@ fn complete_submission(
                         return EXIT_INTERRUPTED
                     }
                 }
-                let _ = link.refresh(mut c, FOLLOW_LONG_POLL_MS)?
+                let _ = events.pump_into(mut link, mut c)?
             }
         }
         .Queued(_) => {
@@ -491,7 +494,7 @@ struct FollowOptions {
     json: bool
 }
 
-fn follow(key: str, move prompt: str, attachments: [PathArg], options: FollowOptions, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client, machine: Option<viz.core.MachineName> = .None) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, Exit, viz.runtime.wire.Failure, std.sys.IoError } {
+fn follow(key: str, move prompt: str, attachments: [PathArg], options: FollowOptions, mut link: viz.runtime.HttpClient, mut c: viz.core.client.Client, machine: Option<viz.core.MachineName> = .None) -> u8 needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, Exit, viz.runtime.ClientFailure, std.sys.IoError } {
     let t = c.locate(key)?
     let slots = ingest_attachments(attachments, mut link)?
     let cmd = match options.mode {

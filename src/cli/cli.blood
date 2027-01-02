@@ -63,32 +63,21 @@ priv fn prevalidate_run_args(move args: RunArgs) -> RunArgs needs { std.sys.Stdi
     move args
 }
 
-/// Loops `link.refresh` until the client's `sync_seq` catches up to `target_sync`
-/// (from `Reply.sync_seq`), with no arbitrary batch-count limit.
+/// Refreshes the client snapshot from `GET /v1/snapshot` after a committed command.
 fn refresh_to_sync(
-    mut link: viz.runtime.wire.PeerLink,
+    mut link: viz.runtime.HttpClient,
     mut c: viz.core.client.Client,
-    target_sync: viz.core.SyncSeq,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { viz.runtime.wire.Failure } {
-    while c.snapshot().sync_seq < target_sync {
-        let delivery = link.refresh(mut c)?
-        if delivery == .Idle {
-            if c.snapshot().sync_seq < target_sync { fail .Transport(.Closed("")) }
-            return
-        }
-        if delivery == .Snapshot {
-            return
-        }
-    }
+    _target_sync: viz.core.SyncSeq,
+) needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { viz.runtime.ClientFailure } {
+    link.sync_snapshot(mut c)?
 }
 
 fn refresh_after_perform(
-    mut link: viz.runtime.wire.PeerLink,
+    mut link: viz.runtime.HttpClient,
     mut c: viz.core.client.Client,
-    id: viz.core.Operation,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { viz.runtime.wire.Failure } {
-    let target_sync = c.sync_seq_of(id) ?? viz.core.SyncSeq { value: 0 }
-    refresh_to_sync(mut link, mut c, target_sync)?
+    _id: viz.core.Operation,
+) needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { viz.runtime.ClientFailure } {
+    link.sync_snapshot(mut c)?
 }
 
 priv fn wait_deadline_remaining(deadline: Option<u64>) -> Option<u64> needs { std.sys.Clock } {
@@ -102,20 +91,20 @@ priv fn execute(
     caller: Option<PositiveId>,
     json: bool,
     deadline: Option<u64>,
-    mut link: viz.runtime.wire.PeerLink,
+    mut link: viz.runtime.HttpClient,
     mut client: viz.core.client.Client,
     machine: Option<viz.core.MachineName> = .None,
-) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, Exit, viz.runtime.wire.Failure, std.sys.IoError } {
+) -> u8 needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, Exit, viz.runtime.ClientFailure, std.sys.IoError } {
     match wait_deadline_remaining(deadline) {
         .Some(0u64) => fail .Transport(.TimedOut)
-        .Some(rem) => { let _ = link.exchange_within(mut client, rem)? }
-        .None => { let _ = link.exchange(mut client)? }
+        .Some(rem) => { let _ = link.connect(mut client, rem)? }
+        .None => { let _ = link.connect(mut client)? }
     }
     if !(action is .Blob { .. } | .Server { action: .Connectors } | .Discord { .. }) {
         match wait_deadline_remaining(deadline) {
             .Some(0u64) => fail .Transport(.TimedOut)
-            .Some(rem) => { let _ = link.refresh_within(mut client, rem)? }
-            .None => { let _ = link.refresh(mut client)? }
+            .Some(rem) => link.sync_snapshot(mut client, rem)?
+            .None => link.sync_snapshot(mut client)?
         }
     }
     match move action {
@@ -208,7 +197,7 @@ fn write_stderr(text: str) needs { std.sys.Stdio } {
 }
 
 priv fn report_connection_failure(
-    err: viz.runtime.wire.Failure,
+    err: viz.runtime.ClientFailure,
     remote_diag: str,
     machine: Option<viz.core.MachineName>,
 ) -> u8 needs { std.sys.Stdio } {
@@ -219,6 +208,11 @@ priv fn report_connection_failure(
             std.sys.Stdio.eprintln("$target is incompatible: $reason")
             EXIT_CONNECTION
         }
+        .Transport(.Unauthorized(reason)) => {
+            let target = match machine { .Some(m) => "remote machine '${m.value}'", .None => "server" }
+            std.sys.Stdio.eprintln("authentication failed for $target: $reason")
+            EXIT_CONNECTION
+        }
         .Transport(.TimedOut) => {
             match machine {
                 .Some(m) => std.sys.Stdio.eprintln("timed out communicating with remote machine '${m.value}'$diag")
@@ -226,7 +220,16 @@ priv fn report_connection_failure(
             }
             EXIT_TIMEOUT
         }
-        .Transport(.Busy) => { std.sys.Stdio.eprintln("request refused, check thread and turn"); EXIT_REFUSED }
+        .Transport(.Connect(detail)) => {
+            match machine {
+                .Some(m) => {
+                    let tail = if !remote_diag.is_empty() { diag } else if !detail.is_empty() { ": $detail" } else { "" }
+                    std.sys.Stdio.eprintln("cannot connect to remote machine '${m.value}'$tail")
+                }
+                .None => std.sys.Stdio.eprintln("cannot connect to viz server")
+            }
+            EXIT_CONNECTION
+        }
         .Transport(_) => {
             match machine {
                 .Some(m) => {
@@ -275,19 +278,18 @@ priv fn make_cli_client(session: viz.core.SessionId, expected_machine: Option<vi
 priv fn run_on_peer(
     move action: Action,
     caller: Option<PositiveId>,
-    move link: viz.runtime.wire.PeerLink,
+    move link: viz.runtime.HttpClient,
     expected_machine: Option<viz.core.Machine>,
     machine: Option<viz.core.MachineName>,
     json: bool,
     wait_meta: Option<(u64, WaitMode, bool)> = .None,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
     let .Ok(seed) = try std.sys.Random.bytes(8) else {
-        let dummy = make_cli_client(viz.core.SessionId { value: 0 }, expected_machine)
-        viz.runtime.wire.PeerLink.close(move link, mut dummy)
+        viz.runtime.HttpClient.close(move link)
         return EXIT_FAILURE
     }
     let client = make_cli_client(viz.core.SessionId { value: std.bytes.load_u64_be(seed, 0) }, expected_machine)
-    defer viz.runtime.wire.PeerLink.close(move link, mut client)
+    defer viz.runtime.HttpClient.close(move link)
     let deadline: Option<u64> = wait_meta.map { move m => m.0 }
     try { execute(move action, caller, json, deadline, mut link, mut client, machine)? } catch {
         Exit { code } => code
@@ -295,17 +297,17 @@ priv fn run_on_peer(
             std.sys.Stdio.eprintln("unknown or ambiguous target, or invalid number. Use a unique name or a positive ID")
             EXIT_REFUSED
         }
-        viz.runtime.wire.Failure.Transport(.TimedOut) => {
+        viz.runtime.ClientFailure.Transport(.TimedOut) => {
             if wait_meta is .Some((end_ns, mode, brief)) && std.sys.Clock.now() >= end_ns {
                 write_wait_output(mode, WaitOutputOptions { brief, json, timed_out: true }, [])?
                 return EXIT_TIMEOUT
             }
             report_connection_failure(.Transport(.TimedOut), link.recent_stderr(), machine)
         }
-        viz.runtime.wire.Failure.Transport(err) => report_connection_failure(.Transport(err), link.recent_stderr(), machine)
-        viz.runtime.wire.Failure.Denied(reason) => report_connection_failure(.Denied(reason), link.recent_stderr(), machine)
-        viz.runtime.wire.Failure.Blob(err) => report_connection_failure(.Blob(err), link.recent_stderr(), machine)
-        viz.runtime.wire.Failure.Connector { kind, message } => report_connection_failure(.Connector { kind, message }, link.recent_stderr(), machine)
+        viz.runtime.ClientFailure.Transport(err) => report_connection_failure(.Transport(err), link.recent_stderr(), machine)
+        viz.runtime.ClientFailure.Denied(reason) => report_connection_failure(.Denied(reason), link.recent_stderr(), machine)
+        viz.runtime.ClientFailure.Blob(err) => report_connection_failure(.Blob(err), link.recent_stderr(), machine)
+        viz.runtime.ClientFailure.Connector { kind, message } => report_connection_failure(.Connector { kind, message }, link.recent_stderr(), machine)
         _ => ?
     }
 }
@@ -314,7 +316,7 @@ priv fn run_on_peer(
 /// validation and project directory resolution happen before creating a worktree, and
 /// cleanly separating pre-admission worktree ownership from post-admission server execution.
 linear struct PreparedWorktreeRun {
-    priv link: viz.runtime.wire.PeerLink
+    priv link: viz.runtime.HttpClient
     priv client: viz.core.client.Client
     priv prompt: str
     priv planned: PlannedThread
@@ -329,7 +331,7 @@ linear struct PreparedWorktreeRun {
 /// Only obtainable by consuming `PreparedWorktreeRun.allocate_thread`, eliminating any
 /// unallocated `Option` fallback inside `finish_admitted`.
 linear struct AllocatedWorktreeRun {
-    priv link: viz.runtime.wire.PeerLink
+    priv link: viz.runtime.HttpClient
     priv client: viz.core.client.Client
     priv target: viz.core.Target
     priv start_sync_seq: viz.core.SyncSeq
@@ -353,9 +355,9 @@ fn PreparedWorktreeRun.project_dir(p: PreparedWorktreeRun) -> Option<str> {
 }
 
 /// Closes the underlying server connection without submitting work.
-fn PreparedWorktreeRun.abort(move p: PreparedWorktreeRun) needs { std.sys.Net, std.sys.Process } {
-    let PreparedWorktreeRun { link, client, .. } = move p
-    viz.runtime.wire.PeerLink.close(move link, mut client)
+fn PreparedWorktreeRun.abort(move p: PreparedWorktreeRun) needs { std.sys.Process, std.sys.Fs } {
+    let PreparedWorktreeRun { link, .. } = move p
+    viz.runtime.HttpClient.close(move link)
 }
 
 /// Validates prompt (including stdin) before connecting to the local viz server, then
@@ -366,7 +368,7 @@ fn prepare_worktree_run(
     socket: str,
     json: bool = false,
     expected_machine: Option<viz.core.Machine> = .None,
-) -> Result<PreparedWorktreeRun, u8> needs { std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
+) -> Result<PreparedWorktreeRun, u8> needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
     let ready_args = try {
         prevalidate_run_args(args.clone())?
     } catch {
@@ -374,22 +376,15 @@ fn prepare_worktree_run(
         _ => ?
     }
     let .Text(prompt_text) = ready_args.prompt else { return .Err(EXIT_USAGE) }
-    let link = match (try viz.runtime.wire.PeerLink.open_unix(socket)) {
-        .Ok(opened) => move opened
-        .Err(_) => {
-            std.sys.Stdio.eprintln("cannot connect to viz server")
-            return .Err(EXIT_CONNECTION)
-        }
-    }
+    let link = viz.runtime.HttpClient.open_unix(socket)
     let .Ok(seed) = try std.sys.Random.bytes(8) else {
-        let dummy = make_cli_client(viz.core.SessionId { value: 0 }, expected_machine)
-        viz.runtime.wire.PeerLink.close(move link, mut dummy)
+        viz.runtime.HttpClient.close(move link)
         return .Err(EXIT_FAILURE)
     }
     let client = make_cli_client(viz.core.SessionId { value: std.bytes.load_u64_be(seed, 0) }, expected_machine)
     let prep_res: Result<(PlannedThread, Option<str>, Option<viz.core.AgentSelection>), u8> = try {
-        let _ = link.exchange(mut client)?
-        let _ = link.refresh(mut client)?
+        let _ = link.connect(mut client)?
+        link.sync_snapshot(mut client)?
         let planned = plan_thread_target(client, ready_args.project, ready_args.title, ready_args.parent)?
         let selection = resolve_selection_arg(client, ready_args.selection)?
         let project_cwd: Option<str> = match planned.project_id {
@@ -417,7 +412,7 @@ fn prepare_worktree_run(
             json,
         })
         .Err(code) => {
-            viz.runtime.wire.PeerLink.close(move link, mut client)
+            viz.runtime.HttpClient.close(move link)
             .Err(code)
         }
     }
@@ -434,11 +429,11 @@ fn prepare_worktree_run(
 fn PreparedWorktreeRun.allocate_thread(
     move p: PreparedWorktreeRun,
     worktree_path: str,
-) -> WorktreeAllocation needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process } {
+) -> WorktreeAllocation needs { std.sys.Fs, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Process } {
     let PreparedWorktreeRun { link, client, prompt, planned, selection, attachment_paths, detach, json, .. } = move p
     let attachments = ingest_attachments(attachment_paths.view_of(), mut link) catch {
         Exit { code } => {
-            viz.runtime.wire.PeerLink.close(move link, mut client)
+            viz.runtime.HttpClient.close(move link)
             return .DefinitiveRefusal(code)
         }
     }
@@ -455,12 +450,12 @@ fn PreparedWorktreeRun.allocate_thread(
         })
         .Err(.Denied(reason)) => {
             let code = report_connection_failure(.Denied(reason), link.recent_stderr(), .None)
-            viz.runtime.wire.PeerLink.close(move link, mut client)
+            viz.runtime.HttpClient.close(move link)
             .DefinitiveRefusal(code)
         }
         .Err(err) => {
             let code = report_connection_failure(err, link.recent_stderr(), .None)
-            viz.runtime.wire.PeerLink.close(move link, mut client)
+            viz.runtime.HttpClient.close(move link)
             .Uncertain(code)
         }
     }
@@ -471,9 +466,9 @@ fn PreparedWorktreeRun.allocate_thread(
 /// (unless `--detach`).
 fn AllocatedWorktreeRun.finish_admitted(
     move p: AllocatedWorktreeRun,
-) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
     let AllocatedWorktreeRun { link, client, target, start_sync_seq, prompt, attachments, detach, json } = move p
-    defer viz.runtime.wire.PeerLink.close(move link, mut client)
+    defer viz.runtime.HttpClient.close(move link)
     try {
         refresh_to_sync(mut link, mut client, start_sync_seq)?
         let cmd = client.issue(.Send { thread: target.thread, prompt, attachments })
@@ -489,10 +484,10 @@ fn AllocatedWorktreeRun.finish_admitted(
         }
         complete_submission(target, cmd.id, json, mut link, mut client)?
     } catch {
-        viz.runtime.wire.Failure.Transport(err) => report_connection_failure(.Transport(err), link.recent_stderr(), .None)
-        viz.runtime.wire.Failure.Denied(reason) => report_connection_failure(.Denied(reason), link.recent_stderr(), .None)
-        viz.runtime.wire.Failure.Blob(err) => report_connection_failure(.Blob(err), link.recent_stderr(), .None)
-        viz.runtime.wire.Failure.Connector { kind, message } => report_connection_failure(.Connector { kind, message }, link.recent_stderr(), .None)
+        viz.runtime.ClientFailure.Transport(err) => report_connection_failure(.Transport(err), link.recent_stderr(), .None)
+        viz.runtime.ClientFailure.Denied(reason) => report_connection_failure(.Denied(reason), link.recent_stderr(), .None)
+        viz.runtime.ClientFailure.Blob(err) => report_connection_failure(.Blob(err), link.recent_stderr(), .None)
+        viz.runtime.ClientFailure.Connector { kind, message } => report_connection_failure(.Connector { kind, message }, link.recent_stderr(), .None)
         _ => ?
     }
 }
@@ -522,35 +517,32 @@ priv fn dispatch_action(
     machine_name: Option<viz.core.MachineName>,
     json: bool,
     caller: Option<PositiveId>,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
     let ready_action = try { prepare_action_prompt(action.clone())? } catch {
         Exit { code } => return code
         _ => ?
     }
     let wait_meta = action_wait_deadline(ready_action)
     if check_wait_expired(wait_meta, json)? { return EXIT_TIMEOUT }
-    let opened = match endpoint {
-        .Local { socket } => match wait_meta {
-            .Some((end_ns, _, _)) => try viz.runtime.wire.PeerLink.open_unix_within(socket, end_ns - std.sys.Clock.now())
-            .None => try viz.runtime.wire.PeerLink.open_unix(socket)
-        }
-        .Remote { ssh_cmd, .. } => {
+    let link = match endpoint {
+        .Local { socket } => viz.runtime.HttpClient.open_unix(socket)
+        .Http { url, bearer } => viz.runtime.HttpClient.open_http(url, bearer)
+        .Ssh { target } => {
             let timeout = match wait_meta {
-                .Some((end_ns, _, _)) => std.num.min(viz.runtime.wire.SSH_COMMAND_TIMEOUT_NS, end_ns - std.sys.Clock.now())
-                .None => viz.runtime.wire.SSH_COMMAND_TIMEOUT_NS
+                .Some((end_ns, _, _)) => std.num.min(viz.runtime.HTTP_COMMAND_TIMEOUT_NS, end_ns - std.sys.Clock.now())
+                .None => viz.runtime.HTTP_COMMAND_TIMEOUT_NS
             }
-            try viz.runtime.wire.PeerLink.open_command(ssh_cmd, timeout)
-        }
-    }
-    let link = match move opened {
-        .Ok(l) => move l
-        .Err(err) => {
-            if check_wait_expired(wait_meta, json)? { return EXIT_TIMEOUT }
-            match machine_name {
-                .Some(m) => std.sys.Stdio.eprintln("cannot connect to remote machine '${m.value}': ${std.text.show(err)}")
-                .None => std.sys.Stdio.eprintln("cannot connect to viz server")
+            match (try viz.runtime.HttpClient.open_ssh(target, timeout)) {
+                .Ok(opened) => move opened
+                .Err(err) => {
+                    if check_wait_expired(wait_meta, json)? { return EXIT_TIMEOUT }
+                    match machine_name {
+                        .Some(m) => std.sys.Stdio.eprintln("cannot connect to remote machine '${m.value}': ${std.text.show(err)}")
+                        .None => std.sys.Stdio.eprintln("cannot connect to viz server")
+                    }
+                    return EXIT_CONNECTION
+                }
             }
-            return EXIT_CONNECTION
         }
     }
     run_on_peer(move ready_action, caller, move link, expected_machine, machine_name, json, wait_meta)?
@@ -563,18 +555,6 @@ fn run_action(
     json: bool = false,
     expected_machine: Option<viz.core.Machine> = .None,
     caller: Option<PositiveId> = .None,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
     dispatch_action(action, .Local { socket: socket.clone() }, expected_machine, .None, json, caller)?
-}
-
-/// Execute a validated client action against a configured remote machine over SSH (`viz server stdio`).
-fn run_action_ssh(
-    action: Action,
-    cmd: std.sys.Command,
-    machine_name: viz.core.MachineName,
-    machine_id: viz.core.Machine,
-    json: bool = false,
-    caller: Option<PositiveId> = .None,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
-    dispatch_action(action, .Remote { host: "", ssh_cmd: cmd.clone() }, .Some(machine_id), .Some(machine_name.clone()), json, caller)?
 }

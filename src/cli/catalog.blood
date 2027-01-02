@@ -266,7 +266,7 @@ priv fn write_removal_preview(c: viz.core.client.Client, target: viz.core.Catalo
     out.finish()?
 }
 
-priv fn delete_target(key: TargetRef, confirm: Option<ConfirmKey>, kind: CatalogEntityKind, format: OutputFormat, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client, machine: Option<viz.core.MachineName> = .None) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
+priv fn delete_target(key: TargetRef, confirm: Option<ConfirmKey>, kind: CatalogEntityKind, format: OutputFormat, mut link: viz.runtime.HttpClient, mut c: viz.core.client.Client, machine: Option<viz.core.MachineName> = .None) needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
     let (catalog_target, pid, tid): (viz.core.CatalogTarget, Option<u64>, u64) = match kind {
         .Project => {
             let p = c.locate_project(key.as_key())?
@@ -302,7 +302,7 @@ priv fn plan_thread_target(
     project: Option<TargetRef>,
     title: Option<str>,
     parent: Option<TargetRef>,
-) -> PlannedThread fails { NotFound, viz.runtime.wire.Failure } {
+) -> PlannedThread fails { NotFound, viz.runtime.ClientFailure } {
     let (parent_project, parent_thread, parent_cwd): (Option<u64>, Option<u64>, Option<str>) = if parent is .Some(parent_ref) {
         let pt = c.locate(parent_ref.as_key())?
         let dir = c.snapshot().catalog.directory(pt)
@@ -333,9 +333,9 @@ priv fn perform_start_thread(
     planned: PlannedThread,
     cwd: Option<str>,
     selection: Option<viz.core.AgentSelection>,
-    mut link: viz.runtime.wire.PeerLink,
+    mut link: viz.runtime.HttpClient,
     mut c: viz.core.client.Client,
-) -> (viz.core.Target, viz.core.SyncSeq) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { viz.runtime.wire.Failure } {
+) -> (viz.core.Target, viz.core.SyncSeq) needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { viz.runtime.ClientFailure } {
     let proj_opt = planned.project_id.map { move p => viz.core.Project { value: p } }
     let parent_opt = planned.parent_thread.map { move pt => viz.core.Thread { value: pt } }
     let cmd = c.issue(.StartThread { project: proj_opt, title: planned.title.clone(), parent: parent_opt, cwd: cwd.clone(), selection: selection.clone() })
@@ -349,21 +349,21 @@ priv fn commit_thread_target(
     planned: PlannedThread,
     cwd: Option<str>,
     selection: Option<viz.core.AgentSelection>,
-    mut link: viz.runtime.wire.PeerLink,
+    mut link: viz.runtime.HttpClient,
     mut c: viz.core.client.Client,
-) -> viz.core.Target needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { viz.runtime.wire.Failure } {
+) -> viz.core.Target needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { viz.runtime.ClientFailure } {
     let (target, sync_seq) = perform_start_thread(planned, cwd, selection, mut link, mut c)?
     refresh_to_sync(mut link, mut c, sync_seq)?
     target
 }
 
-priv fn write_project_json(c: viz.core.client.Client, project: viz.core.Project) needs { std.sys.Stdio } fails { viz.runtime.wire.Failure, std.sys.IoError } {
+priv fn write_project_json(c: viz.core.client.Client, project: viz.core.Project) needs { std.sys.Stdio } fails { viz.runtime.ClientFailure, std.sys.IoError } {
     let items = project_records(c, .Some(project))
     if items.is_empty() { fail .Transport(.Closed("")) }
     write_json_line(items[0])?
 }
 
-priv fn write_thread_json(c: viz.core.client.Client, thread: viz.core.Thread) needs { std.sys.Stdio } fails { viz.runtime.wire.Failure, std.sys.IoError } {
+priv fn write_thread_json(c: viz.core.client.Client, thread: viz.core.Thread) needs { std.sys.Stdio } fails { viz.runtime.ClientFailure, std.sys.IoError } {
     let items = thread_records(c, .Thread(thread))
     if items.is_empty() { fail .Transport(.Closed("")) }
     write_json_line(items[0])?
@@ -396,9 +396,9 @@ priv fn perform_thread_update(
     thread: viz.core.Thread,
     move intent: viz.core.Intent,
     json: bool,
-    mut link: viz.runtime.wire.PeerLink,
+    mut link: viz.runtime.HttpClient,
     mut c: viz.core.client.Client,
-) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { viz.runtime.wire.Failure, std.sys.IoError } {
+) needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { viz.runtime.ClientFailure, std.sys.IoError } {
     let cmd = c.issue(move intent)
     link.perform(mut c, cmd)?
     if json {
@@ -407,7 +407,7 @@ priv fn perform_thread_update(
     }
 }
 
-fn run_command(args: RunArgs, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client, machine: Option<viz.core.MachineName> = .None) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, Exit, viz.runtime.wire.Failure, std.sys.IoError } {
+fn run_command(args: RunArgs, json: bool, mut link: viz.runtime.HttpClient, mut c: viz.core.client.Client, machine: Option<viz.core.MachineName> = .None) -> u8 needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, Exit, viz.runtime.ClientFailure, std.sys.IoError } {
     // Prompt was already read and validated by `prevalidate_run_args`.
     let prompt = match args.prompt {
         .Text(p) => p.clone()
@@ -432,7 +432,7 @@ fn run_command(args: RunArgs, json: bool, mut link: viz.runtime.wire.PeerLink, m
     complete_submission(target, cmd.id, json, mut link, mut c, machine)?
 }
 
-fn project_command(action: ProjectAction, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client, machine: Option<viz.core.MachineName> = .None) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
+fn project_command(action: ProjectAction, json: bool, mut link: viz.runtime.HttpClient, mut c: viz.core.client.Client, machine: Option<viz.core.MachineName> = .None) needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
     match action {
         .List { .. } => write_projects(c, .None, json)?
         .Show { project } => {
@@ -480,7 +480,7 @@ fn project_command(action: ProjectAction, json: bool, mut link: viz.runtime.wire
     }
 }
 
-fn thread_command(action: ThreadAction, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client, machine: Option<viz.core.MachineName> = .None) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
+fn thread_command(action: ThreadAction, json: bool, mut link: viz.runtime.HttpClient, mut c: viz.core.client.Client, machine: Option<viz.core.MachineName> = .None) needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
     match action {
         .Show { thread } => {
             let .Some(target_ref) = thread else { fail NotFound {} }

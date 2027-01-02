@@ -1,10 +1,10 @@
 namespace viz.core
 
-@derive(Copy, Eq, Ord, Hash, bind.Pack, std.Json)
+@derive(Copy, Eq, Ord, Hash, std.Json)
 @std.Json(transparent)
 pub struct QueueId { pub value: u64 }
 
-@derive(Copy, Eq, Show, bind.Pack, std.Json)
+@derive(Copy, Eq, Show, std.Json)
 @std.Json(rename_all: "snake_case")
 pub enum QueueIntent { Steer, Queue }
 
@@ -15,12 +15,12 @@ pub fn QueueIntent.as_str(m: QueueIntent) -> str {
     }
 }
 
-@derive(Copy, Eq, Show, bind.Pack, std.Json)
+@derive(Copy, Eq, Show, std.Json)
 @std.Json(rename_all: "snake_case")
 pub enum DeliveryState { Waiting, Steering, Halted }
 
 /// Outcome of attempting to steer an active turn with a queued item.
-@derive(Copy, Eq, Show, bind.Pack, std.Json)
+@derive(Copy, Eq, Show, std.Json)
 @std.Json(rename_all: "snake_case")
 pub enum SteeringOutcome {
     Confirmed
@@ -40,7 +40,7 @@ pub fn DeliveryState.is_editable(s: DeliveryState) -> bool {
     s is .Waiting | .Halted
 }
 
-@derive(Eq, bind.Pack, std.Json)
+@derive(Eq, std.Json)
 pub struct QueueItem {
     pub id: QueueId
     @std.Json(flatten) pub target: Target
@@ -61,14 +61,14 @@ pub fn QueueItem.to_taken(item: view QueueItem) -> TakenBackItem {
     }
 }
 
-@derive(Eq, bind.Pack, std.Json)
+@derive(Eq, std.Json)
 pub struct TakenBackItem {
     pub id: QueueId
     pub prompt: str
     pub attachments: Vec<AttachmentSlot> = []
 }
 
-@derive(Eq, bind.Pack, std.Json)
+@derive(Eq, std.Json)
 pub struct HaltedGroup {
     @std.Json(flatten) pub target: Target
     pub items: Vec<TakenBackItem>

@@ -79,7 +79,7 @@ fn run_in_worktree(
     state_dir: str,
     socket: str,
     expected_machine: Option<viz.core.Machine> = .None,
-) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
     let prepared = match prepare_worktree_run(run_args, socket, json, expected_machine)? {
         .Ok(p) => move p
         .Err(code) => return code

@@ -1,11 +1,10 @@
 namespace viz.runtime
 
-// Phase 2k & S11 host runtime integration tests:
+// Host runtime integration tests:
 // - Startup-validated ServerOps config loading, offline redacted logs, and orderly shutdown
-// - Real stale vs live Unix socket handling in Runtime.open
+// - Real stale vs live Unix socket cleanup in cleanup_stale_socket
 // - SystemdBridge env validation, status sanitization, and notify/watchdog confirmation
-// - step_peer_checked peer-error vs Error.Storage separation
-// - evict_worker cleanup funnel and real Poller Waker wakeup
+// - evict_worker cleanup funnel, usage isolation, concurrent idle task cancel, and cancel timeout
 
 priv fn opsrt_config_v1(api_secret: str, quota_token: str) -> str {
     """
@@ -26,32 +25,6 @@ idle_timeout = "5m"
 
 priv fn opsrt_ts(seconds: u64) -> viz.core.Timestamp {
     viz.core.Timestamp { value: seconds * 1_000_000_000u64 }
-}
-
-priv fn opsrt_hello_via_socket(
-    mut stream: viz.runtime.wire.Stream,
-    mut r: Runtime,
-    peer: viz.runtime.wire.PeerId,
-    now: viz.core.Timestamp,
-) needs { sql.Db, std.sys.Net, std.sys.Fs } fails { Error, std.sys.IoError, viz.runtime.wire.Error } {
-    stream.send(.Hello(viz.runtime.wire.VERSION))?
-    let handled = r.step(peer, now)?
-    assert(handled)
-    let .Welcome(_, _) = stream.receive()? else { fail .Unavailable }
-}
-
-priv fn opsrt_submit_via_socket(
-    mut stream: viz.runtime.wire.Stream,
-    mut r: Runtime,
-    peer: viz.runtime.wire.PeerId,
-    move cmd: viz.core.Command,
-    now: viz.core.Timestamp,
-) -> viz.core.Reply needs { sql.Db, std.sys.Net, std.sys.Fs } fails { Error, std.sys.IoError, viz.runtime.wire.Error } {
-    stream.send(.Submit(move cmd))?
-    let handled = r.step(peer, now)?
-    assert(handled)
-    let .Reply(reply) = stream.receive()? else { fail .Unavailable }
-    reply
 }
 
 priv fn opsrt_has_event(records: [LogRecord], event_name: str) -> bool {
@@ -85,7 +58,6 @@ test "ops runtime: ServerOps lifecycle, begin_server_shutdown cleanup, and redac
         let state_dir = dir.join("st")?
         std.sys.Fs.create_dir_mode(state_dir, 0o700)?
         let db_path = std.path.join(state_dir, "viz.db")
-        let sock_path = std.path.join(state_dir, "s")
         let blob_dir = std.path.join(state_dir, "blobs")
         let config_path = dir.join("config.toml")?
 
@@ -104,8 +76,8 @@ test "ops runtime: ServerOps lifecycle, begin_server_shutdown cleanup, and redac
             let lock = StoreLock.acquire(db_path)?
             defer StoreLock.release(move lock)
             provide { sql.sqlite.Open(db_path, .{}) } {
-                let r = Runtime.open(lock, sock_path, viz.core.Machine { value: 1 }, ops.config.agents, .Some(blob_dir))?
-                defer Runtime.close(move r)?
+                let r = Runtime.open(lock, state_dir, viz.core.Machine { value: 1 }, ops.config.agents, .Some(blob_dir))?
+                let _ = r.snapshot()?
 
                 let base_ns = 1_000_000_000u64
                 ops.notify_ready(base_ns)
@@ -115,19 +87,12 @@ test "ops runtime: ServerOps lifecycle, begin_server_shutdown cleanup, and redac
                 assert(!ops.tick_watchdog(base_ns + 11_000_000_000u64))
                 assert(ops.systemd.watchdog_ping_count() == 0u64)
 
-                let client = viz.runtime.wire.Stream.connect(sock_path)?
-                defer viz.runtime.wire.Stream.close(move client)
-                let _ = r.accept()?
-                assert(r.peer_ids().len() == 1u64)
-
-                begin_server_shutdown(mut ops, mut r)
+                begin_server_shutdown(mut ops)
                 assert(ops.systemd.phase() == .Stopping)
-                assert(r.peer_ids().is_empty())
             }
         }
 
-        // Socket removed and StoreLock released cleanly after Runtime + lock teardown.
-        assert(!(std.sys.Fs.exists(sock_path)?))
+        // StoreLock released cleanly after teardown.
         let relock = StoreLock.acquire(db_path)?
         StoreLock.release(move relock)
 
@@ -147,7 +112,6 @@ test "serve runtime: discovery attributes to worker harness_name and stale steer
         let state_dir = dir.join("st")?
         std.sys.Fs.create_dir_mode(state_dir, 0o700)?
         let db_path = std.path.join(state_dir, "viz.db")
-        let sock_path = std.path.join(state_dir, "s")
         let blob_dir = std.path.join(state_dir, "blobs")
         let config_path = dir.join("config.toml")?
         std.sys.write_text(config_path, """
@@ -164,23 +128,18 @@ models = ["b1"]
         let lock = StoreLock.acquire(db_path)?
         defer StoreLock.release(move lock)
         provide { sql.sqlite.Open(db_path, .{}) } {
-            let r = Runtime.open(lock, sock_path, viz.core.Machine { value: 1 }, ops.config.agents, .Some(blob_dir))?
-            defer Runtime.close(move r)?
+            let r = Runtime.open(lock, state_dir, viz.core.Machine { value: 1 }, ops.config.agents, .Some(blob_dir))?
 
             let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
             assert(!(r.resolve_steering_if_active(t1, viz.core.QueueId { value: 999 }, .Halted, "stale")?))
 
             let sess = viz.core.SessionId { value: 1 }
-            let stream = viz.runtime.wire.Stream.connect(sock_path)?
-            defer viz.runtime.wire.Stream.close(move stream)
-            let peer = r.accept()?
-            opsrt_hello_via_socket(mut stream, mut r, peer, opsrt_ts(1))?
-            assert(opsrt_submit_via_socket(mut stream, mut r, peer, move viz.core.Command {
+            assert(r.submit_internal(viz.core.Command {
                 id: viz.core.Operation { session: sess, sequence: 1 },
                 machine: viz.core.Machine { value: 1 },
                 intent: .StartThread { title: "DiscTest" },
             }, opsrt_ts(2))?.result is .Accepted(_))
-            assert(opsrt_submit_via_socket(mut stream, mut r, peer, move viz.core.Command {
+            assert(r.submit_internal(viz.core.Command {
                 id: viz.core.Operation { session: sess, sequence: 2 },
                 machine: viz.core.Machine { value: 1 },
                 intent: .Select { thread: t1.thread, selection: viz.core.AgentSelection { harness: .Some(viz.core.HarnessName.parse("beta")?) } },
@@ -202,14 +161,12 @@ models = ["b1"]
 }
 
 @tag("host")
-test "Runtime.open unlinks stale leftover socket after unclean exit and refuses live socket" {
+test "cleanup_stale_socket unlinks stale leftover socket after unclean exit and refuses live socket" {
     provide { std.Log.Null, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live } {
         let dir = std.r#test.TempDir.with_prefix("vo-sk-")?
         defer std.r#test.TempDir.close(move dir)?
-        let db_path = dir.join("viz.db")?
         let stale_sock = dir.join("stale")?
         let live_sock = dir.join("live")?
-        let blob_dir = dir.join("blobs")?
 
         // Create a real stale Unix socket (closed without unlinking -> ECONNREFUSED on connect)
         // and a real live Unix socket (open listener -> connect succeeds).
@@ -220,30 +177,17 @@ test "Runtime.open unlinks stale leftover socket after unclean exit and refuses 
         let live_fd = std.sys.Unix.listen(live_sock, 4i32)?
         defer std.sys.Net.close_quiet(move live_fd)
 
-        {
-            let lock = StoreLock.acquire(db_path)?
-            defer StoreLock.release(move lock)
-            provide { sql.sqlite.Open(db_path, .{}) } {
-                let r = Runtime.open(lock, stale_sock, viz.core.Machine { value: 1 }, viz.core.AgentCatalog {}, .Some(blob_dir.clone()))?
-                Runtime.close(move r)?
-            }
+        cleanup_stale_socket(stale_sock)?
+        assert(!(std.sys.Fs.exists(stale_sock)?))
+
+        let live_refused = try {
+            cleanup_stale_socket(live_sock)?
+            false
+        } catch {
+            std.sys.IoError { .. } => true
         }
-        {
-            let lock2 = StoreLock.acquire(db_path)?
-            defer StoreLock.release(move lock2)
-            provide { sql.sqlite.Open(db_path, .{}) } {
-                let live_refused = try {
-                    let r2 = Runtime.open(lock2, live_sock, viz.core.Machine { value: 1 }, viz.core.AgentCatalog {}, .Some(blob_dir))?
-                    Runtime.close(move r2)?
-                    false
-                } catch {
-                    std.sys.IoError { .. } => true
-                    _ => ?
-                }
-                assert(live_refused)
-                assert(std.sys.Fs.exists(live_sock)?)
-            }
-        }
+        assert(live_refused)
+        assert(std.sys.Fs.exists(live_sock)?)
     }
 }
 
@@ -306,104 +250,12 @@ test "systemd bridge: status sanitization, env validation, ready failure, and wa
     }
 }
 
-priv layer opsrt_NoopDiscordTransport(): DiscordTransport {
-    fn submit_rest(_connector: str, _id: DeliveryId, move _req: discord.RestRequest, _deadline_ns: u64) fails { DiscordTransportError } {
-        fail DiscordTransportError { detail: "unused" }
-    }
-    fn poll_rest() -> Option<RestCompletion> { .None }
-    fn ws_open(_name: str, _url: str) -> GatewayHandle fails { DiscordTransportError } {
-        fail DiscordTransportError { detail: "unused" }
-    }
-    fn ws_poll(_handle: GatewayHandle) -> GatewayPoll { .Empty }
-    fn ws_send(_handle: GatewayHandle, _frame: str) fails { DiscordTransportError } {
-        fail DiscordTransportError { detail: "unused" }
-    }
-    fn ws_close(_handle: GatewayHandle, _mode: WsCloseMode) {}
-}
-
 @tag("host")
-test "step_peer_checked distinguishes peer-local wire errors from Error.Storage without swallowing storage errors" {
-    provide { std.Log.Null, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Process.Test, opsrt_NoopDiscordTransport() } {
-        let dir = std.r#test.TempDir.with_prefix("vo-err-")?
-        defer std.r#test.TempDir.close(move dir)?
-        let state_dir = dir.join("st")?
-        std.sys.Fs.create_dir_mode(state_dir, 0o700)?
-        let db_path = std.path.join(state_dir, "viz.db")
-        let sock_path = std.path.join(state_dir, "s")
-        let blob_dir = std.path.join(state_dir, "blobs")
-        let config_path = dir.join("config.toml")?
-        std.sys.write_text(config_path, "harness = \"/bin/alpha\"\n")?
-
-        let ops = ServerOps.from_file(state_dir, config_path, SystemdBridge.disabled())?
-        let lock = StoreLock.acquire(db_path)?
-        defer StoreLock.release(move lock)
-        provide { sql.sqlite.Open(db_path, .{}) } {
-            let r = Runtime.open(lock, sock_path, viz.core.Machine { value: 1 }, ops.config.agents, .Some(blob_dir))?
-            defer Runtime.close(move r)?
-            let connectors = ConnectorHub.new(ops.config)
-            defer ConnectorHub.close(move connectors)
-
-            let bad_stream = viz.runtime.wire.Stream.connect(sock_path)?
-            defer viz.runtime.wire.Stream.close(move bad_stream)
-            let peer_bad = r.accept(1_000u64)?
-
-            let good_stream = viz.runtime.wire.Stream.connect(sock_path)?
-            defer viz.runtime.wire.Stream.close(move good_stream)
-            let peer_good = r.accept(1_000u64)?
-
-            bad_stream.send(.Subscribe)?
-            assert(r.step_peer_checked(peer_bad, mut connectors, ops, opsrt_ts(1), 2_000u64)?)
-            assert(!r.listener.is_peer_live(peer_bad))
-            assert(r.listener.is_peer_live(peer_good))
-
-            good_stream.send(.Hello(viz.runtime.wire.VERSION))?
-            assert(r.step_peer_checked(peer_good, mut connectors, ops, opsrt_ts(2), 3_000u64)?)
-            assert(good_stream.receive()? is .Welcome(_, _))
-
-            sql"DROP TABLE head".exec()?
-            good_stream.send(.Submit(viz.core.Command {
-                id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 },
-                machine: viz.core.Machine { value: 1 },
-                intent: .StartThread { title: "MustFailStorage" },
-            }))?
-            let storage_res = try r.step_peer_checked(peer_good, mut connectors, ops, opsrt_ts(3), 4_000u64)
-            assert(storage_res == .Err(Error.Storage))
-
-            let srv_logs = read_server_logs(state_dir, 20u64)?
-            let saw_peer_warn = false
-            let saw_storage_err = false
-            for rec in srv_logs {
-                if rec.event == "peer_dropped" && rec.level == .Warn && rec.detail.contains("out of order") {
-                    saw_peer_warn = true
-                }
-                if rec.event == "peer_storage_error" && rec.level == .Error && rec.detail.contains("Storage") {
-                    saw_storage_err = true
-                }
-            }
-            assert(saw_peer_warn && saw_storage_err)
-        }
-    }
-}
-
-@tag("host")
-test "evict_worker funnel clears pending answers, pending cancels, advertised commands, and wakes Poller via Waker" {
-    provide { std.Log.Null, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemProcess, std.sys.Poll.Live } {
-        let poller = std.sys.Poll.open()?
-        defer { let _ = try std.sys.Poll.close(mut poller) }
-        let slot = WakerSlot.new()
+test "evict_worker funnel clears pending answers, pending cancels, advertised commands, and ServerWakeSlot wakes safely" {
+    provide { std.Log.Null, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemProcess } {
+        let slot = ServerWakeSlot.new()
         defer slot.release()
-        let w = poller.waker(std.sys.Token { raw: POLL_TOKEN_CONNECTORS })?
-        slot.set(.Some(move w))
         slot.wake()
-        let ready = Vec.with_capacity<std.sys.PollEvent>(4u64)
-        let n = std.sys.Poll.wait(mut poller, mut ready, .Some(1_000_000_000u64))?
-        assert(n >= 1u64)
-        let woke_connectors = for ev in ready {
-            if ev.token.raw == POLL_TOKEN_CONNECTORS { break true }
-        } else {
-            false
-        }
-        assert(woke_connectors)
         slot.set(.None)
 
         let dir = std.r#test.TempDir.with_prefix("vo-ev-")?
@@ -411,7 +263,6 @@ test "evict_worker funnel clears pending answers, pending cancels, advertised co
         let state_dir = dir.join("st")?
         std.sys.Fs.create_dir_mode(state_dir, 0o700)?
         let db_path = std.path.join(state_dir, "viz.db")
-        let sock_path = std.path.join(state_dir, "s")
         let blob_dir = std.path.join(state_dir, "blobs")
         let config_path = dir.join("config.toml")?
         std.sys.write_text(config_path, "harness = \"/bin/sh\"\n")?
@@ -420,8 +271,7 @@ test "evict_worker funnel clears pending answers, pending cancels, advertised co
         let lock = StoreLock.acquire(db_path)?
         defer StoreLock.release(move lock)
         provide { sql.sqlite.Open(db_path, .{}) } {
-            let r = Runtime.open(lock, sock_path, viz.core.Machine { value: 1 }, ops.config.agents, .Some(blob_dir))?
-            defer Runtime.close(move r)?
+            let r = Runtime.open(lock, state_dir, viz.core.Machine { value: 1 }, ops.config.agents, .Some(blob_dir))?
 
             let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
             let t2 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
@@ -481,7 +331,6 @@ test "evict_worker funnel clears pending answers, pending cancels, advertised co
                 instructions: "",
                 pinned: .None,
             }
-            // Simulate an idle pending question owned by this worker's ticket.
             let dummy_client = acp.Client.new()
             let _ = dummy_client.initialize(.V2)?
             let _ = dummy_client.receive("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":2,\"info\":{\"name\":\"t\",\"version\":\"1\"},\"capabilities\":{\"session\":{}}}}")?
@@ -507,8 +356,6 @@ test "evict_worker funnel clears pending answers, pending cancels, advertised co
             assert(r.pending_answers.len() == 1u64 && r.pending_answers[0].0 == t2)
             assert(r.pending_cancels.len() == 1u64 && r.pending_cancels[0].0 == t2)
 
-            // Evicted worker's active tasks across ALL generations MUST be retired (.Failed, non-cancellable)
-            // while t2's stays running & cancellable.
             let retired_t1_gen0 = false
             let retired_t1 = false
             let running_t2 = false
@@ -525,7 +372,6 @@ test "evict_worker funnel clears pending answers, pending cancels, advertised co
                 }
             }
             assert(retired_t1_gen0 && retired_t1 && running_t2)
-            // Orphaned idle pending question q1 MUST be withdrawn from State & SQLite while q2 remains pending!
             assert(ev_snap.questions.len() == 1u64 && ev_snap.questions[0].id == q2)
             let q1_id = q1.value
             assert(sql"SELECT status FROM questions WHERE id=$q1_id".scalar<str>()? == "cancelled")
@@ -545,7 +391,6 @@ test "Runtime.drive isolates worker usage persistence failures without aborting 
         let state_dir = dir.join("st")?
         std.sys.Fs.create_dir_mode(state_dir, 0o700)?
         let db_path = std.path.join(state_dir, "viz.db")
-        let sock_path = std.path.join(state_dir, "s")
         let blob_dir = std.path.join(state_dir, "blobs")
         let config_path = dir.join("config.toml")?
         std.sys.write_text(config_path, "[harnesses.alpha]\nprogram = \"sh\"\nargs = [\"-c\", \"sleep 30\"]\nacp_version = 2\n")?
@@ -554,8 +399,7 @@ test "Runtime.drive isolates worker usage persistence failures without aborting 
         let lock = StoreLock.acquire(db_path)?
         defer StoreLock.release(move lock)
         provide { sql.sqlite.Open(db_path, .{}) } {
-            let r = Runtime.open(lock, sock_path, viz.core.Machine { value: 1 }, ops.config.agents, .Some(blob_dir))?
-            defer Runtime.close(move r)?
+            let r = Runtime.open(lock, state_dir, viz.core.Machine { value: 1 }, ops.config.agents, .Some(blob_dir))?
 
             let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
             let t2 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
@@ -618,7 +462,6 @@ test "Runtime.drive isolates worker usage persistence failures without aborting 
             })
             let pool = WarmPool.new(60_000_000_000u64)
 
-            // Force record_usage to fail with Error.Storage.
             sql"DROP TABLE thread_usage".exec()?
             let _ = r.drive(mut workers, mut pool, 1_000u64, viz.core.Timestamp { value: 10 }, mut ops)?
             assert(workers.len_linear() == 2u64)
@@ -643,7 +486,6 @@ test "Runtime.dispatch sends new prompt concurrently during idle task cancel and
         let state_dir = dir.join("st")?
         std.sys.Fs.create_dir_mode(state_dir, 0o700)?
         let db_path = std.path.join(state_dir, "viz.db")
-        let sock_path = std.path.join(state_dir, "s")
         let blob_dir = std.path.join(state_dir, "blobs")
         let config_path = dir.join("config.toml")?
         std.sys.write_text(config_path, "[harnesses.alpha]\nprogram = \"sh\"\nargs = [\"-c\", \"sleep 30\"]\nacp_version = 2\n")?
@@ -652,8 +494,7 @@ test "Runtime.dispatch sends new prompt concurrently during idle task cancel and
         let lock = StoreLock.acquire(db_path)?
         defer StoreLock.release(move lock)
         provide { sql.sqlite.Open(db_path, .{}) } {
-            let r = Runtime.open(lock, sock_path, viz.core.Machine { value: 1 }, ops.config.agents, .Some(blob_dir))?
-            defer Runtime.close(move r)?
+            let r = Runtime.open(lock, state_dir, viz.core.Machine { value: 1 }, ops.config.agents, .Some(blob_dir))?
 
             let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
             let machine = viz.core.Machine { value: 1 }
@@ -696,12 +537,10 @@ test "Runtime.dispatch sends new prompt concurrently during idle task cancel and
                 session: acp.SessionId { value: "s1" },
                 harness: "alpha",
             })
-            // Start an idle background task cancellation side RPC (delayed response).
             workers[0].cancel_task(viz.core.TaskId.parse("bg-1")?, .Tool, 0u64)?
             assert(workers[0].core.pending_rpcs.len() == 1 && workers[0].core.protocol.has_in_flight())
             let pool = WarmPool.new(60_000_000_000u64)
 
-            // Submit a new prompt while the idle task cancel RPC is still in flight.
             let send_op = viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 2 }
             assert(r.submit_internal(viz.core.Command {
                 id: send_op,
@@ -710,21 +549,17 @@ test "Runtime.dispatch sends new prompt concurrently during idle task cancel and
             }, viz.core.Timestamp { value: 2 })?.result is .Accepted(_))
 
             let next_gen: u64 = 2u64
-            // With concurrent request map, dispatch proceeds immediately on the same warm worker!
             assert(r.dispatch(mut workers, mut pool, viz.core.Timestamp { value: 3 }, mut next_gen, mut ops)?)
             assert(r.attempted(send_op)?)
             assert(workers.len_linear() == 1u64 && workers[0].core.active.is_some())
             assert(workers[0].core.pending_rpcs.len() == 1 && workers[0].core.protocol.has_in_flight())
 
-            // Delayed cancel response (id=3) resolves cleanly alongside the in-flight prompt (id=4).
-            // First drive transitions the turn from Accepted -> Running; second drains id=3.
             workers[0].frames.feed("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}\n")?
             let _ = r.drive(mut workers, mut pool, 4_000u64, viz.core.Timestamp { value: 4 }, mut ops)?
             let _ = r.drive(mut workers, mut pool, 4_500u64, viz.core.Timestamp { value: 4 }, mut ops)?
             assert(workers[0].core.pending_rpcs.is_empty() && !(workers[0].core.protocol.has_in_flight()))
             assert(workers[0].core.active.is_some())
 
-            // Now the prompt completes cleanly on the same warm worker!
             workers[0].frames.feed("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"messageId\":\"u1\"}}\n")?
             workers[0].frames.feed("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"running\"}}}\n")?
             let _ = r.drive(mut workers, mut pool, 5_500u64, viz.core.Timestamp { value: 5 }, mut ops)?
@@ -732,85 +567,6 @@ test "Runtime.dispatch sends new prompt concurrently during idle task cancel and
             workers[0].frames.feed("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"stopReason\":\"end_turn\"}}}\n")?
             let _ = r.drive(mut workers, mut pool, 6_000u64, viz.core.Timestamp { value: 6 }, mut ops)?
             assert(r.snapshot()?.turns[0].status == .Completed)
-        }
-    }
-}
-
-priv layer opsrt_FailRegisterPoll(blocked_fd: i32): std.sys.Poll needs { std.sys.Poll } {
-    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
-        if fd == blocked_fd {
-            fail std.sys.IoError { path: "", kind: .Other { code: std.os.EMFILE } }
-        }
-        std.sys.Poll.register(mut p, fd, token, interest)?
-    }
-    ..
-}
-
-@tag("host")
-test "ListenerPollState keeps registered=false and re-arms backoff on failed re-registration, then accepts on recovery" {
-    provide { std.Log.Null, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Process.Test, opsrt_NoopDiscordTransport() } {
-        let dir = std.r#test.TempDir.with_prefix("vo-lst-")?
-        defer std.r#test.TempDir.close(move dir)?
-        let state_dir = dir.join("st")?
-        std.sys.Fs.create_dir_mode(state_dir, 0o700)?
-        let db_path = std.path.join(state_dir, "viz.db")
-        let sock_path = std.path.join(state_dir, "s")
-        let blob_dir = std.path.join(state_dir, "blobs")
-        let config_path = dir.join("config.toml")?
-        std.sys.write_text(config_path, "harness = \"/bin/alpha\"\n")?
-
-        let ops = ServerOps.from_file(state_dir, config_path, SystemdBridge.disabled())?
-        let lock = StoreLock.acquire(db_path)?
-        defer StoreLock.release(move lock)
-        provide { sql.sqlite.Open(db_path, .{}) } {
-            let r = Runtime.open(lock, sock_path, viz.core.Machine { value: 1 }, ops.config.agents, .Some(blob_dir))?
-            defer Runtime.close(move r)?
-            r.listener.polling()?
-            let poller = std.sys.Poll.open()?
-            defer { let _ = try std.sys.Poll.close(mut poller) }
-            let ready_peers = Set.new<viz.runtime.wire.PeerId>()
-            let workers = Vec.new_linear<Worker>()
-            defer std.Vec.drain_with(move workers) { move w => Worker.close(move w) }
-            let pool = WarmPool.new(60_000_000_000u64)
-            let connectors = ConnectorHub.new(ops.config)
-            defer ConnectorHub.close(move connectors)
-
-            let lfd = r.listener_fd().raw_fd()
-            let t0: u64 = 1_000_000_000u64
-            let state = ListenerPollState {
-                registered: false,
-                accept_needed: true,
-                backoff_until_ns: t0,
-            }
-
-            // 1. Backoff expired while register_fd fails: MUST stay unregistered and re-arm backoff.
-            provide { opsrt_FailRegisterPoll(lfd) } {
-                let did = state.step_accept(mut r, mut poller, ops, mut ready_peers, t0)?
-                assert(!did)
-            }
-            assert(!state.registered)
-            assert(state.accept_needed)
-            assert(state.backoff_until_ns == t0 + ACCEPT_EXHAUSTED_BACKOFF_NS)
-            let wait_ns = compute_poll_wait_ns(
-                r, workers, pool, connectors, ops,
-                false, state.backoff_until_ns, t0, opsrt_ts(1),
-            )
-            assert(wait_ns <= ACCEPT_EXHAUSTED_BACKOFF_NS)
-
-            let srv_logs = read_server_logs(state_dir, 10u64)?
-            assert(opsrt_has_event(srv_logs.view_of(), "listener_reregister_failed"))
-
-            // 2. Connect a client; on next backoff expiry with healthy Poll.register, listener re-registers and accepts!
-            let client = viz.runtime.wire.Stream.connect(sock_path)?
-            defer viz.runtime.wire.Stream.close(move client)
-            let t1 = state.backoff_until_ns
-            let did2 = state.step_accept(mut r, mut poller, ops, mut ready_peers, t1)?
-            assert(did2)
-            assert(state.registered)
-            assert(state.backoff_until_ns == 0u64)
-            assert(ready_peers.len() == 1u64)
-            let peer = ready_peers.items_view()[0]
-            opsrt_hello_via_socket(mut client, mut r, peer, opsrt_ts(2))?
         }
     }
 }
@@ -823,7 +579,6 @@ test "unanswered idle tool_call/cancel times out, retires wedged worker and task
         let state_dir = dir.join("st")?
         std.sys.Fs.create_dir_mode(state_dir, 0o700)?
         let db_path = std.path.join(state_dir, "viz.db")
-        let sock_path = std.path.join(state_dir, "s")
         let blob_dir = std.path.join(state_dir, "blobs")
         let config_path = dir.join("config.toml")?
         std.sys.write_text(config_path, "[harnesses.alpha]\nprogram = \"sh\"\nargs = [\"-c\", \"sleep 30\"]\nacp_version = 2\n")?
@@ -832,8 +587,7 @@ test "unanswered idle tool_call/cancel times out, retires wedged worker and task
         let lock = StoreLock.acquire(db_path)?
         defer StoreLock.release(move lock)
         provide { sql.sqlite.Open(db_path, .{}) } {
-            let r = Runtime.open(lock, sock_path, viz.core.Machine { value: 1 }, ops.config.agents, .Some(blob_dir))?
-            defer Runtime.close(move r)?
+            let r = Runtime.open(lock, state_dir, viz.core.Machine { value: 1 }, ops.config.agents, .Some(blob_dir))?
 
             let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
             let machine = viz.core.Machine { value: 1 }
@@ -905,17 +659,14 @@ test "unanswered idle tool_call/cancel times out, retires wedged worker and task
             }, viz.core.Timestamp { value: 3 })?.result is .Accepted(_))
 
             let next_gen: u64 = 2u64
-            // Before cancel timeout expires: idle worker stays alive awaiting the cancel response.
             let _ = r.drive(mut workers, mut pool, t0 + 1_000_000_000u64, viz.core.Timestamp { value: 4 }, mut ops)?
             assert(workers.len_linear() == 1u64)
 
-            // After 5s cancel timeout expires with NO response: worker is evicted and task is retired!
             let _ = r.drive(mut workers, mut pool, t0 + 6_000_000_000u64, viz.core.Timestamp { value: 6 }, mut ops)?
             assert(workers.is_empty_linear())
             let tasks = r.snapshot()?.tasks
             assert(tasks.len() == 1u64 && tasks[0].id == bg_id && tasks[0].status == .Failed && !tasks[0].cancellable)
 
-            // Newly submitted prompt now dispatches cleanly on a fresh worker!
             assert(r.dispatch(mut workers, mut pool, viz.core.Timestamp { value: 7 }, mut next_gen, mut ops)?)
             assert(r.attempted(send_op)?)
             assert(workers.len_linear() == 1u64 && workers[0].core.session_gen.value == 2u64 && workers[0].core.active.is_some())

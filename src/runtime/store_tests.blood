@@ -798,24 +798,22 @@ test "Runtime.cleanup_blobs deletes SQLite rows before unlinking files on disk" 
         let dir = std.r#test.TempDir.with_prefix("viz-blob-gc-order-")?
         defer std.r#test.TempDir.close(move dir)?
         let db_path = dir.join("viz.db")?
-        let sock_path = dir.join("viz.sock")?
         let blob_dir = dir.join("blobs")?
         let machine = viz.core.Machine { value: 1 }
 
         let lock = StoreLock.acquire(db_path)?
         defer StoreLock.release(move lock)
         provide { sql.sqlite.Open(db_path, .{}) } {
-            let r = Runtime.open(lock, sock_path, machine, viz.core.AgentCatalog {}, .Some(blob_dir))?
-            defer { let _ = try Runtime.close(move r) }
+            let r = Runtime.open(lock, dir.path(), machine, viz.core.AgentCatalog {}, .Some(blob_dir))?
             let raw = std.bytes.of_str("orphan payload")
-            let .BlobStored(info) = r.put_blob(raw.view_of(), "orphan.txt", .None, viz.core.Timestamp { value: 10 })? else {
+            let .Ok(info) = r.put_blob(raw.view_of(), "orphan.txt", .None, viz.core.Timestamp { value: 10 })? else {
                 assert(false)
                 return
             }
             // Remove the file manually beforehand -> DB row is still deleted cleanly (no NotFound failure)
             // and DB never retains a dangling row pointing to a missing file.
             std.sys.Fs.remove(r.blobs.blob_path(info.digest))?
-            let .BlobsCleaned { removed, retained } = r.cleanup_blobs(10u64, viz.core.Timestamp { value: 100 })? else {
+            let .Ok((removed, retained)) = r.cleanup_blobs(10u64, viz.core.Timestamp { value: 100 })? else {
                 assert(false)
                 return
             }
@@ -906,7 +904,7 @@ test "untruncated >64 KiB prompt, streaming output, timer, and queue execute cle
         // Snapshot, wire encoding, SQLite Read(Query), and reopen all preserve full >64 KiB text!
         let snap = store.snapshot()?
         assert(snap.turns[0].prompt == expected_prompt && snap.turns[0].output == expected_full)
-        let _encoded = viz.runtime.wire.encode_response(.Snapshot(snap.clone()))?
+        let _encoded = std.json.encode(snap.clone())
 
         let page = read_history(snap, viz.core.Query { scope: .Thread(t1.thread), kind: .Page { direction: .Before }, limit: 10 })?
         assert(page.entries.len() == 3 && page.entries[0].text == expected_prompt && page.entries[1].text == expected_full)
@@ -1111,7 +1109,7 @@ test "slim Reply stays compact, historical receipts resolve lazily from SQLite, 
         }
         let reply = submit_cmd(mut store, raw_cmd, viz.core.Timestamp { value: 3 })?
         assert(reply.result is .Accepted(_) && reply.command_hash == raw_cmd.hash() && reply.disposition == .Some(.Started(raw_cmd.id)))
-        assert(viz.runtime.wire.encode_response(.Reply(reply.clone()))?.len() < 256)
+        assert(std.json.encode(reply.clone()).len() < 384)
 
         // Reopen: historical receipts stay lazily in SQLite (0 in RAM) while replay & conflict still work.
         let reopened = Store.open(true, machine, "")?

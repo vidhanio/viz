@@ -10,7 +10,7 @@ pub enum ConfigError {
     MissingField { section: str, field: str }
     InvalidField { section: str, field: str, detail: str }
     RawTokenForbidden { section: str, field: str }
-    InvalidSsh { section: str, error: viz.runtime.wire.Error }
+    InvalidSsh { section: str, detail: str }
 }
 
 pub fn ConfigError.kind_str(err: ConfigError) -> str {
@@ -38,8 +38,8 @@ impl std.Show for ConfigError {
             .RawTokenForbidden { section, field } => {
                 s.push("raw credential field '$field' is forbidden in [$section]; use 'token_env' instead")
             }
-            .InvalidSsh { section, error } => {
-                s.push("invalid SSH config in [$section]: ${std.text.show(error)}")
+            .InvalidSsh { section, detail } => {
+                s.push("invalid SSH config in [$section]: $detail")
             }
         }
     }
@@ -186,12 +186,96 @@ priv fn parse_sessions_idle_timeout(root: toml.Value) -> u64 fails { ConfigError
     }
 }
 
+/// Parsed IPv4 TCP bind address for optional `[server] listen = "host:port"`.
+@derive(Copy, Eq, Show)
+pub struct ListenAddr {
+    pub addr: u32
+    pub port: u16
+}
+
+/// Optional `[server]` HTTP listener configuration (TCP/Tailscale bind + bearer token env ref).
+@derive(Eq, Show)
+pub struct ServerListenConfig {
+    pub listen: Option<ListenAddr> = .None
+    pub listen_raw: Option<str> = .None
+    pub token_env: Option<SecretRef> = .None
+}
+
+priv fn parse_listen_addr(raw: str) -> ListenAddr fails { ConfigError } {
+    let trimmed = raw.trim()
+    let colon = trimmed.find(":") catch {
+        NotFound {} => fail .InvalidField { section: "server", field: "listen", detail: "expected IPv4 host:port (e.g. 127.0.0.1:7337)" }
+    }
+    let host = trimmed[0..colon].clone()
+    let port_str = trimmed[(colon + 1)..trimmed.len()]
+    if port_str.contains(":") || port_str.is_empty() {
+        fail .InvalidField { section: "server", field: "listen", detail: "expected IPv4 host:port (e.g. 127.0.0.1:7337)" }
+    }
+    let ip_bits: u32 = if host == "localhost" {
+        http.LOOPBACK
+    } else {
+        let _ = std.sys.Ipv4Addr.parse(host) catch {
+            std.Malformed { .. } => fail .InvalidField { section: "server", field: "listen", detail: "expected IPv4 address or 'localhost'" }
+        }
+        let parts = host.split(".")
+        if parts.len() != 4 {
+            fail .InvalidField { section: "server", field: "listen", detail: "expected IPv4 address or 'localhost'" }
+        }
+        let bits: u32 = 0u32
+        for p in parts {
+            let oct = std.num.parse_u64(p) catch {
+                _ => fail .InvalidField { section: "server", field: "listen", detail: "expected IPv4 address or 'localhost'" }
+            }
+            if oct > 255u64 {
+                fail .InvalidField { section: "server", field: "listen", detail: "expected IPv4 address or 'localhost'" }
+            }
+            bits = (bits << 8u32) | oct.to_u32()
+        }
+        bits
+    }
+    let port_u64 = std.num.parse_u64(port_str) catch {
+        _ => fail .InvalidField { section: "server", field: "listen", detail: "invalid TCP port (expected 1..=65535)" }
+    }
+    if port_u64 == 0 || port_u64 > 65535 {
+        fail .InvalidField { section: "server", field: "listen", detail: "invalid TCP port (expected 1..=65535)" }
+    }
+    ListenAddr { addr: ip_bits, port: port_u64.to_u16() }
+}
+
+priv fn parse_server_listen_config(root: toml.Value) -> ServerListenConfig fails { ConfigError } {
+    let .Some(tbl) = root.get("server") else { return ServerListenConfig {} }
+    let section = "server"
+    let entries = toml_expect_table(tbl, section, section)?
+    for entry in entries {
+        if std.text.ascii_lower_str(entry.key) is "token" | "bearer" | "raw_token" | "secret" | "secret_token" {
+            fail .RawTokenForbidden { section, field: entry.key.clone() }
+        }
+    }
+    toml_check_allowed_keys(entries, section, ["listen", "token_env"])?
+    let listen: Option<ListenAddr> = .None
+    let listen_raw: Option<str> = .None
+    if tbl.get("listen") is .Some(v) {
+        let s = toml_expect_non_empty_str(v, section, "listen")?
+        listen = .Some(parse_listen_addr(s)?)
+        listen_raw = .Some(s)
+    }
+    let token_env: Option<SecretRef> = match tbl.get("token_env") {
+        .Some(v) => .Some(SecretRef.parse(toml_expect_str(v, section, "token_env")?, section)?)
+        .None => .None
+    }
+    if token_env.is_some() && listen.is_none() {
+        fail .MissingField { section, field: "listen" }
+    }
+    ServerListenConfig { listen, listen_raw, token_env }
+}
+
 /// Immutable startup-validated `config.toml` configuration (single representation shared
 /// across server startup, `viz server validate`, and remote machine routing).
 pub struct LoadedConfig {
     pub source: str = "config.toml"
     pub machine: viz.core.Machine = viz.core.Machine { value: 1u64 }
     pub idle_timeout_ns: u64 = DEFAULT_IDLE_TIMEOUT_NS
+    pub server: ServerListenConfig = ServerListenConfig {}
     pub agents: viz.core.AgentCatalog = viz.core.AgentCatalog {}
     priv endpoints: Map<viz.core.HarnessName, HarnessEndpoint> = Map.new()
     pub discord: Vec<DiscordTomlConfig> = []
@@ -261,10 +345,11 @@ pub fn LoadedConfig.from_toml(raw_toml: str, source_name: str = "config.toml") -
     let root_entries = toml_expect_table(root, "root", "root")?
     toml_check_allowed_keys(root_entries, "root", [
         "machine_id", "harness", "acp_version", "default_harness",
-        "sessions", "harnesses", "presets", "connectors", "machines",
+        "server", "sessions", "harnesses", "presets", "connectors", "machines",
     ])?
     let machine = parse_local_machine_id(root)?
     let idle_timeout_ns = parse_sessions_idle_timeout(root)?
+    let server = parse_server_listen_config(root)?
     let discord = parse_discord_configs_value(root)?
     let machines = validate_machines(root, machine)?
     let harness_entries: Vec<toml.Entry> = match root.get("harnesses") {
@@ -307,7 +392,7 @@ pub fn LoadedConfig.from_toml(raw_toml: str, source_name: str = "config.toml") -
             harnesses: [spec]
             presets: []
         }
-        return LoadedConfig { source: source_name.clone(), machine, idle_timeout_ns, agents, endpoints, discord, machines }
+        return LoadedConfig { source: source_name.clone(), machine, idle_timeout_ns, server, agents, endpoints, discord, machines }
     }
     if root.get("harness").is_some() {
         fail .InvalidField { section: "root", field: "harness", detail: "cannot mix top-level harness with [harnesses.*]" }
@@ -486,7 +571,7 @@ pub fn LoadedConfig.from_toml(raw_toml: str, source_name: str = "config.toml") -
     if default_harness is .Some(dh) && !endpoints.contains(dh) {
         fail .InvalidField { section: "root", field: "default_harness", detail: "missing endpoint for default harness" }
     }
-    LoadedConfig { source: source_name.clone(), machine, idle_timeout_ns, agents, endpoints, discord, machines }
+    LoadedConfig { source: source_name.clone(), machine, idle_timeout_ns, server, agents, endpoints, discord, machines }
 }
 
 priv fn read_config_text(path: str) -> str needs { std.sys.Fs } fails { ConfigError } {

@@ -1,22 +1,22 @@
 namespace viz.core
 
-@derive(Copy, Eq, bind.Pack)
+@derive(Copy, Eq, std.Json)
 pub enum Direction { Before, After, At, Turn }
 
-@derive(Eq, bind.Pack)
+@derive(Eq, std.Json)
 pub enum QueryKind {
     Page { direction: Direction, cursor: Cursor = Cursor { value: 0 } }
     Search { term: str, before: Cursor = Cursor { value: 0 } }
 }
 
-@derive(Eq, bind.Pack)
+@derive(Eq, std.Json)
 pub struct Query {
     pub scope: Scope = .All
     pub kind: QueryKind
     pub limit: u64 = 24
 }
 
-@derive(Copy, Eq, bind.Pack)
+@derive(Copy, Eq)
 pub enum Kind { Prompt, Assistant, State(Status) }
 
 pub fn Kind.as_str(k: Kind) -> str {
@@ -57,7 +57,7 @@ impl std.Json for Kind {
     }
 }
 
-@derive(Eq, bind.Pack, std.Json)
+@derive(Eq, std.Json)
 pub struct Entry {
     @std.Json(flatten) pub target: Target
     pub project_name: str
@@ -70,7 +70,7 @@ pub struct Entry {
     pub attachments: Vec<AttachmentSlot> = []
 }
 
-@derive(Eq, bind.Pack)
+@derive(Eq, std.Json)
 pub struct Page {
     pub revision: Revision
     pub entries: Vec<Entry> = []

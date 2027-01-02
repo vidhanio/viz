@@ -1,13 +1,13 @@
 namespace viz.core
 
 /// Monotonic server-assigned identifier for a scheduled timer.
-@derive(Copy, Eq, Ord, Hash, Show, bind.Pack, std.Json)
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
 @std.Json(transparent)
 pub struct TimerId { pub value: u64 }
 
 /// Validated per-thread name for a repeating cron schedule.
 @sealed
-@derive(Eq, Ord, Hash, Show, bind.Pack, std.Json)
+@derive(Eq, Ord, Hash, Show, std.Json)
 @std.Json(transparent)
 pub struct ScheduleName { pub value: LabelStr }
 
@@ -26,7 +26,7 @@ impl cli.Value for ScheduleName {
 }
 
 /// Kind of scheduled timer: one-shot reminder or named repeating cron schedule.
-@derive(Eq, bind.Pack, std.Json)
+@derive(Eq, std.Json)
 @std.Json(tag: "kind", rename_all: "snake_case")
 pub enum TimerKind {
     Once { due_at: Timestamp }
@@ -34,7 +34,7 @@ pub enum TimerKind {
 }
 
 /// Durable server-owned timer record projected in snapshots and updates.
-@derive(Eq, bind.Pack, std.Json)
+@derive(Eq, std.Json)
 pub struct TimerInfo {
     pub id: TimerId
     @std.Json(flatten) pub target: Target

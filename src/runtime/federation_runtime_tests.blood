@@ -1,16 +1,14 @@
 namespace viz.runtime
 
-// Phase 2i runtime integration tests:
-// - [machines.*] TOML config parsing, duplicate Machine ID/name rejection, SSH option-injection rejection
-// - Real Unix socket Runtime RPC parity (Hello, Subscribe, Submit, Next, Read, Blobs, WrongMachine, Incompatible)
+// Runtime HTTP+SSE and [machines.*] federation tests:
+// - [machines.*] TOML config parsing (HTTP URL + token_env and SSH -L forward), duplicate ID/name rejection,
+//   raw token rejection, and SSH option-injection rejection.
+// - Live Unix socket HTTP/1.1 + SSE server (`BoundServer` + `VizExchange` + `SseHub`) paired with `HttpClient`
+//   and `EventStream` covering health, snapshot, commands, WrongMachine, history, usage, blobs, and SSE deltas.
 
 priv const FEDRT_M1: viz.core.Machine = viz.core.Machine { value: 1u64 }
 priv const FEDRT_M2: viz.core.Machine = viz.core.Machine { value: 2u64 }
 priv const FEDRT_T1: viz.core.Thread = viz.core.Thread { value: 1u64 }
-
-priv fn fedrt_ts(secs: u64) -> viz.core.Timestamp {
-    viz.core.Timestamp { value: secs * 1_000_000_000u64 }
-}
 
 priv fn fedrt_cmd(
     machine: viz.core.Machine,
@@ -29,21 +27,14 @@ priv fn test_parse_machines_toml(text: str) -> Vec<RemoteMachineConfig> fails { 
     parse_machines_from_value(toml_parse_root(text)?)?
 }
 
-priv fn fedrt_send_recv(
-    mut stream: viz.runtime.wire.Stream,
-    mut rt: Runtime,
-    peer: viz.runtime.wire.PeerId,
-    move req: viz.runtime.wire.Request,
-    now: viz.core.Timestamp,
-) -> viz.runtime.wire.Response needs { sql.Db, std.sys.Net, std.sys.Fs } fails { Error, std.sys.IoError, viz.runtime.wire.Error } {
-    stream.send(move req)?
-    assert(rt.step(peer, now)?)
-    stream.receive()?
-}
-
-test "fedrt: [machines.*] TOML parses valid peers and rejects duplicate IDs, names, and SSH injection" {
+test "fedrt: [machines.*] TOML parses HTTP and SSH peers and rejects duplicates, raw tokens, and SSH injection" {
     let valid_toml = """
 harness = "/bin/agent"
+
+[machines.tailscale_box]
+id = 4
+url = "http://100.64.0.10:7337/"
+token_env = "VIZ_TS_TOKEN"
 
 [machines.arm_node]
 id = 3
@@ -56,26 +47,39 @@ host = "gpu-01.prod.internal"
 user = "deploy"
 port = 2200
 identity_file = "/etc/viz/id_ed25519"
-remote_bin = "/usr/local/bin/viz"
-remote_args = ["server", "stdio", "--state", "/var/lib/viz"]
+remote_sock = "/var/lib/viz/viz.sock"
 
 [machines.gpu-box.ssh_options]
 ConnectTimeout = "10"
 IdentitiesOnly = "yes"
 """
     let parsed = test_parse_machines_toml(valid_toml)?
-    assert(parsed.len() == 2)
+    assert(parsed.len() == 3)
+
+    // Sorted by machine ID: 2 (gpu-box), 3 (arm_node), 4 (tailscale_box).
     assert(parsed[0].id == FEDRT_M2 && parsed[0].name == "gpu-box")
-    assert(parsed[0].ssh.remote_bin == "/usr/local/bin/viz")
-    assert(parsed[0].ssh.destination() == "deploy@gpu-01.prod.internal")
-    assert(parsed[0].ssh.port == .Some(viz.runtime.wire.SshPort.new(2200u16)?))
-    let gpu_cmd = parsed[0].ssh.build_command()?
-    assert(gpu_cmd.program == "ssh" && gpu_cmd.args.contains("--") && gpu_cmd.args.contains("deploy@gpu-01.prod.internal"))
+    let .Ssh(gpu_ssh) = parsed[0].transport else { assert(false); return }
+    assert(gpu_ssh.destination() == "deploy@gpu-01.prod.internal")
+    assert(gpu_ssh.port == .Some(SshPort.new(2200u16)?))
+    assert(gpu_ssh.remote_sock == "/var/lib/viz/viz.sock")
+    let gpu_cmd = gpu_ssh.build_forward_command("/tmp/vz-test/s")?
+    assert(gpu_cmd.program == "ssh"
+        && gpu_cmd.args.contains("-N")
+        && gpu_cmd.args.contains("ExitOnForwardFailure=yes")
+        && gpu_cmd.args.contains("StreamLocalBindUnlink=yes")
+        && gpu_cmd.args.contains("/tmp/vz-test/s:/var/lib/viz/viz.sock")
+        && gpu_cmd.args.contains("--")
+        && gpu_cmd.args.contains("deploy@gpu-01.prod.internal"))
 
     assert(parsed[1].id == viz.core.Machine { value: 3u64 } && parsed[1].name == "arm_node")
-    assert(parsed[1].ssh.remote_bin == "viz")
-    assert(parsed[1].ssh.remote_args == ["server", "stdio"])
-    assert(parsed[1].ssh.port == .Some(viz.runtime.wire.SshPort.new(2222u16)?))
+    let .Ssh(arm_ssh) = parsed[1].transport else { assert(false); return }
+    assert(arm_ssh.remote_sock == ".local/state/viz/viz.sock")
+    assert(arm_ssh.port == .Some(SshPort.new(2222u16)?))
+
+    assert(parsed[2].id == viz.core.Machine { value: 4u64 } && parsed[2].name == "tailscale_box")
+    let .Http { url, token_env } = parsed[2].transport else { assert(false); return }
+    assert(url.value == "http://100.64.0.10:7337")
+    assert(token_env == .Some(SecretRef { env_var: "VIZ_TS_TOKEN" }))
 
     assert(test_parse_machines_toml("harness = \"/bin/agent\"\n")?.is_empty())
 
@@ -85,7 +89,7 @@ id = 2
 host = "a.example.com"
 [machines.beta]
 id = 2
-host = "b.example.com"
+url = "http://127.0.0.1:7337"
 """
     assert((try test_parse_machines_toml(dup_id)) is .Err(.InvalidField { section: "machines.beta", field: "id", .. }))
 
@@ -101,19 +105,22 @@ host = "b.example.com"
     assert((try test_parse_machines_toml("[machines.zero]\nid = 0\nhost = \"a.local\"\n")) is .Err(.InvalidField { section: "machines.zero", field: "id", .. }))
     assert((try test_parse_machines_toml("[machines.\"-bad\"]\nid = 2\nhost = \"a.local\"\n")) is .Err(.InvalidField { section: "machines", field: "-bad", .. }))
 
-    // SSH option injection and bracketed IPv6 rejection across host, user, port, identity_file, ssh_options, remote_bin.
-    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"-oProxyCommand=id\"\n")) is .Err(.InvalidSsh { section: "machines.m", error: .InvalidConfig(_) }))
-    assert((try test_parse_machines_toml("[machines.badv6]\nid = 9\nhost = \"[::1]\"\n")) is .Err(.InvalidSsh { section: "machines.badv6", error: .InvalidConfig(_) }))
-    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nuser = \"-oProxyCommand=id\"\n")) is .Err(.InvalidSsh { section: "machines.m", error: .InvalidConfig(_) }))
+    // Mixing HTTP and SSH, raw tokens, invalid URLs, and SSH option injection are rejected.
+    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nurl = \"http://127.0.0.1:7337\"\nhost = \"a.local\"\n")) is .Err(.InvalidField { section: "machines.m", field: "url", .. }))
+    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nurl = \"http://127.0.0.1:7337\"\ntoken = \"secret\"\n")) == .Err(.RawTokenForbidden { section: "machines.m", field: "token" }))
+    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nurl = \"ftp://127.0.0.1:7337\"\n")) is .Err(.InvalidField { section: "machines.m", field: "url", .. }))
+    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nurl = \"http://user:pass@127.0.0.1:7337\"\n")) is .Err(.InvalidField { section: "machines.m", field: "url", .. }))
+    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\ntoken_env = \"VIZ_TOKEN\"\n")) is .Err(.InvalidField { section: "machines.m", field: "token_env", .. }))
+    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"-oProxyCommand=id\"\n")) is .Err(.InvalidSsh { section: "machines.m", .. }))
+    assert((try test_parse_machines_toml("[machines.badv6]\nid = 9\nhost = \"[::1]\"\n")) is .Err(.InvalidSsh { section: "machines.badv6", .. }))
+    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nuser = \"-oProxyCommand=id\"\n")) is .Err(.InvalidSsh { section: "machines.m", .. }))
     assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nport = \"2222\"\n")) is .Err(.InvalidField { section: "machines.m", field: "port", .. }))
-    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nport = 0\n")) is .Err(.InvalidSsh { section: "machines.m", error: .InvalidConfig(_) }))
-    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nport = 70000\n")) is .Err(.InvalidSsh { section: "machines.m", error: .InvalidConfig(_) }))
-    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\ndefault_remote_bin = \"viz\"\n")) == .Err(.UnknownKey { section: "machines.m", field: "default_remote_bin" }))
-    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\n[machines.m.extra_options]\nConnectTimeout = \"5\"\n")) == .Err(.UnknownKey { section: "machines.m", field: "extra_options" }))
-    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nidentity_file = \"-oProxyCommand=id\"\n")) is .Err(.InvalidSsh { section: "machines.m", error: .InvalidConfig(_) }))
-    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nremote_bin = \"viz;rm -rf /\"\n")) is .Err(.InvalidSsh { section: "machines.m", error: .InvalidConfig(_) }))
+    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nport = 0\n")) is .Err(.InvalidSsh { section: "machines.m", .. }))
+    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nport = 70000\n")) is .Err(.InvalidSsh { section: "machines.m", .. }))
+    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nidentity_file = \"-oProxyCommand=id\"\n")) is .Err(.InvalidSsh { section: "machines.m", .. }))
+    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nremote_sock = \"-oEvil\"\n")) is .Err(.InvalidSsh { section: "machines.m", .. }))
     assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\n[machines.m.ssh_options]\nProxyCommand = \"ssh -W %h:%p jump\"\n")).is_ok())
-    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\n[machines.m.ssh_options]\nConnectTimeout = \"5\\nEvil=1\"\n")) is .Err(.InvalidSsh { section: "machines.m", error: .InvalidConfig(_) }))
+    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\n[machines.m.ssh_options]\nConnectTimeout = \"5\\nEvil=1\"\n")) is .Err(.InvalidSsh { section: "machines.m", .. }))
     assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nunknown_key = \"x\"\n")) == .Err(.UnknownKey { section: "machines.m", field: "unknown_key" }))
 
     provide { std.sys.MemFs } {
@@ -125,8 +132,8 @@ host = "b.example.com"
 }
 
 @tag("host")
-test "fedrt: real Unix socket Runtime serves Hello, Subscribe, Submit, Next, History, Blobs, WrongMachine, and Incompatible" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live } {
+test "fedrt: real Unix BoundServer + HttpClient + EventStream serve health, snapshot, commands, history, usage, blobs, and SSE deltas" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, DiscordTransport.None } {
         let dir = std.r#test.TempDir.with_prefix("vf-")?
         defer std.r#test.TempDir.close(move dir)?
         let db = dir.join("m1.db")?
@@ -136,73 +143,107 @@ test "fedrt: real Unix socket Runtime serves Hello, Subscribe, Submit, Next, His
         let lock = StoreLock.acquire(db)?
         defer StoreLock.release(move lock)
         provide { sql.sqlite.Open(db, .{}) } {
-            let rt = Runtime.open(lock, sock, FEDRT_M1, viz.core.AgentCatalog {}, .Some(blobs))?
-            defer { let _ = try rt.close() }
-
-            // 1. Out-of-order Subscribe before Hello fails with Wire.OutOfOrder.
-            {
-                let bad = viz.runtime.wire.Stream.connect(sock)?
-                defer viz.runtime.wire.Stream.close(move bad)
-                let bad_peer = rt.accept()?
-                bad.send(.Subscribe)?
-                let got_ooo = try {
-                    let _ = rt.step(bad_peer, fedrt_ts(1))?
-                    false
-                } catch {
-                    viz.runtime.wire.Error.OutOfOrder => true
-                    _ => ?
+            let rt = Runtime.open(lock, dir.path(), FEDRT_M1, viz.core.AgentCatalog {}, .Some(blobs))?
+            let (srv, handle) = http.BoundServer.bind_unix(sock, http.ServerConfig {
+                config: http.Config {
+                    max_body: VIZ_HTTP_MAX_BODY,
+                    idle_ms: 30_000u64,
+                    write_ms: 30_000u64,
+                    max_requests: 0u64,
+                },
+                drain_ms: 2_000u64,
+            })?
+            defer handle.release()
+            let state = VizServerState.new(rt, .None)
+            let srv_state = state.share()
+            let sse_key = make_sse_hub_key()
+            let srv_ch = std.sync.Channel.new<http.BoundServer>(1u64)
+            defer std.sync.Channel.close_drain(move srv_ch) { move b => b.close() }
+            match srv_ch.try_send(move srv) {
+                .Ok(_) => {}
+                .Err(.Full { item }) | .Err(.Closed { item }) => {
+                    item.close()
+                    srv_state.release()
+                    state.release()
+                    assert(false)
+                    return
                 }
-                assert(got_ooo)
             }
-
-            // 2. Incompatible WireVersion (both legacy v1 and future version) sends .Incompatible and drops the peer.
-            for bad_ver in [viz.runtime.wire.Version { value: 1u64 }, viz.runtime.wire.Version { value: viz.runtime.wire.VERSION.value + 7u64 }] {
-                let s_bad = viz.runtime.wire.Stream.connect(sock)?
-                defer viz.runtime.wire.Stream.close(move s_bad)
-                let p_bad = rt.accept()?
-                s_bad.send(.Hello(bad_ver))?
-                let got_incomp = try {
-                    let _ = rt.step(p_bad, fedrt_ts(2))?
-                    false
-                } catch {
-                    viz.runtime.wire.Error.Incompatible(_) => true
-                    _ => ?
+            scope {
+                let server_task = fork {
+                    if (try srv_ch.recv()) is .Ok(bound) {
+                        provide { http.SseHub.MemoryWithKey(sse_key, http.SseHubConfig { max_pending_per_conn: 1024u64 }) } {
+                            provide { VizExchange(srv_state), http.WorkerLane.None, http.PipeLane.None, http.Ticker.None } {
+                                let _: Option<()> = try http.BoundServer.run_unix(move bound)
+                            }
+                        }
+                    }
                 }
-                assert(got_incomp && s_bad.receive()? == .Incompatible)
+                defer {
+                    handle.shutdown()
+                    std.tasks.Task.join_ok(move server_task)
+                    srv_state.release()
+                    state.release()
+                    let _ = try std.sys.Fs.remove(sock)
+                }
+
+                let link = HttpClient.open_unix(sock)
+                defer HttpClient.close(move link)
+
+                // 1. Health & Client identity check.
+                let client = viz.core.client.Client.new(viz.core.SessionId { value: 1u64 }, FEDRT_M1)
+                let h = link.connect(mut client)?
+                assert(h.machine == FEDRT_M1 && h.version == API_VERSION)
+                link.sync_snapshot(mut client)?
+
+                // Mismatched machine ID is rejected cleanly.
+                let wrong_client = viz.core.client.Client.new(viz.core.SessionId { value: 2u64 }, FEDRT_M2)
+                assert((try link.connect(mut wrong_client)) is .Err(.Transport(.Incompatible(_))))
+
+                // 2. Open live SSE stream before mutating so we verify live `delta` delivery!
+                let es = link.open_events(.Some(client.snapshot().sync_seq), 2_000u64)?
+                defer EventStream.close(move es)
+                let .Some(.Hello(hello)) = es.next_event()? else { assert(false); return }
+                assert(hello.machine == FEDRT_M1 && hello.instance == h.instance)
+
+                // 3. Submit StartThread + Send + WrongMachine guard.
+                let r1 = link.submit(fedrt_cmd(FEDRT_M1, 1u64, 1u64, .StartThread { title: "Socket One" }))?
+                assert(r1.result is .Accepted(_))
+                let r2 = link.submit(fedrt_cmd(FEDRT_M1, 1u64, 2u64, .Send { thread: FEDRT_T1, prompt: "hello over http" }))?
+                assert(r2.result is .Accepted(_))
+
+                // Drain SSE deltas into `client` until caught up to r2.sync_seq!
+                let saw_delta = false
+                for _ in 0u64..16u64 {
+                    if client.snapshot().sync_seq >= r2.sync_seq { break }
+                    assert(es.pump_into(mut link, mut client)?)
+                    saw_delta = true
+                }
+                assert(saw_delta && client.snapshot().sync_seq >= r2.sync_seq)
+                assert(client.snapshot().catalog.threads.len() == 1u64)
+
+                let rev_before = client.snapshot().revision
+                let wrong = link.submit(fedrt_cmd(FEDRT_M2, 99u64, 1u64, .Send { thread: FEDRT_T1, prompt: "must-not-hit-m1" }))?
+                assert(wrong.result == .Refused(.WrongMachine))
+                link.sync_snapshot(mut client)?
+                assert(client.snapshot().revision == rev_before)
+
+                // 4. History search & usage endpoints.
+                let q = viz.core.Query { scope: .Thread(FEDRT_T1), kind: .Search { term: "http" }, limit: 10u64 }
+                let page = link.history(q)?
+                assert(!page.entries.is_empty() && page.entries[0].text.contains("hello over http"))
+                let usage = link.usage(.Thread(FEDRT_T1))?
+                assert(usage.threads.is_empty())
+
+                // 5. Blobs: upload -> download -> GC -> 404.
+                let payload = std.bytes.of_str("http blob bytes")
+                let info = link.upload_blob(payload.clone(), "note.txt", .Some("text/plain"))?
+                let got = link.download_blob(info.digest)?
+                assert(got.info.digest == info.digest && got.bytes == payload)
+                let cleaned = link.gc_blobs(0u64)?
+                assert(cleaned.removed == 1u64 && cleaned.retained == 0u64)
+                assert((try link.download_blob(info.digest)) is .Err(.Blob(.NotFound)))
             }
-
-            // 3. Full session over real Unix socket: Hello, Subscribe, StartThread, Send, WrongMachine, Next, Read, Blobs.
-            let stream = viz.runtime.wire.Stream.connect(sock)?
-            defer viz.runtime.wire.Stream.close(move stream)
-            let peer = rt.accept()?
-            let .Welcome(m_id, _) = fedrt_send_recv(mut stream, mut rt, peer, .Hello(viz.runtime.wire.VERSION), fedrt_ts(10))? else { assert(false); return }
-            assert(m_id == FEDRT_M1)
-
-            assert(fedrt_send_recv(mut stream, mut rt, peer, .Subscribe, fedrt_ts(11))? is .Snapshot(_))
-            assert(fedrt_send_recv(mut stream, mut rt, peer, .Submit(fedrt_cmd(FEDRT_M1, 1u64, 1u64, .StartThread { title: "Socket One" })), fedrt_ts(12))? is .Reply(viz.core.Reply { result: .Accepted(_), .. }))
-            assert(fedrt_send_recv(mut stream, mut rt, peer, .Submit(fedrt_cmd(FEDRT_M1, 1u64, 2u64, .Send { thread: FEDRT_T1, prompt: "hello over socket" })), fedrt_ts(13))? is .Reply(viz.core.Reply { result: .Accepted(_), .. }))
-
-            // Server-side machine guard refuses commands addressed to Machine 2 without advancing revision.
-            let rev_before = rt.revision()?
-            let .Reply(wrong) = fedrt_send_recv(mut stream, mut rt, peer, .Submit(fedrt_cmd(FEDRT_M2, 99u64, 1u64, .Send { thread: FEDRT_T1, prompt: "must-not-hit-m1" })), fedrt_ts(14))? else { assert(false); return }
-            assert(wrong.result == .Refused(.WrongMachine) && rt.revision()? == rev_before)
-
-            // Next catches up to new revision, then returns Idle when current.
-            assert(fedrt_send_recv(mut stream, mut rt, peer, .Next {}, fedrt_ts(15))? is .Snapshot(_) | .Events { .. })
-            assert(fedrt_send_recv(mut stream, mut rt, peer, .Next {}, fedrt_ts(15))? == .Idle)
-
-            // Read search finds the submitted prompt.
-            let q = viz.core.Query { scope: .Thread(FEDRT_T1), kind: .Search { term: "socket" }, limit: 10u64 }
-            let .Page(page) = fedrt_send_recv(mut stream, mut rt, peer, .Read(q), fedrt_ts(16))? else { assert(false); return }
-            assert(!page.entries.is_empty() && page.entries[0].text.contains("hello over socket"))
-
-            // PutBlob -> GetBlob -> CleanupBlobs over real socket.
-            let payload = std.bytes.of_str("socket blob bytes")
-            let .BlobStored(info) = fedrt_send_recv(mut stream, mut rt, peer, .PutBlob { bytes: payload.clone(), filename: "note.txt", mime: .None }, fedrt_ts(20))? else { assert(false); return }
-            let .BlobData { info: got_info, bytes: got_bytes } = fedrt_send_recv(mut stream, mut rt, peer, .GetBlob(info.digest.clone()), fedrt_ts(21))? else { assert(false); return }
-            assert(got_info == info && got_bytes == payload)
-            let .BlobsCleaned { removed, retained } = fedrt_send_recv(mut stream, mut rt, peer, .CleanupBlobs { retention_ns: 0u64 }, fedrt_ts(30))? else { assert(false); return }
-            assert(removed == 1u64 && retained == 0u64)
         }
     }
 }

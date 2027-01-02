@@ -104,17 +104,5 @@ test "sealed CostView rejects malformed or negative amounts at parse and JSON de
     let decoded = std.json.decode<viz.core.CostView>("{\"currency\":\"USD\",\"amount\":\"0.25\"}")?
     assert(decoded.currency.value == "USD")
     assert(decoded.amount.to_str() == "0.25")
-
-    let packed: Vec<u8> = []
-    bind.Pack.pack(decoded, mut packed.items)
-    let reader = bind.reader(packed.view_of())?
-    let unpacked: viz.core.CostView = bind.Pack.unpack(packed.view_of(), mut reader)?
-    assert(unpacked == decoded)
-
-    // Invalid packed CostView is rejected by unpack.
-    let bad: Vec<u8> = []
-    bind.Pack.pack("USD", mut bad.items)
-    bind.Pack.pack("-1.00", mut bad.items)
-    let bad_reader = bind.reader(bad.view_of())?
-    assert((try bind.Pack.unpack<viz.core.CostView>(bad.view_of(), mut bad_reader)).is_err())
+    assert(std.json.decode<viz.core.CostView>(std.json.encode(decoded))? == decoded)
 }

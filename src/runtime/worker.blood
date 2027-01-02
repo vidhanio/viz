@@ -47,6 +47,44 @@ fn FrameQueue.finish(mut q: FrameQueue) -> Option<str> fails { acp.Error } {
     }
 }
 
+/// Bounded trailing byte window for child-process stderr diagnostics (shared by ACP workers and SSH forwarders).
+struct StderrTail {
+    priv buf: std.bytes.Bytes
+    priv cap: u64
+}
+
+fn StderrTail.new(cap: u64) -> StderrTail {
+    StderrTail { buf: std.bytes.Bytes.new(), cap }
+}
+
+fn StderrTail.push(mut t: StderrTail, bytes: [u8]) {
+    if bytes.is_empty() || t.cap == 0 { return }
+    if bytes.len >= t.cap {
+        t.buf.clear()
+        t.buf.push_bytes(bytes[(bytes.len - t.cap)..bytes.len])
+        return
+    }
+    let total = t.buf.len() + bytes.len
+    if total > t.cap {
+        t.buf.consume(total - t.cap)
+    }
+    t.buf.push_bytes(bytes)
+}
+
+fn StderrTail.len(t: StderrTail) -> u64 { t.buf.len() }
+
+fn StderrTail.text(t: StderrTail) -> str {
+    let raw = t.buf.view_of()
+    if raw.is_empty() { return "" }
+    let start: u64 = 0u64
+    // Skip any leading UTF-8 continuation bytes left over after front-trimming.
+    while start < raw.len && (raw[start] & 0xC0u8) == 0x80u8 {
+        start += 1u64
+    }
+    if start >= raw.len { return "" }
+    std.text.from_utf8_lossy(raw[start..raw.len]).trim().clone()
+}
+
 priv const WORKER_STDERR_TAIL_BYTES: u64 = 512
 priv const WORKER_WRITE_TIMEOUT_NS: u64 = 5_000_000_000u64
 
@@ -70,7 +108,7 @@ priv linear struct Worker {
     priv child: std.sys.IoChild
     priv frames: FrameQueue
     priv write: WriteProgress = WriteProgress {}
-    priv stderr_tail: viz.runtime.wire.StderrTail
+    priv stderr_tail: StderrTail
     priv stderr_eof: bool = false
 }
 
@@ -157,7 +195,7 @@ fn Worker.launch(
         core,
         child,
         frames: FrameQueue.new(),
-        stderr_tail: viz.runtime.wire.StderrTail.new(WORKER_STDERR_TAIL_BYTES),
+        stderr_tail: StderrTail.new(WORKER_STDERR_TAIL_BYTES),
     }
 }
 

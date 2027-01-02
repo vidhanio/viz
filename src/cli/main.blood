@@ -63,7 +63,7 @@ priv fn run_main() -> u8 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.s
                 viz.runtime.ConfigError.MissingField { section, field } => { std.sys.Stdio.eprintln("invalid config in $config: ${std.text.show(viz.runtime.ConfigError.MissingField { section, field })}"); EXIT_CONFIG }
                 viz.runtime.ConfigError.InvalidField { section, field, detail } => { std.sys.Stdio.eprintln("invalid config in $config: ${std.text.show(viz.runtime.ConfigError.InvalidField { section, field, detail })}"); EXIT_CONFIG }
                 viz.runtime.ConfigError.RawTokenForbidden { section, field } => { std.sys.Stdio.eprintln("invalid config in $config: ${std.text.show(viz.runtime.ConfigError.RawTokenForbidden { section, field })}"); EXIT_CONFIG }
-                viz.runtime.ConfigError.InvalidSsh { section, error } => { std.sys.Stdio.eprintln("invalid config in $config: ${std.text.show(viz.runtime.ConfigError.InvalidSsh { section, error })}"); EXIT_CONFIG }
+                viz.runtime.ConfigError.InvalidSsh { section, detail } => { std.sys.Stdio.eprintln("invalid config in $config: ${std.text.show(viz.runtime.ConfigError.InvalidSsh { section, detail })}"); EXIT_CONFIG }
                 viz.runtime.SystemdStartupError.Protocol(msg) => {
                     std.sys.Stdio.eprintln("invalid systemd environment: $msg")
                     EXIT_CONFIG
@@ -87,7 +87,6 @@ priv fn run_main() -> u8 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.s
                 }
             }
         }
-        .ServerStdio => run_server_stdio(resolve_path(.State)?)?
         .ServerLogs { thread, limit, json } => run_server_logs(thread, limit, json, resolve_path(.State)?)?
         .ServerValidate { config, json } => {
             let default_cfg = if config.is_some() { "" } else { resolve_path(.Config)? }

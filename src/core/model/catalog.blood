@@ -2,14 +2,14 @@ namespace viz.core
 
 // Optional workspace root with a permanent lead thread.
 // None parent denotes a root thread; None cwd inherits the project or default_cwd.
-@derive(Eq, bind.Pack, std.Json)
+@derive(Eq, std.Json)
 pub struct Workspace {
     pub id: Project
     pub name: str
     pub cwd: str
 }
 
-@derive(Eq, bind.Pack, std.Json)
+@derive(Eq, std.Json)
 pub struct Conversation {
     @std.Json(flatten) pub target: Target
     pub title: str
@@ -27,7 +27,7 @@ pub struct Conversation {
     pub active_selection: Option<AgentSelection> = .None
 }
 
-@derive(Eq, bind.Pack)
+@derive(Eq, std.Json)
 pub struct Catalog {
     pub default_cwd: str = ""
     pub projects: Vec<Workspace> = []

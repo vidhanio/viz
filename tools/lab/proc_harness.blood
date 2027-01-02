@@ -12,7 +12,8 @@ priv layer ProcHost = {
 priv layer ProcNetHost = {
     std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess,
     std.sys.Clock.Live, std.sys.Random.Live,
-    std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live,
+    std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.Dns.Live,
+    std.tasks.PoolTasks,
 }
 
 priv struct ProcEnv {
@@ -373,41 +374,31 @@ priv fn proc_prepend_path(cfg: ProcEnv, bin_dir: str) -> ProcEnv {
     out
 }
 
-priv fn proc_stdio_cmd(cfg: ProcEnv) -> std.sys.Command {
-    let cmd = proc_build_cmd(cfg, ["server", "stdio"])
-    cmd.timeout_ns = 0
-    cmd
+priv fn proc_free_tcp_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+        std.sys.ListenOptions { backlog: 4i32 },
+    )?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.local_port(listener)?
 }
 
-priv fn proc_install_ssh_shim(shim_dir: str, remote_cfg: ProcEnv) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all(shim_dir)?
-    let bash = proc_bash()?
-    let shim_path = std.path.join(shim_dir, "ssh")
-    // Verify production build_ssh_command passes `-- remote.test viz server stdio`,
-    // then exec the real test `viz server stdio` targeting Server 2's isolated VIZ_STATE.
-    let script = """
-#!$bash
-set -eu
-seen_sep=0
-dest=""
-for arg in "$$@"; do
-  if [ "$$seen_sep" -eq 1 ]; then
-    dest="$$arg"
-    break
-  fi
-  if [ "$$arg" = "--" ]; then
-    seen_sep=1
-  fi
-done
-if [ "$$dest" != "remote.test" ]; then
-  echo "unexpected ssh destination: $$dest" >&2
-  exit 255
-fi
-export VIZ_STATE="${remote_cfg.state}"
-export VIZ_CONFIG="${remote_cfg.config}"
-exec "${remote_cfg.viz_bin}" server stdio
-"""
-    proc_write_exec(shim_path, script)?
+priv fn proc_with_env(cfg: ProcEnv, extra: [(str, str)]) -> ProcEnv {
+    let out = cfg.clone()
+    let updated: Vec<str> = []
+    for entry in cfg.env {
+        let replaced = for (k, _) in extra {
+            if entry.starts_with("$k=") { break true }
+        } else {
+            false
+        }
+        if !replaced { updated.push(entry.clone()) }
+    }
+    for (k, v) in extra {
+        updated.push("$k=$v")
+    }
+    out.env = updated
+    out
 }
 
 priv fn proc_write_machine_config(

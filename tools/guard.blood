@@ -158,7 +158,7 @@ priv fn run_guard() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.Io
         else if path.ends_with(".blood") && !is_manifest && (is_test || path.starts_with("tools/lab/")) { test_loc += lines.len() }
 
         let check_wiring = prod && path.starts_with("src/") && path != "src/cli/main.blood"
-        let check_sealed = (path.starts_with("src/core/model/") && path.ends_with(".blood") && !is_test) || path == "src/runtime/wire/transport.blood"
+        let check_sealed = (path.starts_with("src/core/model/") && path.ends_with(".blood") && !is_test) || path == "src/runtime/machines_config.blood"
         if check_sealed { check_sealed_newtypes(path, lines.view_of(), mut violations) }
         let saw_lt = false
         let line_no: u64 = 0

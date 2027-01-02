@@ -18,7 +18,7 @@ impl std.Show for CurrencyCodeStr {
 
 /// Validated uppercase 3-letter ASCII ISO-4217 currency code (e.g. "USD", "EUR").
 @sealed
-@derive(Eq, Ord, Hash, Show, bind.Pack, std.Json)
+@derive(Eq, Ord, Hash, Show, std.Json)
 @std.Json(transparent)
 pub struct CurrencyCode { pub value: CurrencyCodeStr }
 
@@ -74,17 +74,6 @@ impl std.Show for DecimalAmount {
     }
 }
 
-impl bind.Pack for DecimalAmount {
-    fn pack(a: DecimalAmount, mut out: buf<u8>) {
-        bind.Pack.pack(a.to_str(), mut out)
-    }
-
-    fn unpack(bytes: [u8], mut r: bind.Reader) -> DecimalAmount fails { std.Malformed } {
-        let raw: str = bind.Pack.unpack(bytes, mut r)?
-        DecimalAmount.parse(raw)?
-    }
-}
-
 impl std.Json for DecimalAmount {
     fn to_json(x: DecimalAmount, mut out: [u8], mut at: u64) {
         std.Json.to_json(x.to_str(), mut out, mut at)
@@ -108,7 +97,7 @@ impl std.Json for DecimalAmount {
 }
 
 /// Exact decimal monetary cost paired with its currency code.
-@derive(Eq, bind.Pack, std.Json)
+@derive(Eq, std.Json)
 pub struct CostView {
     pub currency: CurrencyCode
     pub amount: DecimalAmount
@@ -136,7 +125,7 @@ pub fn CostView.parse_str(currency_raw: str, amount_raw: str) -> CostView fails 
 }
 
 /// Exact summed cost for a single currency across a set of threads.
-@derive(Eq, bind.Pack, std.Json)
+@derive(Eq, std.Json)
 pub struct CurrencyTotalView {
     pub currency: CurrencyCode
     pub total: DecimalAmount
@@ -144,7 +133,7 @@ pub struct CurrencyTotalView {
 }
 
 /// Latest token and optional exact decimal cost report for one thread.
-@derive(Eq, bind.Pack, std.Json)
+@derive(Eq, std.Json)
 pub struct ThreadUsageView {
     @std.Json(flatten) pub target: Target
     pub revision: Revision
@@ -154,7 +143,7 @@ pub struct ThreadUsageView {
 }
 
 /// Snapshot projection of per-thread usage reports.
-@derive(Eq, bind.Pack, std.Json)
+@derive(Eq, std.Json)
 pub struct UsageSnapshot {
     pub threads: Vec<ThreadUsageView> = []
 }

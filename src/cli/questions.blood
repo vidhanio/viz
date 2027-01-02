@@ -185,9 +185,9 @@ fn answer_command(
     question: PositiveId,
     input: AnswerInput,
     json: bool,
-    mut link: viz.runtime.wire.PeerLink,
+    mut link: viz.runtime.HttpClient,
     mut c: viz.core.client.Client,
-) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
+) needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
     let t = c.locate(thread.as_key())?
     let (answer_val, kind): (viz.core.AnswerValue, str) = match input {
         .Choose(opt) => (.AllowOption(opt.value.clone()), "choose")
@@ -202,7 +202,7 @@ fn answer_command(
                 ""
             }
             let typed = viz.core.FormValue.parse_fields_for_schema(schema, pairs.view_of()) catch {
-                r => fail viz.runtime.wire.Failure.Denied(r)
+                r => fail viz.runtime.ClientFailure.Denied(r)
             }
             (.FormSubmit(typed), "form")
         }
@@ -268,7 +268,7 @@ priv fn write_tasks_human(data: TasksOutputJson) needs { std.sys.Stdio } fails {
     out.finish()?
 }
 
-fn tasks_command(thread: Option<TargetRef>, cancel: Option<viz.core.TaskSelector>, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
+fn tasks_command(thread: Option<TargetRef>, cancel: Option<viz.core.TaskSelector>, json: bool, mut link: viz.runtime.HttpClient, mut c: viz.core.client.Client) needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
     if cancel is .Some(selector) {
         let .Some(thread_ref) = thread else { fail NotFound {} }
         let t = c.locate(thread_ref.as_key())?

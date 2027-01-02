@@ -31,7 +31,7 @@ fn resolve_selection_arg(
     c: viz.core.client.Client,
     args: SelectionArgs,
     current_selection: viz.core.AgentSelection = viz.core.AgentSelection {},
-) -> Option<viz.core.AgentSelection> fails { NotFound, viz.runtime.wire.Failure } {
+) -> Option<viz.core.AgentSelection> fails { NotFound, viz.runtime.ClientFailure } {
     if args.is_empty() { return .None }
     let sel = c.resolve_selection(
         opt_arg_val(args.preset),
@@ -48,9 +48,9 @@ fn resolve_selection_arg(
 fn apply_selection(
     thread_id: u64,
     args: SelectionArgs,
-    mut link: viz.runtime.wire.PeerLink,
+    mut link: viz.runtime.HttpClient,
     mut c: viz.core.client.Client,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure } {
+) needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure } {
     let current_selection: viz.core.AgentSelection = for conv in c.snapshot().catalog.threads {
         if conv.target.thread.value == thread_id {
             break conv.next_selection.clone()

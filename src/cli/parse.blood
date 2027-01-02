@@ -46,7 +46,6 @@ pub enum FederatedCommand {
 /// Outcome of parsing a command line (dispatches directly off `Action`).
 pub enum Parsed {
     Serve
-    ServerStdio
     ServerLogs { thread: Option<PositiveId>, limit: u64, json: bool }
     ServerValidate { config: Option<PathArg>, json: bool }
     Client { machine: Option<viz.core.MachineName>, action: Action, caller: Option<PositiveId> = .None, json: bool }
@@ -149,7 +148,6 @@ priv fn validate_cli(s: cli.Spec, cmd: cli.CmdId, move decoded: Cli, caller: Cal
     match move decoded.action {
         .Server { action } => match move action {
             .Run => { check_local_only(s, cmd, machine)?; .Serve }
-            .Stdio => { check_local_only(s, cmd, machine)?; .ServerStdio }
             .Logs { limit, thread } => {
                 check_local_only(s, cmd, machine)?
                 .ServerLogs { thread, limit: if limit is .Some(n) { n.value } else { DEFAULT_SERVER_LOG_LINES }, json }

@@ -21,62 +21,54 @@ pub fn StoreLock.release(move lock: StoreLock) needs { std.sys.Fs } {
     std.sys.Fs.Lock.release(move inner)
 }
 
-@derive(Copy, Eq)
-priv struct PendingNext {
-    priv peer: viz.runtime.wire.PeerId
-    priv cursor: viz.core.SyncSeq
-    priv deadline_ns: u64
-}
-
-pub linear struct Runtime {
-    priv store: Store
-    priv blobs: BlobStore
-    priv listener: viz.runtime.wire.Listener
-    priv zones: Map<str, time.TimeZone>
-    priv tz_retry_after: Map<str, u64> = Map.new<str, u64>()
-    priv pending_answers: Vec<(viz.core.Target, viz.core.QuestionId, viz.core.AnswerValue)> = []
-    priv pending_cancels: Vec<(viz.core.Target, viz.core.TaskId, viz.core.TaskKind, viz.core.SessionGen)> = []
-    priv pending_wipes: Vec<viz.core.Target> = []
-    priv pending_next: Vec<PendingNext> = []
-}
-
-priv fn cleanup_stale_socket(socket: str) needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+pub fn cleanup_stale_socket(socket: str) needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
     let st = std.sys.Fs.lstat(socket) catch {
         std.sys.IoError { kind: .NotFound, .. } => return
         _ => ?
     }
     let is_socket = st.kind == .Other && (st.mode == 0u16 || (st.mode & 0o170000u16) == 0o140000u16)
     if !is_socket { return }
-    let _unlinked = try {
+    let is_live = try {
         let fd = std.sys.Unix.connect(socket)?
         std.sys.Net.close_quiet(move fd)
-        false
+        true
     } catch {
         std.sys.IoError { kind: .Other { code }, .. } if code == std.os.ECONNREFUSED => {
             std.sys.Fs.remove(socket) catch {
                 std.sys.IoError { kind: .NotFound, .. } => return
                 _ => ?
             }
-            true
+            false
         }
         std.sys.IoError { .. } => false
     }
+    if is_live {
+        fail std.sys.IoError { kind: .Other { code: std.os.EADDRINUSE }, path: socket.clone() }
+    }
 }
 
-// No socket operation until this process owns the store lock and has opened
-// the persistent SQLite connection under it. Teardown order must be:
-// Runtime.close, exit the sql.sqlite.Open provide block, then StoreLock.release.
+pub struct Runtime {
+    priv store: Store
+    priv blobs: BlobStore
+    priv zones: Map<str, time.TimeZone>
+    priv tz_retry_after: Map<str, u64> = Map.new<str, u64>()
+    priv pending_answers: Vec<(viz.core.Target, viz.core.QuestionId, viz.core.AnswerValue)> = []
+    priv pending_cancels: Vec<(viz.core.Target, viz.core.TaskId, viz.core.TaskKind, viz.core.SessionGen)> = []
+    priv pending_wipes: Vec<viz.core.Target> = []
+}
+
+/// Opens the SQLite-backed `Runtime` under an already-acquired `StoreLock` and `sql.sqlite.Open`.
+/// Socket binding and teardown are managed separately by `http.BoundServer`.
 pub fn Runtime.open(
     lock: StoreLock,
-    socket: str,
+    state_dir: str,
     machine: viz.core.Machine,
     agents: viz.core.AgentCatalog = viz.core.AgentCatalog {},
     blob_dir: Option<str> = .None,
-) -> Runtime needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Random, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Error } {
+) -> Runtime needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Random } fails { Error } {
     let cwd = (try std.sys.Fs.resolve(".")).ok() ?? ""
     if !lock.existed && cwd.is_empty() { fail .Storage }
     let .Ok(store) = try Store.open(lock.existed, machine, cwd, agents) else { fail .Storage }
-    let state_dir = std.path.parent(socket) ?? "."
     let resolved_blob_dir = match blob_dir {
         .Some(dir) => dir.clone()
         .None => std.path.join(state_dir, "blobs")
@@ -87,17 +79,32 @@ pub fn Runtime.open(
     for tz in init_tzs {
         let _ = load_timezone_cached(mut zones, mut store.missing_zones, tz)
     }
-    cleanup_stale_socket(socket)?
-    let listener = viz.runtime.wire.Listener.bind(socket)?
-    Runtime { store, blobs, listener, zones }
+    Runtime { store, blobs, zones }
 }
 
-pub fn Runtime.machine(r: Runtime) -> viz.core.Machine {
-    r.store.machine()
+/// Opens a pure in-memory `Runtime` for `sql.sqlite.Memory` / `http.TestServer` testing.
+pub fn Runtime.open_memory(
+    machine: viz.core.Machine,
+    cwd: str,
+    blob_dir: str,
+    agents: viz.core.AgentCatalog = viz.core.AgentCatalog {},
+) -> Runtime needs { sql.Db, sql.sqlite.Sqlite, std.sys.Random } fails { Error } {
+    let .Ok(store) = try Store.open(false, machine, cwd, agents) else { fail .Storage }
+    Runtime {
+        store,
+        blobs: BlobStore.new(blob_dir),
+        zones: Map.new<str, time.TimeZone>(),
+    }
 }
 
-pub fn Runtime.agents_view(r: Runtime) -> view viz.core.AgentCatalog from { r } {
-    r.store.agents_view()
+pub fn Runtime.machine(r: Runtime) -> viz.core.Machine { r.store.machine() }
+pub fn Runtime.instance(r: Runtime) -> viz.core.StoreId { r.store.instance() }
+pub fn Runtime.sync_seq(r: Runtime) -> viz.core.SyncSeq { r.store.sync_seq() }
+pub fn Runtime.blobs_clone(r: Runtime) -> BlobStore { r.blobs.clone() }
+pub fn Runtime.agents_view(r: Runtime) -> view viz.core.AgentCatalog from { r } { r.store.agents_view() }
+
+pub fn Runtime.events_since(r: Runtime, since: viz.core.SyncSeq) -> Option<(viz.core.SyncSeq, Vec<viz.core.Delta>)> {
+    r.store.events_since(since)
 }
 
 pub fn Runtime.find_thread_for_connector(
@@ -113,51 +120,6 @@ pub fn Runtime.find_connector_for_thread(
     kind: viz.core.ConnectorKind,
 ) -> Option<viz.core.ConnectorProfile> needs { sql.Db } {
     (try r.store.find_connector_for_thread(thread, kind)).ok().unwrap_or(.None)
-}
-
-@derive(Eq, Show)
-struct ConnectorUploadError {
-    message: str
-}
-
-struct ConnectorUploadData {
-    filename: str
-    content_type: Option<str>
-    bytes: Vec<u8>
-}
-
-fn Runtime.stat_connector_upload(r: Runtime, digest: viz.core.BlobDigest) -> viz.core.BlobRef needs { sql.Db } fails { ConnectorUploadError } {
-    let _ = r.store.machine()
-    match (try load_blob_metadata(digest)) {
-        .Ok(.Some(info)) => info
-        .Ok(.None) => fail ConnectorUploadError { message: "attachment blob not found: ${digest.value}" }
-        .Err(_) => fail ConnectorUploadError { message: "failed to read attachment blob metadata" }
-    }
-}
-
-fn Runtime.read_connector_upload_bytes(r: Runtime, meta: viz.core.BlobRef, max_bytes: u64) -> ConnectorUploadData needs { std.sys.Fs } fails { ConnectorUploadError } {
-    if meta.size_bytes > max_bytes {
-        fail ConnectorUploadError { message: "attachment '${meta.filename}' exceeds size limit" }
-    }
-    let bytes = match (try r.blobs.get_bytes(meta.digest)) {
-        .Ok(raw) => raw
-        .Err(_) => fail ConnectorUploadError { message: "attachment blob bytes missing: ${meta.digest.value}" }
-    }
-    if bytes.len() > max_bytes || bytes.len() != meta.size_bytes {
-        fail ConnectorUploadError { message: "attachment blob size mismatch: ${meta.digest.value}" }
-    }
-    ConnectorUploadData {
-        filename: meta.filename.clone(),
-        content_type: if meta.mime.is_empty() { .None } else { .Some(meta.mime.clone()) },
-        bytes,
-    }
-}
-
-pub fn Runtime.write_peer_response(mut r: Runtime, id: viz.runtime.wire.PeerId, move response: viz.runtime.wire.Response, mono_now_ns: u64 = 0u64) needs { std.sys.Net } {
-    let wrote: Option<()> = try r.listener.write(id, move response, mono_now_ns)
-    if wrote.is_none() {
-        r.drop_peer(id)
-    }
 }
 
 priv fn compute_repeating_due(
@@ -203,6 +165,17 @@ pub fn Runtime.submit_internal(
     outcome.reply
 }
 
+pub fn Runtime.query_page(r: Runtime, q: viz.core.Query) -> viz.core.Page needs { sql.Db } fails { Error, std.Malformed } {
+    let allowed = r.store.allows_query(q) catch { _ => fail Error.Storage }
+    if !allowed { fail std.Malformed { at: 0 } }
+    let snap = r.snapshot()?
+    read_history(snap, q) catch { _ => fail Error.Storage }
+}
+
+pub fn Runtime.usage_report(r: Runtime, scope: viz.core.Scope) -> viz.core.UsageSnapshot needs { sql.Db } fails { Error } {
+    r.store.usage_report(scope) catch { _ => fail Error.Storage }
+}
+
 pub fn Runtime.record_usage(
     mut r: Runtime,
     target: viz.core.Target,
@@ -211,65 +184,8 @@ pub fn Runtime.record_usage(
     r.store.record_usage(target, move report) catch { _ => fail Error.Storage }
 }
 
-pub fn Runtime.peer_ids(r: Runtime) -> Vec<viz.runtime.wire.PeerId> {
-    r.listener.connections()
-}
-
-pub fn Runtime.listener_fd(r: Runtime) -> std.os.BorrowedFd from { r } {
-    r.listener.listener_fd()
-}
-
-pub fn Runtime.peer_poll_entries(r: Runtime) -> Vec<viz.runtime.wire.PeerPollEntry> {
-    r.listener.peer_poll_entries()
-}
-
-pub fn Runtime.has_pending_next(r: Runtime, id: viz.runtime.wire.PeerId) -> bool {
-    for p in r.pending_next {
-        if p.peer == id { return true }
-    }
-    false
-}
-
-pub fn Runtime.probe_parked_peer(mut r: Runtime, id: viz.runtime.wire.PeerId) -> bool needs { std.sys.Net } {
-    r.listener.probe_parked_peer(id)
-}
-
-pub fn Runtime.flush_parked_peer(mut r: Runtime, id: viz.runtime.wire.PeerId, now_ns: u64) -> bool needs { std.sys.Net } {
-    if r.listener.flush_peer(id, now_ns) {
-        true
-    } else {
-        r.drop_peer(id)
-        false
-    }
-}
-
-priv fn Runtime.clear_pending_next(mut r: Runtime, id: viz.runtime.wire.PeerId) {
-    if r.pending_next.is_empty() { return }
-    r.pending_next = r.pending_next.filter { p => p.peer != id }
-}
-
-pub fn Runtime.next_pending_next_deadline_ns(r: Runtime) -> Option<u64> {
-    let best: Option<u64> = .None
-    for p in r.pending_next {
-        best = match best {
-            .Some(prev) => .Some(std.num.min(prev, p.deadline_ns))
-            .None => .Some(p.deadline_ns)
-        }
-    }
-    best
-}
-
-pub fn Runtime.drop_peer(mut r: Runtime, id: viz.runtime.wire.PeerId) needs { std.sys.Net } {
-    r.clear_pending_next(id)
-    r.listener.drop_peer(id)
-}
-
 pub fn Runtime.next_timer_due(r: Runtime) -> Option<viz.core.Timestamp> needs { sql.Db } {
     (try r.store.next_timer_due()).ok().unwrap_or(.None)
-}
-
-pub fn Runtime.next_timer_wait_ns(r: Runtime, mono_now_ns: u64, wall_now: viz.core.Timestamp) -> Option<u64> needs { sql.Db } {
-    (try r.store.next_timer_wait_ns(mono_now_ns, wall_now, r.zones, r.tz_retry_after)).ok().unwrap_or(.None)
 }
 
 pub fn Runtime.tick_timers(
@@ -295,9 +211,7 @@ pub fn Runtime.tick_timers(
     }
     for tz in needed_tzs {
         match load_timezone_cached(mut r.zones, mut r.store.missing_zones, tz) {
-            .Some(_) => {
-                let _ = r.tz_retry_after.remove(tz)
-            }
+            .Some(_) => { let _ = r.tz_retry_after.remove(tz) }
             .None => {
                 if r.store.missing_zones.contains(tz) {
                     let _ = r.tz_retry_after.remove(tz)
@@ -315,17 +229,18 @@ pub fn Runtime.tick_timers(
             }
         }
     }
-    for tz in backed_off {
-        let _ = r.store.missing_zones.insert(tz.clone())
-    }
+    for tz in backed_off { let _ = r.store.missing_zones.insert(tz.clone()) }
     let res = try r.store.tick_timers(now, mut r.zones)
-    for tz in backed_off {
-        let _ = r.store.missing_zones.remove(tz)
-    }
+    for tz in backed_off { let _ = r.store.missing_zones.remove(tz) }
     match res {
         .Ok(fired) => fired
         .Err(_) => fail Error.Storage
     }
+}
+
+/// Computes nanoseconds until the next timer is due (respecting transient timezone retry backoff).
+pub fn Runtime.next_timer_wait_ns(r: Runtime, mono_now: u64, wall_now: viz.core.Timestamp) -> Option<u64> needs { sql.Db } {
+    (try r.store.next_timer_wait_ns(mono_now, wall_now, r.zones, r.tz_retry_after)).ok() ?? .None
 }
 
 pub fn Runtime.drain_wakeups(
@@ -333,33 +248,6 @@ pub fn Runtime.drain_wakeups(
     now: viz.core.Timestamp,
 ) -> Vec<viz.core.Target> needs { sql.Db } fails { Error } {
     r.store.drain_wakeups(now) catch { _ => fail Error.Storage }
-}
-
-pub fn Runtime.close(move r: Runtime) needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
-    let Runtime { listener, .. } = move r
-    listener.close()?
-}
-
-pub fn Runtime.accept(mut r: Runtime, now_ns: u64 = 0u64) -> viz.runtime.wire.PeerId needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
-    r.listener.accept(now_ns)?
-}
-
-pub fn Runtime.sweep_stalled_peers(
-    mut r: Runtime,
-    now_ns: u64,
-    extra_parked: [viz.runtime.wire.PeerId] = [],
-) -> Vec<viz.runtime.wire.PeerId> needs { std.sys.Net } {
-    for p in r.pending_next {
-        r.listener.touch_peer(p.peer, now_ns)
-    }
-    for pid in extra_parked {
-        r.listener.touch_peer(pid, now_ns)
-    }
-    let dropped = r.listener.sweep_stalled(now_ns)
-    for id in dropped {
-        r.clear_pending_next(id)
-    }
-    dropped
 }
 
 pub fn Runtime.snapshot(r: Runtime) -> viz.core.Snapshot needs { sql.Db } fails { Error } {
@@ -429,41 +317,41 @@ pub fn Runtime.attempt(mut r: Runtime, id: viz.core.Operation) -> viz.core.Comma
     }
 }
 
-fn Runtime.put_blob(
+pub fn Runtime.put_blob(
     r: Runtime,
     bytes: [u8],
     filename: str,
     mime: Option<str>,
     now: viz.core.Timestamp,
-) -> viz.runtime.wire.Response needs { sql.Db, std.sys.Fs } fails { Error } {
+) -> Result<viz.core.BlobRef, viz.core.BlobError> needs { sql.Db, std.sys.Fs } fails { Error } {
     match try r.blobs.put_bytes(bytes, filename, mime) {
-        .Err(err) => .Refused(err)
+        .Err(err) => .Err(err)
         .Ok(stored) => {
             let .Ok(canonical) = try save_blob_metadata(stored, now) else { fail .Storage }
-            .BlobStored(canonical)
+            .Ok(canonical)
         }
     }
 }
 
-fn Runtime.get_blob(
+pub fn Runtime.get_blob(
     r: Runtime,
     digest: viz.core.BlobDigest,
-) -> viz.runtime.wire.Response needs { sql.Db, std.sys.Fs } fails { Error } {
+) -> Result<(viz.core.BlobRef, Vec<u8>), viz.core.BlobError> needs { sql.Db, std.sys.Fs } fails { Error } {
     let .Ok(meta_opt) = try load_blob_metadata(digest) else { fail .Storage }
     match meta_opt {
-        .None => .Refused(.NotFound)
+        .None => .Err(.NotFound)
         .Some(info) => match try r.blobs.get_bytes(digest) {
-            .Ok(bytes) => .BlobData { info, bytes }
-            .Err(err) => .Refused(err)
+            .Ok(bytes) => .Ok((info, bytes))
+            .Err(err) => .Err(err)
         }
     }
 }
 
-fn Runtime.cleanup_blobs(
+pub fn Runtime.cleanup_blobs(
     r: Runtime,
     retention_ns: u64,
     now: viz.core.Timestamp,
-) -> viz.runtime.wire.Response needs { sql.Db, std.sys.Fs } fails { Error } {
+) -> Result<(u64, u64), viz.core.BlobError> needs { sql.Db, std.sys.Fs } fails { Error } {
     let .Ok((eligible, _)) = try list_eligible_unreferenced_blobs(retention_ns, now) else { fail .Storage }
     if (try delete_blob_metadata_rows(eligible.view_of())).is_err() { fail .Storage }
     let .Ok(known) = try load_all_blob_digests() else { fail .Storage }
@@ -479,153 +367,8 @@ fn Runtime.cleanup_blobs(
     }
     let orphans_swept = r.blobs.sweep_orphan_files(known)
     let _ = r.blobs.sweep_temp_files()
-    if had_io_error { return .Refused(.Io) }
-    .BlobsCleaned { removed: unlinked + orphans_swept, retained: known.len() }
-}
-
-priv fn Runtime.poll_next_response(r: Runtime, since: viz.core.SyncSeq) -> viz.runtime.wire.Response needs { sql.Db } fails { Error } {
-    match r.store.events_since(since) {
-        .Some((_, deltas)) if deltas.is_empty() => .Idle
-        .Some((to_seq, deltas)) => .Events { from_seq: since, to_seq, deltas }
-        .None => .Snapshot(r.snapshot()?)
-    }
-}
-
-/// Completes any held long-poll `.Next` requests whose deltas are now ready or whose
-/// wait deadline has elapsed. Returns `true` if any peer was answered or pruned.
-pub fn Runtime.flush_pending_next(mut r: Runtime, mono_now_ns: u64) -> bool needs { sql.Db, std.sys.Net } {
-    if r.pending_next.is_empty() { return false }
-    let remaining: Vec<PendingNext> = []
-    let progressed = false
-    let pending = std.mem.replace(mut r.pending_next, [])
-    for p in pending {
-        if !r.listener.is_peer_live(p.peer) {
-            progressed = true
-            continue
-        }
-        match (try r.poll_next_response(p.cursor)) {
-            .Ok(.Idle) => {
-                if mono_now_ns >= p.deadline_ns {
-                    r.write_peer_response(p.peer, .Idle, mono_now_ns)
-                    progressed = true
-                } else {
-                    remaining.push(p)
-                }
-            }
-            .Ok(resp) => {
-                r.write_peer_response(p.peer, move resp, mono_now_ns)
-                progressed = true
-            }
-            .Err(_) => {
-                r.drop_peer(p.peer)
-                progressed = true
-            }
-        }
-    }
-    r.pending_next = remaining
-    progressed
-}
-
-/// Authoritative request dispatcher shared by Unix socket peers (`Runtime.step`) and framed harnesses.
-pub fn Runtime.handle_request(
-    mut r: Runtime,
-    req: viz.runtime.wire.Request,
-    now: viz.core.Timestamp,
-    cursor: Option<viz.core.SyncSeq> = .None,
-) -> viz.runtime.wire.Response needs { sql.Db, std.sys.Fs } fails { Error, viz.runtime.wire.Error } {
-    match req {
-        .Hello(version) => {
-            if version != viz.runtime.wire.VERSION { return .Incompatible }
-            .Welcome(r.store.machine(), r.store.instance())
-        }
-        .Read(q) => {
-            let allowed = r.store.allows_query(q) catch { _ => fail Error.Storage }
-            if !allowed { fail viz.runtime.wire.Error.Malformed }
-            let snap = r.snapshot()?
-            let .Ok(page) = try read_history(snap, q) else { fail Error.Storage }
-            .Page(page)
-        }
-        .Subscribe => .Snapshot(r.snapshot()?)
-        .Next { .. } => {
-            let .Some(since) = cursor else { fail viz.runtime.wire.Error.OutOfOrder }
-            r.poll_next_response(since)?
-        }
-        .Usage(scope) => {
-            let report = r.store.usage_report(scope) catch { _ => fail Error.Storage }
-            .Usage(report)
-        }
-        .Connectors => .Connectors([])
-        .Connector(_) => {
-            .ConnectorError { kind: .Refused, message: "external connectors unavailable on this server" }
-        }
-        .PutBlob { bytes, filename, mime } => r.put_blob(bytes.view_of(), filename, mime, now)?
-        .GetBlob(digest) => r.get_blob(digest)?
-        .CleanupBlobs { retention_ns } => r.cleanup_blobs(retention_ns, now)?
-        .Submit(cmd) => .Reply(r.submit_internal(cmd, now)?)
-    }
-}
-
-priv fn Runtime.finish_peer_request(
-    mut r: Runtime,
-    id: viz.runtime.wire.PeerId,
-    req: viz.runtime.wire.Request,
-    now: viz.core.Timestamp,
-    mono_now_ns: u64,
-) needs { sql.Db, std.sys.Net, std.sys.Fs } fails { std.sys.IoError, Error, viz.runtime.wire.Error } {
-    let wait_ms: u64 = if req is .Next { wait_ms: w } { w } else { 0u64 }
-    let cursor: Option<viz.core.SyncSeq> = if req is .Next { .. } { r.listener.peer_cursor(id)? } else { .None }
-    let response = r.handle_request(req, now, cursor)?
-    if response is .Idle && wait_ms > 0u64 {
-        if cursor is .Some(since) {
-            let deadline_ns = std.u64.saturating_add(mono_now_ns, wait_ms.saturating_mul(1_000_000u64))
-            r.pending_next.push(PendingNext { peer: id, cursor: since, deadline_ns })
-            return
-        }
-    }
-    if response == .Incompatible {
-        r.listener.write(id, .Incompatible, mono_now_ns)?
-        fail viz.runtime.wire.Error.Incompatible("protocol version incompatible")
-    }
-    r.listener.write(id, move response, mono_now_ns)?
-}
-
-pub fn Runtime.step(
-    mut r: Runtime,
-    id: viz.runtime.wire.PeerId,
-    now: viz.core.Timestamp,
-    mono_now_ns: u64 = 0u64,
-) -> bool needs { sql.Db, std.sys.Net, std.sys.Fs } fails { std.sys.IoError, Error, viz.runtime.wire.Error } {
-    if r.has_pending_next(id) { return false }
-    errdefer r.drop_peer(id)
-    let .Some(req) = r.listener.read(id, mono_now_ns)? else { return false }
-    r.finish_peer_request(id, req, now, mono_now_ns)?
-    true
-}
-
-pub fn Runtime.step_with_connectors(
-    mut r: Runtime,
-    id: viz.runtime.wire.PeerId,
-    mut connectors: ConnectorHub,
-    ops: ServerOps,
-    now: viz.core.Timestamp,
-    mono_now_ns: u64 = 0u64,
-) -> bool needs { sql.Db, std.Log, std.sys.Clock, std.sys.Net, std.sys.Fs } fails { std.sys.IoError, Error, viz.runtime.wire.Error } {
-    if r.has_pending_next(id) || connectors.has_pending_rpc_for_peer(id) { return false }
-    errdefer r.drop_peer(id)
-    let .Some(req) = r.listener.read(id, mono_now_ns)? else { return false }
-    if req is .Connectors {
-        let cat = r.catalog()?
-        r.listener.write(id, .Connectors(connectors.connector_infos(cat)), mono_now_ns)?
-        return true
-    }
-    if req is .Connector(creq) {
-        if connectors.start_peer_rpc(id, creq, r, ops, mono_now_ns) is .Some(immediate) {
-            r.listener.write(id, move immediate, mono_now_ns)?
-        }
-        return true
-    }
-    r.finish_peer_request(id, req, now, mono_now_ns)?
-    true
+    if had_io_error { return .Err(.Io) }
+    .Ok((unlinked + orphans_swept, known.len()))
 }
 
 pub fn Runtime.progress(

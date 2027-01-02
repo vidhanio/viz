@@ -351,7 +351,6 @@ test "Runtime.tick_timers backs off overdue repeating timer on transient EIO and
         let dir = std.r#test.TempDir.with_prefix("vt-eio-")?
         defer std.r#test.TempDir.close(move dir)?
         let db_path = dir.join("viz.db")?
-        let sock_path = dir.join("s")?
         let blob_dir = dir.join("blobs")?
         let zone_file = dir.join("tzif")?
         let tzif_bytes = minimal_utc_tzif_bytes()
@@ -368,8 +367,7 @@ test "Runtime.tick_timers backs off overdue repeating timer on transient EIO and
         let lock = StoreLock.acquire(db_path)?
         defer StoreLock.release(move lock)
         provide { sql.sqlite.Open(db_path, .{}) } {
-            let r = Runtime.open(lock, sock_path, machine, viz.core.AgentCatalog {}, .Some(blob_dir))?
-            defer Runtime.close(move r)?
+            let r = Runtime.open(lock, dir.path(), machine, viz.core.AgentCatalog {}, .Some(blob_dir))?
 
             assert(r.submit_internal(viz.core.Command {
                 id: viz.core.Operation { session: viz.core.SessionId { value: 5 }, sequence: 1 },

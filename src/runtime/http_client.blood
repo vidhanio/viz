@@ -1,0 +1,704 @@
+/// Unified HTTP/1.1 + SSE client over local Unix sockets (`HttpStream.open_fd`),
+/// direct remote HTTP(S) URLs (`HttpStream.open` + optional Bearer auth), and OpenSSH
+/// `-L <tmp_sock>:<remote_sock>` Unix socket forwarding.
+namespace viz.runtime
+
+pub const HTTP_PROBE_TIMEOUT_NS: u64 = 5_000_000_000u64
+pub const HTTP_COMMAND_TIMEOUT_NS: u64 = 30_000_000_000u64
+
+priv const SSH_STDERR_TAIL_BYTES: u64 = 16 * 1024
+priv const SSH_CONNECT_POLL_NS: u64 = 10_000_000u64
+
+/// Transport/protocol failure returned by `HttpClient` and `EventStream`.
+@derive(Eq)
+pub enum HttpClientError {
+    Connect(str)
+    Incompatible(str)
+    Unauthorized(str)
+    TimedOut
+    Closed(str)
+    Protocol(str)
+}
+
+impl std.Show for HttpClientError {
+    fn show(err: HttpClientError, mut s: str) {
+        match err {
+            .Connect(detail) => s.push(if detail.is_empty() { "connection failed" } else { detail })
+            .Incompatible(detail) => s.push(if detail.is_empty() { "server protocol or store incompatible" } else { detail })
+            .Unauthorized(detail) => s.push(if detail.is_empty() { "unauthorized" } else { detail })
+            .TimedOut => s.push("connection timed out")
+            .Closed(detail) => s.push(if detail.is_empty() { "connection closed" } else { detail })
+            .Protocol(detail) => s.push(if detail.is_empty() { "malformed HTTP response" } else { detail })
+        }
+    }
+}
+
+/// High-level RPC failure combining HTTP transport errors and typed domain refusals.
+@derive(Eq, Show)
+pub enum ClientFailure {
+    Transport(HttpClientError)
+    Denied(viz.core.Refusal)
+    Blob(viz.core.BlobError)
+    Connector { kind: ConnectorErrorKind, message: str }
+}
+
+/// Downloaded blob metadata paired with raw binary bytes.
+@derive(Eq)
+pub struct BlobPayload {
+    pub info: viz.core.BlobRef
+    pub bytes: Vec<u8>
+}
+
+/// Garbage-collection summary returned by `POST /v1/blobs/gc`.
+@derive(Copy, Eq, std.Json)
+pub struct BlobCleanup {
+    pub removed: u64
+    pub retained: u64
+}
+
+// --- OpenSSH `-L <tmp_sock>:<remote_sock>` forwarder (~80 LOC) ---
+
+priv linear struct SshTunnel {
+    priv child: std.sys.IoChild
+    priv temp_dir: str
+    priv local_sock: str
+    priv stderr_tail: StderrTail
+    priv stderr_eof: bool = false
+}
+
+priv fn SshTunnel.drain_stderr(mut t: SshTunnel) {
+    if t.stderr_eof { return }
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        let count = try { t.child.read_stderr_within(mut chunk, 0)? } catch {
+            std.sys.IoError { kind: .TimedOut | .WouldBlock, .. } => return
+            std.sys.IoError { .. } => {
+                t.stderr_eof = true
+                return
+            }
+        }
+        if count == 0 {
+            t.stderr_eof = true
+            return
+        }
+        t.stderr_tail.push(chunk.view_of())
+    }
+}
+
+priv fn create_short_tunnel_dir() -> str needs { std.sys.Fs, std.sys.Random } fails { HttpClientError } {
+    for _ in 0u64..16u64 {
+        let rand = std.sys.Random.bytes(8u64) catch {
+            _ => fail HttpClientError.Connect("failed to generate random tunnel directory")
+        }
+        let dir = std.path.join("/tmp", "vz-${std.enc.hex_str(rand.view_of())}")
+        if (try std.sys.Fs.create_dir_mode(dir, 0o700)).is_ok() {
+            return dir
+        }
+    }
+    fail HttpClientError.Connect("failed to create temporary SSH socket directory")
+}
+
+priv fn cleanup_tunnel_paths(temp_dir: str, local_sock: str) needs { std.sys.Fs } {
+    defer { let _ = try std.sys.Fs.remove(temp_dir) }
+    defer { let _ = try std.sys.Fs.remove(local_sock) }
+}
+
+priv fn SshTunnel.open(
+    target: SshForwardTarget,
+    timeout_ns: u64,
+) -> SshTunnel needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { HttpClientError } {
+    let temp_dir = create_short_tunnel_dir()?
+    let local_sock = std.path.join(temp_dir, "s")
+    let cmd = target.build_forward_command(local_sock) catch {
+        _ => {
+            cleanup_tunnel_paths(temp_dir, local_sock)
+            fail HttpClientError.Connect("invalid SSH forward configuration")
+        }
+    }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Capture
+        own_group: true
+        reset_sigpipe: true
+    }) catch {
+        std.sys.IoError { kind, path } => {
+            cleanup_tunnel_paths(temp_dir, local_sock)
+            fail HttpClientError.Connect("failed to spawn ssh (${kind.message()}): $path")
+        }
+    }
+    let tunnel = SshTunnel {
+        child,
+        temp_dir,
+        local_sock,
+        stderr_tail: StderrTail.new(SSH_STDERR_TAIL_BYTES),
+    }
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), timeout_ns)
+    loop {
+        tunnel.drain_stderr()
+        if (try std.sys.Unix.connect(tunnel.local_sock)) is .Ok(probe_fd) {
+            std.sys.Net.close_quiet(move probe_fd)
+            return tunnel
+        }
+        if (try tunnel.child.try_wait()) is .Ok(.Some(_)) {
+            tunnel.drain_stderr()
+            let diag = tunnel.stderr_tail.text()
+            SshTunnel.close(move tunnel)
+            fail HttpClientError.Closed(if diag.is_empty() { "SSH forward exited before socket was ready" } else { diag })
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            tunnel.drain_stderr()
+            let diag = tunnel.stderr_tail.text()
+            SshTunnel.close(move tunnel)
+            if !diag.is_empty() { fail HttpClientError.Closed(diag) }
+            fail HttpClientError.TimedOut
+        }
+        let slice = std.num.min(deadline - now, SSH_CONNECT_POLL_NS)
+        std.sys.Clock.sleep(std.time.nanos(slice))
+    }
+}
+
+priv fn SshTunnel.close(move t: SshTunnel) needs { std.sys.Process, std.sys.Fs } {
+    let SshTunnel { child, temp_dir, local_sock, .. } = move t
+    child.abort()
+    cleanup_tunnel_paths(temp_dir, local_sock)
+}
+
+// --- Unified HTTP/1.1 + SSE Client ---
+
+priv enum ClientKind {
+    Unix { socket: str }
+    Http { base_url: str, bearer: Option<std.Redacted<str>> }
+    Ssh { local_sock: str }
+}
+
+/// Linear client handle talking HTTP/1.1 + SSE to a local Unix socket, a direct remote
+/// HTTP(S) URL (with optional Bearer auth), or an SSH `-L` forwarded Unix socket.
+pub linear struct HttpClient {
+    priv kind: ClientKind
+    priv tunnels: Vec<SshTunnel>
+}
+
+pub fn HttpClient.open_unix(socket: str) -> HttpClient {
+    HttpClient { kind: .Unix { socket: socket.clone() }, tunnels: Vec.new_linear<SshTunnel>() }
+}
+
+pub fn HttpClient.open_http(base_url: str, bearer: Option<std.Redacted<str>> = .None) -> HttpClient {
+    let clean = base_url.clone()
+    while clean.len() > 1 && clean.ends_with("/") {
+        clean = clean[0..(clean.len() - 1)].clone()
+    }
+    HttpClient { kind: .Http { base_url: clean, bearer: bearer.clone() }, tunnels: Vec.new_linear<SshTunnel>() }
+}
+
+pub fn HttpClient.open_ssh(
+    target: SshForwardTarget,
+    timeout_ns: u64 = HTTP_COMMAND_TIMEOUT_NS,
+) -> HttpClient needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { HttpClientError } {
+    let tunnel = SshTunnel.open(target, timeout_ns)?
+    let local_sock = tunnel.local_sock.clone()
+    let tunnels = Vec.new_linear<SshTunnel>()
+    tunnels.push_linear(move tunnel)
+    HttpClient { kind: .Ssh { local_sock }, tunnels }
+}
+
+pub fn HttpClient.recent_stderr(mut c: HttpClient) -> str {
+    if !c.tunnels.is_empty_linear() {
+        c.tunnels[0].drain_stderr()
+        return c.tunnels[0].stderr_tail.text()
+    }
+    ""
+}
+
+pub fn HttpClient.close(move c: HttpClient) needs { std.sys.Process, std.sys.Fs } {
+    let HttpClient { tunnels, .. } = move c
+    std.Vec.drain_with(move tunnels) { move tunnel => SshTunnel.close(move tunnel) }
+}
+
+priv fn ns_to_ms_ceil(ns: u64) -> u64 {
+    if ns == 0u64 { return 1u64 }
+    let ms = (ns.saturating_add(999_999u64)) / 1_000_000u64
+    if ms == 0u64 { 1u64 } else { ms }
+}
+
+priv fn map_http_client_err(err: http.ClientError, stderr: str) -> HttpClientError {
+    match err {
+        .Request { kind: .Timeout { .. }, .. } => .TimedOut
+        .Request { kind: .Connect { detail }, .. } => .Connect(if stderr.is_empty() { detail.clone() } else { "$detail ($stderr)" })
+        .Request { kind: .Dns { host, detail }, .. } => .Connect("DNS lookup failed for $host: $detail")
+        .Request { kind: .Tls { detail, .. }, .. } => .Connect("TLS error: $detail")
+        .Request { kind: .Transport { detail }, .. } | .Request { kind: .BodyRead { detail }, .. } => {
+            .Closed(if stderr.is_empty() { detail.clone() } else { "$detail ($stderr)" })
+        }
+        .Request { kind: .Cancelled, .. } => .Closed("request cancelled")
+        .Request { kind, .. } => .Protocol(std.text.show(kind))
+        .Response { status: 401u16, .. } => .Unauthorized("unauthorized (401)")
+        .Response { kind, .. } => .Protocol(std.text.show(kind))
+    }
+}
+
+priv fn HttpClient.open_stream(
+    mut c: HttpClient,
+    method: http.Method,
+    path_and_query: str,
+    headers: [(str, str)],
+    move body: Option<Vec<u8>>,
+    timeout: http.ClientTimeout,
+    max_body_bytes: Option<u64>,
+) -> http.HttpStream needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { HttpClientError } {
+    let url = match c.kind {
+        .Http { base_url, .. } => "$base_url$path_and_query"
+        .Unix { .. } | .Ssh { .. } => "http://localhost$path_and_query"
+    }
+    let req = http.ClientRequest.new(method, url)
+        .with_timeout(timeout)
+        .with_max_response_bytes(max_body_bytes ?? VIZ_HTTP_MAX_BODY)
+    for (k, v) in headers {
+        req = req.with_header(k, v) catch {
+            _ => fail HttpClientError.Protocol("invalid request header '$k'")
+        }
+    }
+    if c.kind is .Http { bearer: .Some(secret), .. } {
+        req = req.with_bearer(secret.expose().to_owned()) catch {
+            _ => fail HttpClientError.Protocol("invalid bearer token header")
+        }
+    }
+    if move body is .Some(raw) {
+        req = req.with_bytes_body(move raw)
+    }
+    let cfg = http.StreamConfig {
+        allow_http: true,
+        allow_private_ips: true,
+        max_body_bytes,
+    }
+    match c.kind {
+        .Unix { socket } => {
+            let fd = std.sys.Unix.connect(socket) catch {
+                std.sys.IoError { kind, .. } => fail HttpClientError.Connect(kind.message())
+            }
+            provide { http.TlsNone } {
+                http.HttpStream.open_fd(move fd, req, cfg) catch {
+                    err => fail map_http_client_err(err, "")
+                }
+            }
+        }
+        .Ssh { local_sock } => {
+            let fd = std.sys.Unix.connect(local_sock) catch {
+                std.sys.IoError { kind, .. } => {
+                    let diag = c.recent_stderr()
+                    fail HttpClientError.Connect(if diag.is_empty() { kind.message() } else { diag })
+                }
+            }
+            provide { http.TlsNone } {
+                http.HttpStream.open_fd(move fd, req, cfg) catch {
+                    err => fail map_http_client_err(err, c.recent_stderr())
+                }
+            }
+        }
+        .Http { .. } => {
+            provide { http.TlsNone, http.DnsLookup } {
+                http.HttpStream.open(req, cfg) catch {
+                    err => fail map_http_client_err(err, "")
+                }
+            }
+        }
+    }
+}
+
+priv fn parse_api_error_failure(status: u16, body: [u8]) -> ClientFailure {
+    if status == 401u16 {
+        return .Transport(.Unauthorized("missing or invalid bearer token"))
+    }
+    if (try std.text.from_utf8_slice(body)) is .Ok(text) {
+        if (try std.json.decode<ApiErrorBody>(text)) is .Ok(parsed) {
+            if parsed.blob_error is .Some(be) {
+                return .Blob(be)
+            }
+            if parsed.connector_kind is .Some(ck) {
+                return .Connector { kind: ck, message: parsed.message }
+            }
+            return .Transport(.Protocol("HTTP $status (${parsed.code}): ${parsed.message}"))
+        }
+    }
+    .Transport(.Protocol("HTTP $status"))
+}
+
+priv fn HttpClient.request_bytes(
+    mut c: HttpClient,
+    method: http.Method,
+    path_and_query: str,
+    headers: [(str, str)],
+    move body: Option<Vec<u8>>,
+    timeout_ns: u64,
+) -> (u16, http.ClientHeaders, Vec<u8>) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
+    let ms = ns_to_ms_ceil(timeout_ns)
+    let timeout = http.ClientTimeout {
+        connect_ms: ms,
+        headers_ms: ms,
+        total_ms: ms,
+        idle_ms: ms,
+    }
+    let stream = c.open_stream(method, path_and_query, headers, move body, timeout, .Some(VIZ_HTTP_MAX_BODY)) catch {
+        err => fail ClientFailure.Transport(err)
+    }
+    provide { http.TlsNone } {
+        defer http.HttpStream.close(move stream)
+        let status = stream.status()
+        let resp_headers = stream.headers()
+        let bytes = stream.read_all_bytes() catch {
+            err => fail ClientFailure.Transport(map_http_client_err(err, c.recent_stderr()))
+        }
+        (status, resp_headers, move bytes)
+    }
+}
+
+priv fn decode_json_response<T: std.Json>(status: u16, bytes: Vec<u8>) -> T fails { ClientFailure } {
+    if status < 200u16 || status >= 300u16 {
+        fail parse_api_error_failure(status, bytes.view_of())
+    }
+    let text = std.text.from_utf8(bytes) catch {
+        _ => fail ClientFailure.Transport(.Protocol("response is not valid UTF-8"))
+    }
+    std.json.decode<T>(text) catch {
+        _ => fail ClientFailure.Transport(.Protocol("malformed JSON response"))
+    }
+}
+
+priv fn HttpClient.request_json<T: std.Json>(
+    mut c: HttpClient,
+    method: http.Method,
+    path_and_query: str,
+    move body: Option<str>,
+    timeout_ns: u64,
+) -> T needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
+    let (headers, raw_body): (Vec<(str, str)>, Option<Vec<u8>>) = match move body {
+        .Some(text) => ([("Content-Type", "application/json")], .Some(std.bytes.of_str(text)))
+        .None => ([], .None)
+    }
+    let (status, _, bytes) = c.request_bytes(method, path_and_query, headers.view_of(), move raw_body, timeout_ns)?
+    decode_json_response<T>(status, bytes)?
+}
+
+/// Calls `GET /v1/health`.
+pub fn HttpClient.health(
+    mut c: HttpClient,
+    timeout_ns: u64 = HTTP_COMMAND_TIMEOUT_NS,
+) -> HealthResponse needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
+    let (status, _, bytes) = c.request_bytes(.Get, "/v1/health", [], .None, timeout_ns)?
+    decode_json_response<HealthResponse>(status, bytes)?
+}
+
+/// Performs health check + `Client.attach(machine, instance)` identity validation.
+pub fn HttpClient.connect(
+    mut c: HttpClient,
+    mut client: viz.core.client.Client,
+    timeout_ns: u64 = HTTP_COMMAND_TIMEOUT_NS,
+) -> HealthResponse needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
+    let h = c.health(timeout_ns)?
+    if h.version != API_VERSION {
+        fail .Transport(.Incompatible("unsupported server API version '${h.version}' (expected '$API_VERSION')"))
+    }
+    if !client.attach(h.machine, h.instance) {
+        fail .Transport(.Incompatible("server machine or store identity mismatch (got machine ${h.machine.value})"))
+    }
+    h
+}
+
+/// Calls `GET /v1/snapshot`.
+pub fn HttpClient.snapshot(
+    mut c: HttpClient,
+    timeout_ns: u64 = HTTP_COMMAND_TIMEOUT_NS,
+) -> viz.core.Snapshot needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
+    let (status, _, bytes) = c.request_bytes(.Get, "/v1/snapshot", [], .None, timeout_ns)?
+    decode_json_response<viz.core.Snapshot>(status, bytes)?
+}
+
+/// Fetches `GET /v1/snapshot` and applies it to `client`.
+pub fn HttpClient.sync_snapshot(
+    mut c: HttpClient,
+    mut client: viz.core.client.Client,
+    timeout_ns: u64 = HTTP_COMMAND_TIMEOUT_NS,
+) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
+    let snap = c.snapshot(timeout_ns)?
+    client.observe(move snap)
+}
+
+/// Calls `POST /v1/commands`.
+pub fn HttpClient.submit(
+    mut c: HttpClient,
+    cmd: viz.core.Command,
+    timeout_ns: u64 = HTTP_COMMAND_TIMEOUT_NS,
+) -> viz.core.Reply needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
+    c.request_json<viz.core.Reply>(.Post, "/v1/commands", .Some(std.json.encode(cmd)), timeout_ns)?
+}
+
+/// Submits `cmd`, records the reply on `client`, and fails with `.Denied(reason)` if refused.
+pub fn HttpClient.perform(
+    mut c: HttpClient,
+    mut client: viz.core.client.Client,
+    cmd: viz.core.Command,
+    timeout_ns: u64 = HTTP_COMMAND_TIMEOUT_NS,
+) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
+    let id = cmd.id
+    let reply = c.submit(cmd, timeout_ns)?
+    client.receive(move reply)
+    match client.outcome(id) {
+        .Accepted(_) => {}
+        .Refused(reason) => fail .Denied(reason)
+        .Unknown => fail .Transport(.Closed("command reply did not match submitted operation"))
+    }
+}
+
+/// Calls `POST /v1/history`.
+pub fn HttpClient.history(
+    mut c: HttpClient,
+    q: viz.core.Query,
+    timeout_ns: u64 = HTTP_COMMAND_TIMEOUT_NS,
+) -> viz.core.Page needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
+    c.request_json<viz.core.Page>(.Post, "/v1/history", .Some(std.json.encode(q)), timeout_ns)?
+}
+
+/// Calls `GET /v1/usage[?project=<id>|?thread=<id>]`.
+pub fn HttpClient.usage(
+    mut c: HttpClient,
+    scope: viz.core.Scope,
+    timeout_ns: u64 = HTTP_COMMAND_TIMEOUT_NS,
+) -> viz.core.UsageSnapshot needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
+    let path = match scope {
+        .All => "/v1/usage"
+        .Project(p) => "/v1/usage?project=${p.value}"
+        .Thread(t) => "/v1/usage?thread=${t.value}"
+    }
+    c.request_json<viz.core.UsageSnapshot>(.Get, path, .None, timeout_ns)?
+}
+
+/// Uploads raw binary bytes via `POST /v1/blobs`.
+pub fn HttpClient.upload_blob(
+    mut c: HttpClient,
+    move bytes: Vec<u8>,
+    filename: str,
+    mime: Option<str> = .None,
+    timeout_ns: u64 = HTTP_COMMAND_TIMEOUT_NS,
+) -> viz.core.BlobRef needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
+    let headers: Vec<(str, str)> = [("X-Viz-Filename", filename.clone())]
+    if mime is .Some(m) && !m.is_empty() {
+        headers.push(("X-Viz-Mime", m.clone()))
+    }
+    let (status, _, body) = c.request_bytes(.Post, "/v1/blobs", headers.view_of(), .Some(move bytes), timeout_ns)?
+    decode_json_response<viz.core.BlobRef>(status, body)?
+}
+
+/// Downloads raw binary bytes via `GET /v1/blobs/{digest}`.
+pub fn HttpClient.download_blob(
+    mut c: HttpClient,
+    digest: viz.core.BlobDigest,
+    timeout_ns: u64 = HTTP_COMMAND_TIMEOUT_NS,
+) -> BlobPayload needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
+    let (status, headers, bytes) = c.request_bytes(.Get, "/v1/blobs/${digest.value}", [], .None, timeout_ns)?
+    if status < 200u16 || status >= 300u16 {
+        fail parse_api_error_failure(status, bytes.view_of())
+    }
+    let size_bytes = bytes.len()
+    let mime = headers.get("Content-Type") ?? "application/octet-stream"
+    let filename = headers.get("X-Viz-Filename") ?? "blob"
+    BlobPayload {
+        info: viz.core.BlobRef { digest: digest.clone(), size_bytes, mime, filename },
+        bytes,
+    }
+}
+
+/// Runs blob garbage collection via `POST /v1/blobs/gc`.
+pub fn HttpClient.gc_blobs(
+    mut c: HttpClient,
+    retention_ns: u64,
+    timeout_ns: u64 = HTTP_COMMAND_TIMEOUT_NS,
+) -> BlobCleanup needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
+    let reply = c.request_json<BlobGcReply>(.Post, "/v1/blobs/gc", .Some(std.json.encode(BlobGcRequest { retention_ns })), timeout_ns)?
+    BlobCleanup { removed: reply.deleted, retained: reply.retained }
+}
+
+/// Calls `GET /v1/connectors`.
+pub fn HttpClient.connectors(
+    mut c: HttpClient,
+    timeout_ns: u64 = HTTP_COMMAND_TIMEOUT_NS,
+) -> Vec<viz.core.ConnectorInfo> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
+    let (status, _, bytes) = c.request_bytes(.Get, "/v1/connectors", [], .None, timeout_ns)?
+    decode_json_response<Vec<viz.core.ConnectorInfo>>(status, bytes)?
+}
+
+/// Calls `POST /v1/connectors/discord/send`.
+pub fn HttpClient.discord_send(
+    mut c: HttpClient,
+    channel: viz.core.DiscordChannelId,
+    profile: Option<viz.core.ConnectorProfile>,
+    caller: Option<viz.core.Thread>,
+    reply_to: Option<viz.core.DiscordMessageId>,
+    content: str,
+    attachments: Vec<ConnectorUpload>,
+    timeout_ns: u64 = HTTP_COMMAND_TIMEOUT_NS,
+) -> Vec<viz.core.DiscordMessageId> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
+    let body = std.json.encode(DiscordSendRequest {
+        profile: profile.clone(),
+        caller,
+        channel,
+        reply_to,
+        content: content.clone(),
+        attachments: attachments.clone(),
+    })
+    let reply = c.request_json<DiscordSentReply>(.Post, "/v1/connectors/discord/send", .Some(body), timeout_ns)?
+    reply.message_ids
+}
+
+/// Calls `POST /v1/connectors/discord/read`.
+pub fn HttpClient.discord_read(
+    mut c: HttpClient,
+    channel: viz.core.DiscordChannelId,
+    profile: Option<viz.core.ConnectorProfile>,
+    caller: Option<viz.core.Thread>,
+    limit: viz.core.DiscordReadLimit,
+    before: Option<viz.core.DiscordMessageId>,
+    timeout_ns: u64 = HTTP_COMMAND_TIMEOUT_NS,
+) -> Vec<viz.core.DiscordMessage> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
+    let body = std.json.encode(DiscordReadRequest { profile: profile.clone(), caller, channel, limit, before })
+    c.request_json<Vec<viz.core.DiscordMessage>>(.Post, "/v1/connectors/discord/read", .Some(body), timeout_ns)?
+}
+
+/// Calls `POST /v1/connectors/discord/react`.
+pub fn HttpClient.discord_react(
+    mut c: HttpClient,
+    channel: viz.core.DiscordChannelId,
+    profile: Option<viz.core.ConnectorProfile>,
+    caller: Option<viz.core.Thread>,
+    message: viz.core.DiscordMessageId,
+    emoji: viz.core.ReactionEmoji,
+    timeout_ns: u64 = HTTP_COMMAND_TIMEOUT_NS,
+) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
+    let body = std.json.encode(DiscordReactRequest { profile: profile.clone(), caller, channel, message, emoji: emoji.clone() })
+    let _ = c.request_json<DiscordReactReply>(.Post, "/v1/connectors/discord/react", .Some(body), timeout_ns)?
+}
+
+// --- Live SSE EventStream (`GET /v1/events?since=<seq>`) ---
+
+/// One parsed frame delivered by `GET /v1/events`.
+@derive(Eq)
+pub enum SseEventFrame {
+    Hello(SseHello)
+    Delta { seq: viz.core.SyncSeq, delta: viz.core.Delta }
+    Resync
+}
+
+/// Live streaming SSE subscriber backed by `http.HttpStream` and `http.SseParser`.
+pub linear struct EventStream {
+    priv stream: http.HttpStream
+    priv parser: http.SseParser
+}
+
+/// Opens a live SSE subscription (`GET /v1/events[?since=<seq>]`) with per-read `idle_ms` timeout.
+pub fn HttpClient.open_events(
+    mut c: HttpClient,
+    since: Option<viz.core.SyncSeq> = .None,
+    idle_ms: u64 = 5_000u64,
+    connect_timeout_ns: u64 = HTTP_COMMAND_TIMEOUT_NS,
+) -> EventStream needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
+    let path = match since {
+        .Some(seq) => "/v1/events?since=${seq.value}"
+        .None => "/v1/events"
+    }
+    let conn_ms = ns_to_ms_ceil(connect_timeout_ns)
+    let timeout = http.ClientTimeout {
+        connect_ms: conn_ms,
+        headers_ms: conn_ms,
+        total_ms: 0u64,
+        idle_ms,
+    }
+    let stream = c.open_stream(.Get, path, [("Accept", "text/event-stream")], .None, timeout, .None) catch {
+        err => fail ClientFailure.Transport(err)
+    }
+    let status = stream.status()
+    if status != 200u16 {
+        provide { http.TlsNone } {
+            let body = (try stream.read_all_bytes()).ok() ?? []
+            http.HttpStream.close(move stream)
+            fail parse_api_error_failure(status, body.view_of())
+        }
+    }
+    EventStream { stream, parser: http.SseParser.new() }
+}
+
+/// Reads the next SSE event from `es`, returning `.None` on `TimeoutPhase.Idle` (leaving the stream open).
+pub fn EventStream.next_event(
+    mut es: EventStream,
+) -> Option<SseEventFrame> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClientFailure } {
+    provide { http.TlsNone } {
+        loop {
+            let raw = match (try es.stream.next_sse(mut es.parser)) {
+                .Ok(.Some(ev)) => ev
+                .Ok(.None) => fail ClientFailure.Transport(.Closed("event stream ended"))
+                .Err(http.ClientError.Request { kind: .Timeout { phase: .Idle }, .. }) => return .None
+                .Err(err) => fail ClientFailure.Transport(map_http_client_err(err, ""))
+            }
+            match raw.event {
+                "hello" => {
+                    let hello = std.json.decode<SseHello>(raw.data) catch {
+                        _ => fail ClientFailure.Transport(.Protocol("malformed SSE hello payload"))
+                    }
+                    return .Some(.Hello(hello))
+                }
+                "delta" => {
+                    let seq_val = std.num.parse_u64(raw.id.trim()) catch {
+                        _ => fail ClientFailure.Transport(.Protocol("invalid SSE delta sequence id"))
+                    }
+                    let delta = std.json.decode<viz.core.Delta>(raw.data) catch {
+                        _ => fail ClientFailure.Transport(.Protocol("malformed SSE delta payload"))
+                    }
+                    return .Some(.Delta { seq: viz.core.SyncSeq { value: seq_val }, delta })
+                }
+                "resync" => return .Some(.Resync)
+                _ => continue
+            }
+        }
+    }
+}
+
+/// Pulls one SSE event from `es` and applies it to `client` (re-fetching `/v1/snapshot` on `resync` or gap).
+/// Returns `true` if an event was processed, or `false` on idle timeout.
+pub fn EventStream.pump_into(
+    mut es: EventStream,
+    mut http: HttpClient,
+    mut client: viz.core.client.Client,
+) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
+    let .Some(ev) = es.next_event()? else { return false }
+    match move ev {
+        .Hello(h) => {
+            if client.store_id() != .Some(h.instance) {
+                fail .Transport(.Incompatible("server store instance changed during SSE stream"))
+            }
+            true
+        }
+        .Delta { seq, delta } => {
+            let cur = client.snapshot().sync_seq
+            if seq.value == cur.value + 1u64 {
+                client.apply_events(cur, seq, [move delta])
+                if client.needs_snapshot() {
+                    http.sync_snapshot(mut client)?
+                }
+            } else if seq > cur {
+                http.sync_snapshot(mut client)?
+            }
+            true
+        }
+        .Resync => {
+            http.sync_snapshot(mut client)?
+            true
+        }
+    }
+}
+
+pub fn EventStream.close(move es: EventStream) needs { std.sys.Net, std.sys.Poll } {
+    let EventStream { stream, .. } = move es
+    provide { http.TlsNone } {
+        http.HttpStream.close(move stream)
+    }
+}

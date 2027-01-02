@@ -50,27 +50,20 @@ priv fn acc_wait_pending_question(
 priv fn acc_submit_unix_cmd(
     sock: str,
     cmd: viz.core.Command,
-) -> viz.core.Reply needs { std.sys.Net, std.sys.Unix } fails { std.sys.IoError, viz.runtime.wire.Error } {
-    let stream = viz.runtime.wire.Stream.connect(sock)?
-    defer viz.runtime.wire.Stream.close(move stream)
-    stream.send(.Hello(viz.runtime.wire.VERSION))?
-    let .Welcome(_, _) = stream.receive()? else { fail .OutOfOrder }
-    stream.send(.Submit(cmd.clone()))?
-    let .Reply(reply) = stream.receive()? else { fail .OutOfOrder }
-    reply
+) -> viz.core.Reply needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { viz.runtime.ClientFailure } {
+    let link = viz.runtime.HttpClient.open_unix(sock)
+    defer viz.runtime.HttpClient.close(move link)
+    link.submit(cmd)?
 }
 
-priv fn acc_submit_stdio_cmd(
-    remote_cfg: ProcEnv,
+priv fn acc_submit_http_cmd(
+    url: str,
+    token: str,
     cmd: viz.core.Command,
-) -> viz.core.Reply needs { std.sys.Process, std.sys.Clock } fails { viz.runtime.wire.Error } {
-    let stream = viz.runtime.wire.SshStream.open_command(proc_stdio_cmd(remote_cfg))?
-    defer viz.runtime.wire.SshStream.close(move stream)
-    stream.send_request(.Hello(viz.runtime.wire.VERSION))?
-    let .Welcome(_, _) = stream.receive_response()? else { fail .OutOfOrder }
-    stream.send_request(.Submit(cmd.clone()))?
-    let .Reply(reply) = stream.receive_response()? else { fail .OutOfOrder }
-    reply
+) -> viz.core.Reply needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { viz.runtime.ClientFailure } {
+    let link = viz.runtime.HttpClient.open_http(url, .Some(std.Redacted.new(token.clone())))
+    defer viz.runtime.HttpClient.close(move link)
+    link.submit(cmd)?
 }
 
 priv fn acc_count_prompts(
@@ -136,19 +129,25 @@ test "Phase 3a Scenario 1: multi-server lead + worktree + deleted attachment + q
         let dir2 = std.r#test.TempDir.with_prefix("va2-")?
         defer std.r#test.TempDir.close_quiet(move dir2)
 
-        let cfg1_base = proc_git_env(dir1.path())?
-        let cfg2 = proc_git_env(dir2.path())?
-        let shim_dir = std.path.join(dir1.path(), "ssh-bin")
-        proc_install_ssh_shim(shim_dir, cfg2)?
-        let cfg1 = proc_prepend_path(cfg1_base, shim_dir)
+        let port2 = proc_free_tcp_port()?
+        let remote_url = "http://127.0.0.1:$port2"
+        let acc_tok = "acc-scenario1-bearer-token"
+        let cfg1 = proc_with_env(proc_git_env(dir1.path())?, [("VIZ_API_TOKEN", acc_tok.clone())])
+        let cfg2 = proc_with_env(proc_git_env(dir2.path())?, [("VIZ_API_TOKEN", acc_tok.clone())])
 
         let remote_toml = """
 [machines.remote]
 id = 2
-host = "remote.test"
+url = "$remote_url"
+token_env = "VIZ_API_TOKEN"
+"""
+        let srv2_toml = """
+[server]
+listen = "127.0.0.1:$port2"
+token_env = "VIZ_API_TOKEN"
 """
         proc_write_machine_config(cfg1, 1u64, remote_toml, true)?
-        proc_write_machine_config(cfg2, 2u64, "", true)?
+        proc_write_machine_config(cfg2, 2u64, srv2_toml, true)?
 
         // Real isolated Git repositories on both servers.
         let repo1 = std.path.join(cfg1.root, "repo-local")
@@ -289,9 +288,9 @@ host = "remote.test"
                     machine: m2,
                     intent: .Answer { thread: viz.core.Thread { value: remote_child_id }, question: viz.core.QuestionId { value: remote_qid }, value: .AllowOption("yes") },
                 }
-                let r2a = acc_submit_stdio_cmd(cfg2, answer_cmd_2)?
+                let r2a = acc_submit_http_cmd(remote_url, acc_tok, answer_cmd_2)?
                 assert(r2a.result is .Accepted(_))
-                let r2b = acc_submit_stdio_cmd(cfg2, answer_cmd_2)?
+                let r2b = acc_submit_http_cmd(remote_url, acc_tok, answer_cmd_2)?
                 assert(r2b.sync_seq >= r2a.sync_seq && acc_same_durable_reply(r2a, r2b))
                 answer_reply_2 = .Some(r2a)
 
@@ -359,7 +358,7 @@ host = "remote.test"
                 let .Some(orig1) = answer_reply_1.clone() else { assert(false); return }
                 assert(acc_same_durable_reply(orig1, acc_submit_unix_cmd(cfg1.sock, answer_cmd_1)?))
                 let .Some(orig2) = answer_reply_2.clone() else { assert(false); return }
-                assert(acc_same_durable_reply(orig2, acc_submit_stdio_cmd(cfg2, answer_cmd_2)?))
+                assert(acc_same_durable_reply(orig2, acc_submit_http_cmd(remote_url, acc_tok, answer_cmd_2)?))
                 assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg1, ["questions", "--json"])?))? == 0u64)
                 assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg1, ["--machine", "remote", "questions", "--json"])?))? == 0u64)
 
@@ -432,33 +431,6 @@ priv fn acc_assert_no_protocol_errors(state_dir: str) needs { std.sys.Fs } fails
     }
 }
 
-priv fn acc_write_all(sock_fd: std.os.Fd, move raw: Vec<u8>) needs { std.sys.Net } fails { std.sys.IoError } {
-    let bytes = std.bytes.Bytes.from_vec(move raw)
-    let off: u64 = 0u64
-    while off < bytes.len() {
-        let n = std.sys.Net.send_from(sock_fd, bytes, off)?
-        if n == 0u64 { fail std.sys.io(.BrokenPipe, "eof") }
-        off += n
-    }
-}
-
-priv fn acc_read_response(sock_fd: std.os.Fd, mut buf: std.bytes.Bytes) -> viz.runtime.wire.Response needs { std.sys.Net } fails { std.sys.IoError, viz.runtime.wire.Error } {
-    while buf.len() < 4u64 {
-        let n = std.sys.Net.recv(sock_fd, mut buf)?
-        if n == 0u64 { fail std.sys.io(.BrokenPipe, "eof") }
-    }
-    let body_len = std.bytes.load_u32_be(buf.view_of(), 0u64).to_u64()
-    while buf.len() < 4u64 + body_len {
-        let n = std.sys.Net.recv(sock_fd, mut buf)?
-        if n == 0u64 { fail std.sys.io(.BrokenPipe, "eof") }
-    }
-    let dec = viz.runtime.wire.FrameDecoder.new()
-    dec.push_bytes(buf.view_of()[0u64..4u64 + body_len])
-    buf.consume(4u64 + body_len)
-    let .Some(res) = dec.next_response()? else { fail viz.runtime.wire.Error.Malformed }
-    res
-}
-
 @tag("host")
 test "Phase 3a Scenario 2: persistent SQLite timer + paused bot + LocalDiscordTransport recovery across restart" {
     let bot_uid = discord.UserId.new(100u64)
@@ -503,7 +475,6 @@ allowed_channels = ["300"]
         defer std.r#test.TempDir.close_quiet(move dir)
         let state_dir = dir.path()
         let db_path = std.path.join(state_dir, "viz.db")
-        let sock_path = std.path.join(state_dir, "s")
         let cfg_path = std.path.join(state_dir, "c.toml")
         std.sys.write_text(cfg_path, cfg_toml)?
 
@@ -529,11 +500,10 @@ allowed_channels = ["300"]
                 let lock = viz.runtime.StoreLock.acquire(db_path)?
                 defer viz.runtime.StoreLock.release(move lock)
                 provide { sql.sqlite.Open(db_path, .{}) } {
-                    let r = viz.runtime.Runtime.open(lock, sock_path, machine)?
-                    defer { let _ = try viz.runtime.Runtime.close(move r) }
+                    let r = viz.runtime.Runtime.open(lock, state_dir, machine)?
 
                     let ops = viz.runtime.ServerOps.from_file(state_dir, cfg_path, viz.runtime.SystemdBridge.disabled())?
-                    let connectors = viz.runtime.ConnectorHub.new(ops.config, drt_fast_buckets())
+                    let connectors = viz.runtime.ConnectorHub.new(ops.config, r.blobs_clone(), drt_fast_buckets())
                     defer viz.runtime.ConnectorHub.close(move connectors)
 
                     // 1. Create persistent bot bound 1:1 to Discord profile "ops".
@@ -554,6 +524,7 @@ allowed_channels = ["300"]
                     let .Some(.Thread(created_bot)) = create_reply.allocated else { assert(false); return }
                     assert(create_reply.result is .Accepted(_))
                     bot_target = created_bot
+                    connectors.sync_bindings(r.catalog()?)
 
                     // Handshake ConnectorHub -> Ready with 1:1 binding.
                     assert(connectors.step(mut r, ops, now_ns, t0)?)
@@ -637,12 +608,14 @@ allowed_channels = ["300"]
                 let lock = viz.runtime.StoreLock.acquire(db_path)?
                 defer viz.runtime.StoreLock.release(move lock)
                 provide { sql.sqlite.Open(db_path, .{}) } {
-                    let r = viz.runtime.Runtime.open(lock, sock_path, machine)?
-                    defer { let _ = try viz.runtime.Runtime.close(move r) }
+                    let r = viz.runtime.Runtime.open(lock, state_dir, machine)?
 
                     let ops = viz.runtime.ServerOps.from_file(state_dir, cfg_path, viz.runtime.SystemdBridge.disabled())?
-                    let connectors = viz.runtime.ConnectorHub.new(ops.config, drt_fast_buckets())
+                    let connectors = viz.runtime.ConnectorHub.new(ops.config, r.blobs_clone(), drt_fast_buckets())
                     defer viz.runtime.ConnectorHub.close(move connectors)
+                    connectors.sync_bindings(r.catalog()?)
+                    let wh = connectors.worker_hub()
+                    defer wh.release()
                     let ops_ref = viz.core.ConnectorRef.parse("discord:ops")?
 
                     // 1. Assert paused state, 1:1 Discord binding, and repeating timer survived restart!
@@ -701,56 +674,23 @@ allowed_channels = ["300"]
                     assert(net_shared.with_mutex { mut st => ld_take_deeds(mut st.server) }.is_empty())
 
                     // Autonomous bot explicitly sends chunked reply, reacts, and reads history
-                    // over the real Unix socket via PeerLink (auto-resolving "ops" via caller=bot_target.thread)!
+                    // via straight-line DiscordRestHub (auto-resolving "ops" via caller=bot_target.thread)!
                     let chunked_reply = "Header ${std.text.repeat("a", 1800u64)} Middle Footer ${std.text.repeat("b", 450u64)}"
-                    let bot_sock = sock_path.clone()
                     let bot_tid = bot_target.thread.value
                     let ch_id = viz.core.DiscordChannelId.parse(ch_ops.raw())?
                     let reply_id = viz.core.DiscordMessageId.parse(resume_msg_id.raw())?
                     let react_emoji = viz.core.ReactionEmoji.parse("✅")?
                     let read_limit = viz.core.DiscordReadLimit.parse(10u64)?
-                    let bot_outcome = scope {
-                        let bot_task = fork {
-                            let res: Option<(Vec<viz.core.DiscordMessageId>, Vec<viz.core.DiscordMessage>)> = try {
-                                let client = viz.core.client.Client.new(viz.core.SessionId { value: 77u64 }, machine)
-                                let link = viz.runtime.wire.PeerLink.open_unix(bot_sock)?
-                                defer viz.runtime.wire.PeerLink.close(move link, mut client)
-                                let _ = link.receive(mut client)?
-                                let sent = link.discord_send(
-                                    ch_id,
-                                    .None,
-                                    .Some(viz.core.Thread { value: bot_tid }),
-                                    .Some(reply_id),
-                                    chunked_reply.clone(),
-                                    [],
-                                )?
-                                link.discord_react(ch_id, .None, .Some(viz.core.Thread { value: bot_tid }), reply_id, react_emoji.clone())?
-                                let hist = link.discord_read(ch_id, .None, .Some(viz.core.Thread { value: bot_tid }), read_limit, .None)?
-                                (sent, hist)
-                            }
-                            res
-                        }
-                        errdefer std.tasks.Task.cancel(move bot_task)
-                        let accepted = false
-                        assert(std.r#test.wait_until(std.time.seconds(5), std.time.millis(1)) {
-                            if bot_task.is_finished() { return true }
-                            if !accepted {
-                                let acc: Option<viz.runtime.wire.PeerId> = try r.accept(now_ns)
-                                if acc.is_some() { accepted = true }
-                            }
-                            for pid in r.peer_ids() {
-                                let _st: Option<bool> = try r.step_with_connectors(pid, mut connectors, ops, t_paused, now_ns)
-                            }
-                            now_ns += 5u64 * ACC_MS
-                            let _ = connectors.step(mut r, ops, now_ns, t_paused)?
-                            bot_task.is_finished()
-                        }?)
-                        std.tasks.Task.join_ok(move bot_task)
-                    }
-                    let .Some((sent_ids, read_msgs)) = bot_outcome else {
-                        assert(false)
-                        return
-                    }
+                    let sent_ids = wh.discord.send(
+                        .None,
+                        .Some(viz.core.Thread { value: bot_tid }),
+                        ch_id,
+                        .Some(reply_id),
+                        chunked_reply,
+                        [],
+                    )?
+                    wh.discord.react(.None, .Some(viz.core.Thread { value: bot_tid }), ch_id, reply_id, react_emoji)?
+                    let read_msgs = wh.discord.read(.None, .Some(viz.core.Thread { value: bot_tid }), ch_id, read_limit, .None)?
                     assert(sent_ids.len() >= 2u64)
                     assert(read_msgs.len() >= 4u64)
 
@@ -783,83 +723,27 @@ allowed_channels = ["300"]
                     }
                     assert(saw_reply_in_read)
 
-                    // 2b. Verify sequential chunk cancellation on failure AND strict per-peer ordering for deferred RPCs:
-                    //     Pipeline a raw 3-chunk `.DiscordSend` (where chunk 2 hits 403) + `.Connectors` back-to-back
-                    //     on one raw Unix socket -> server holds `.Connectors` until `.DiscordSend` finishes, returning
-                    //     `.DiscordError` FIRST (with chunk 1's ID, chunk 3 NEVER posted!) and `.Connectors` SECOND!
+                    // 2b. Verify sequential chunk cancellation on 403 failure:
+                    //     Inject 403 on chunk 2 -> chunk 1 posts, chunk 2 fails 403, chunk 3 is CANCELLED!
                     let three_chunk_msg = "Chunk1 ${std.text.repeat("p", 1900u64)} Chunk2 ${std.text.repeat("q", 1900u64)} Chunk3 ${std.text.repeat("r", 400u64)}"
-                    let ord_sock = sock_path.clone()
-                    let ord_outcome = scope {
-                        let ord_task = fork {
-                            let res: Option<Option<(str, u64)>> = try {
-                                let fd = std.sys.Unix.connect(ord_sock)?
-                                defer std.sys.Net.close_quiet(move fd)
-                                let rx_buf = std.bytes.Bytes.new()
-                                let hello_bytes = viz.runtime.wire.encode_request(.Hello(viz.runtime.wire.VERSION))?
-                                acc_write_all(fd, move hello_bytes)?
-                                let _ = acc_read_response(fd, mut rx_buf)?
-
-                                // Pipeline Connector(.Discord(.Send)) + Connectors back-to-back in a single burst!
-                                let f1 = viz.runtime.wire.encode_request(.Connector(.Discord {
-                                    profile: .None,
-                                    caller: .Some(viz.core.Thread { value: bot_tid }),
-                                    action: .Send {
-                                        channel: ch_id,
-                                        reply_to: .None,
-                                        content: three_chunk_msg.clone(),
-                                        attachments: [],
-                                    },
-                                }))?
-                                let f2 = viz.runtime.wire.encode_request(.Connectors)?
-                                let burst = f1.clone()
-                                for b in f2 { burst.push(b) }
-                                acc_write_all(fd, move burst)?
-
-                                let first_resp = acc_read_response(fd, mut rx_buf)?
-                                let second_resp = acc_read_response(fd, mut rx_buf)?
-
-                                match (first_resp, second_resp) {
-                                    (.ConnectorError { message: err_msg, .. }, .Connectors(infos)) => .Some((err_msg, infos.len()))
-                                    _ => .None
-                                }
-                            }
-                            let flat: Option<(str, u64)> = match res {
-                                .Some(inner) => inner
-                                .None => .None
-                            }
-                            flat
-                        }
-                        errdefer std.tasks.Task.cancel(move ord_task)
-                        let ord_accepted = false
-                        let injected_chunk2_fault = false
-                        assert(std.r#test.wait_until(std.time.seconds(5), std.time.millis(1)) {
-                            if ord_task.is_finished() { return true }
-                            if !ord_accepted {
-                                let acc: Option<viz.runtime.wire.PeerId> = try r.accept(now_ns)
-                                if acc.is_some() { ord_accepted = true }
-                            }
-                            for pid in r.peer_ids() {
-                                let _st: Option<bool> = try r.step_with_connectors(pid, mut connectors, ops, t_paused, now_ns)
-                            }
-                            now_ns += 5u64 * ACC_MS
-                            let _ = connectors.step(mut r, ops, now_ns, t_paused)?
-                            if !injected_chunk2_fault {
-                                let posted_so_far = net_shared.with_mutex { st => ld_messages(st.server).len() }
-                                if posted_so_far > read_msgs.len() {
-                                    net_shared.with_mutex { mut st => ld_queue_rest_fault(mut st.server, .Refuse { status: 403, code: .Some(50013) }) }
-                                    injected_chunk2_fault = true
-                                }
-                            }
-                            ord_task.is_finished()
-                        }?)
-                        std.tasks.Task.join_ok(move ord_task)
+                    net_shared.with_mutex { mut st =>
+                        st.delay_fault_skips = 1u64
+                        st.delayed_403_armed = true
                     }
-                    let .Some((partial_err, conn_count)) = ord_outcome else {
+                    let partial_res = try wh.discord.send(
+                        .None,
+                        .Some(viz.core.Thread { value: bot_tid }),
+                        ch_id,
+                        .None,
+                        three_chunk_msg,
+                        [],
+                    )
+                    let .Err(viz.runtime.ConnectorRpcError { message: partial_err, .. }) = partial_res else {
                         assert(false)
                         return
                     }
                     assert(partial_err.contains("partial send") && partial_err.contains("remaining chunks cancelled"))
-                    assert(conn_count == 1u64)
+                    assert(connectors.connector_infos(r.catalog()?).len() == 1u64)
                     // Chunk 1 posted, chunk 2 failed 403, chunk 3 was CANCELLED and never posted!
                     let partial_deeds = net_shared.with_mutex { mut st => ld_take_deeds(mut st.server) }
                     assert(partial_deeds.len() == 1u64)
@@ -887,8 +771,7 @@ allowed_channels = ["300"]
                 let lock = viz.runtime.StoreLock.acquire(db_path)?
                 defer viz.runtime.StoreLock.release(move lock)
                 provide { sql.sqlite.Open(db_path, .{}) } {
-                    let r = viz.runtime.Runtime.open(lock, sock_path, machine)?
-                    defer { let _ = try viz.runtime.Runtime.close(move r) }
+                    let r = viz.runtime.Runtime.open(lock, state_dir, machine)?
 
                     assert(r.find_thread_for_connector(viz.core.ConnectorRef.parse("discord:ops")?) == .Some((bot_target, false)))
                     let s6 = r.snapshot()?
