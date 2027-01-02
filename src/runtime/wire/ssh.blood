@@ -185,10 +185,6 @@ pub fn SshTarget.build_command(target: SshTarget) -> std.sys.Command fails { Err
     cmd
 }
 
-pub fn build_ssh_command(target: SshTarget) -> std.sys.Command fails { Error } {
-    target.build_command()?
-}
-
 /// Framed binary `viz.runtime.wire` stream running over an SSH child process's stdio pipes.
 pub linear struct SshStream {
     priv child: std.sys.IoChild

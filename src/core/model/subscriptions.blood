@@ -41,11 +41,6 @@ pub fn is_valid_external_user_id(raw: str) -> bool {
     true
 }
 
-/// Returns whether `raw` is a non-empty trimmed reaction emoji without ASCII control bytes.
-pub fn is_valid_reaction_emoji(raw: str) -> bool {
-    is_valid_label(raw)
-}
-
 /// Returns whether `raw` is a safe single-segment upload filename.
 pub fn is_valid_upload_filename(raw: str) -> bool {
     let n = raw.len()
@@ -83,13 +78,6 @@ pub type ExternalUserIdStr = str where is_valid_external_user_id(self)
 
 impl std.Show for ExternalUserIdStr {
     fn show(x: ExternalUserIdStr, mut s: str) { s.push(x) }
-}
-
-/// Validated reaction emoji string.
-pub type ReactionEmojiStr = str where is_valid_reaction_emoji(self)
-
-impl std.Show for ReactionEmojiStr {
-    fn show(x: ReactionEmojiStr, mut s: str) { s.push(x) }
 }
 
 /// Validated single-segment upload filename string.
@@ -192,11 +180,11 @@ pub fn DiscordReadLimit.default_page() -> DiscordReadLimit {
 @sealed
 @derive(Eq, Ord, Hash, Show, bind.Pack, std.Json)
 @std.Json(transparent)
-pub struct ReactionEmoji { pub value: ReactionEmojiStr }
+pub struct ReactionEmoji { pub value: LabelStr }
 
 pub fn ReactionEmoji.parse(raw: str) -> ReactionEmoji fails { std.Malformed } {
-    if !is_valid_reaction_emoji(raw) { fail std.Malformed { at: 0 } }
-    ReactionEmoji { value: ReactionEmojiStr(raw.clone()) }
+    if !is_valid_label(raw) { fail std.Malformed { at: 0 } }
+    ReactionEmoji { value: LabelStr(raw.clone()) }
 }
 
 /// Validated safe single-segment upload filename (no path separators, control bytes, `.`, or `..`).

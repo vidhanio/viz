@@ -83,7 +83,7 @@ test "SshUser and SshPort reject injection, empty input, whitespace, and out-of-
 
 test "build_ssh_command produces exact safe argv structure with user options before defaults and std.os.shell_quote" {
     let minimal = ssh_target("build.example.com")?
-    let min_cmd = build_ssh_command(minimal)?
+    let min_cmd = minimal.build_command()?
     assert(min_cmd.program == "ssh")
     assert(min_cmd.args == [
         "-T",
@@ -114,7 +114,7 @@ test "build_ssh_command produces exact safe argv structure with user options bef
             ("StrictHostKeyChecking", "accept-new"),
         ]
     }
-    let full_cmd = build_ssh_command(full)?
+    let full_cmd = full.build_command()?
     assert(full_cmd.program == "ssh")
     assert(full_cmd.args == [
         "-T",
@@ -152,7 +152,7 @@ test "build_ssh_command accepts standard user SSH options and rejects NUL/contro
     ]
     for (k, v) in valid_pairs {
         let t = SshTarget { host: SshHost.parse("box.local")?, options: [(k.clone(), v.clone())] }
-        assert((try build_ssh_command(t)).is_ok())
+        assert((try t.build_command()).is_ok())
     }
 
     let bad_pairs: Vec<(str, str)> = [
@@ -165,22 +165,22 @@ test "build_ssh_command accepts standard user SSH options and rejects NUL/contro
     ]
     for (k, v) in bad_pairs {
         let t = SshTarget { host: SshHost.parse("box.local")?, options: [(k.clone(), v.clone())] }
-        assert((try build_ssh_command(t)) is .Err(.InvalidConfig(_)))
+        assert((try t.build_command()) is .Err(.InvalidConfig(_)))
     }
 
     for bad_id in ["", "-oProxyCommand=id", "/tmp/key\nbad", "/tmp/key\0nul"] {
         let t = SshTarget { host: SshHost.parse("box.local")?, identity_file: .Some(bad_id.clone()) }
-        assert((try build_ssh_command(t)) is .Err(.InvalidConfig(_)))
+        assert((try t.build_command()) is .Err(.InvalidConfig(_)))
     }
 
     for bad_bin in ["", "-viz", "viz;rm -rf /", "viz $(id)", "/bin/viz\nid"] {
         let t = SshTarget { host: SshHost.parse("box.local")?, remote_bin: bad_bin.clone() }
-        assert((try build_ssh_command(t)) is .Err(.InvalidConfig(_)))
+        assert((try t.build_command()) is .Err(.InvalidConfig(_)))
     }
 
     for bad_arg in ["server\nrm", "stdio\rfoo", "arg\0nul"] {
         let t = SshTarget { host: SshHost.parse("box.local")?, remote_args: [bad_arg.clone()] }
-        assert((try build_ssh_command(t)) is .Err(.InvalidConfig(_)))
+        assert((try t.build_command()) is .Err(.InvalidConfig(_)))
     }
 }
 
