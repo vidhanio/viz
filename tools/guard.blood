@@ -133,8 +133,18 @@ priv fn run_guard() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.Io
             let code = strip_comment(raw).trim()
             if code == "caps: []" { empty_caps = true }
             if code.contains("allow_ffi") || code.contains("ffi:") { violations.push("$manifest:1: [pure-core] manifest must not declare FFI") }
+            if code.contains("test_caps:") && !code.contains("test_caps: []") { violations.push("$manifest:1: [pure-core] manifest must not declare test_caps") }
         }
         if !empty_caps { violations.push("$manifest:1: [pure-core] manifest must declare `caps: []`") }
+    }
+
+    let ws_line_no: u64 = 0
+    for raw in std.sys.Fs.read_text("workspace.blood")?.lines() {
+        ws_line_no += 1
+        let code = strip_comment(raw)
+        if code.contains("allow_ffi") {
+            violations.push("workspace.blood:$ws_line_no: [pure-core] workspace.blood must not grant allow_ffi")
+        }
     }
 
     let lt = std.text.repeat("<", 7)
@@ -158,18 +168,36 @@ priv fn run_guard() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.Io
         else if path.ends_with(".blood") && !is_manifest && (is_test || path.starts_with("tools/lab/")) { test_loc += lines.len() }
 
         let check_wiring = prod && path.starts_with("src/") && path != "src/cli/main.blood"
+        let is_pure_sdk = path.ends_with(".blood") && !is_manifest
+            && (path.starts_with("src/core/") || path.starts_with("pkg/acp/") || path.starts_with("pkg/discord/"))
         let check_sealed = (path.starts_with("src/core/model/") && path.ends_with(".blood") && !is_test) || path == "src/runtime/machines_config.blood"
         if check_sealed { check_sealed_newtypes(path, lines.view_of(), mut violations) }
         let saw_lt = false
+        let in_provide_head = false
+        let provide_line: u64 = 0
         let line_no: u64 = 0
         for raw in lines {
             line_no += 1
             if raw.starts_with(lt) { saw_lt = true; violations.push("$path:$line_no: [conflict] unresolved git conflict marker") }
             else if raw.starts_with(gt) || (raw == eq && (!path.ends_with(".md") || saw_lt)) { violations.push("$path:$line_no: [conflict] unresolved git conflict marker") }
+            let code = strip_comment(raw)
+            if is_pure_sdk {
+                if has_word(code, "unsafe") || code.contains("@intrinsic") || code.contains("std.rt.") {
+                    violations.push("$path:$line_no: [pure-core] unsafe/@intrinsic/std.rt. forbidden in pure SDK")
+                }
+            }
             if check_wiring {
-                let code = strip_comment(raw)
-                if has_word(code, "provide") && code.contains("{") && (code.contains("std.sys.Host") || code.contains(".Live")) {
-                    violations.push("$path:$line_no: [wiring] inline Host/.Live provide forbidden outside src/cli/main.blood")
+                if has_word(code, "provide") {
+                    in_provide_head = true
+                    provide_line = line_no
+                }
+                if in_provide_head {
+                    if code.contains("std.sys.Host") || code.contains(".Live") {
+                        violations.push("$path:$provide_line: [wiring] inline Host/.Live provide forbidden outside src/cli/main.blood")
+                    }
+                    if code.contains("}") {
+                        in_provide_head = false
+                    }
                 }
             }
         }
