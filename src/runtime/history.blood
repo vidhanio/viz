@@ -162,17 +162,13 @@ priv fn load_scoped_chunks_for_revs_tx(mut tx: sql.Tx, revs: [u64]) -> Map<u64, 
     let by_turn = Map.new<u64, str>()
     if revs.is_empty() { return by_turn }
     if tx.scalar_opt<u64>(sql"SELECT 1 FROM turn_chunks LIMIT 1")?.is_none() { return by_turn }
-    let off: u64 = 0
-    while off < revs.len {
-        let end = std.num.min(off + SQL_IN_CHUNK, revs.len)
-        let chunk = revs[off..end]
+    for_each_id_chunk(revs) { chunk =>
         let in_revs = sql.list(chunk)
         for r in (tx.query_as<TurnChunkRow>(sql"SELECT turn_revision, body FROM turn_chunks WHERE turn_revision IN $in_revs ORDER BY turn_revision ASC, id ASC")?) {
             let cur = by_turn.remove(r.turn_revision) ?? ""
             cur.push(r.body)
             by_turn.insert(r.turn_revision, move cur)
         }
-        off = end
     }
     by_turn
 }
@@ -240,15 +236,11 @@ fn batch_load_entry_attachments_tx(mut tx: sql.Tx, hits: [Hit]) -> Map<u64, Vec<
     }
     if cursors.is_empty() { return by_cursor }
     if tx.scalar_opt<u64>(sql"SELECT 1 FROM entry_attachments LIMIT 1")?.is_none() { return by_cursor }
-    let off: u64 = 0
-    while off < cursors.len() {
-        let end = std.num.min(off + SQL_IN_CHUNK, cursors.len())
-        let chunk = cursors.slice(off, end)
-        let in_cursors = sql.list(chunk.view_of())
+    for_each_id_chunk(cursors.view_of()) { chunk =>
+        let in_cursors = sql.list(chunk)
         for row in (tx.query_as<OwnerAttachmentRow>(sql"SELECT r.entry_cursor AS owner_id, r.position, r.digest, b.size, r.mime, r.filename FROM entry_attachments r JOIN blobs b ON r.digest = b.digest WHERE r.entry_cursor IN $in_cursors ORDER BY r.entry_cursor ASC, r.ord ASC")?) {
             push_owner_attachment(mut by_cursor, row)?
         }
-        off = end
     }
     by_cursor
 }
@@ -312,11 +304,8 @@ fn read_history(q: viz.core.Query) -> viz.core.Page needs { sql.Db } fails { sql
                     for k in active_chunks.keys_view() { active_revs.push(k) }
                     let assistant_k = EntryKind.as_str(.Assistant)
                     let added = false
-                    let off: u64 = 0
-                    while off < active_revs.len() {
-                        let chunk_end = std.num.min(off + SQL_IN_CHUNK, active_revs.len())
-                        let rev_chunk = active_revs.slice(off, chunk_end)
-                        let in_revs = sql.list(rev_chunk.view_of())
+                    for_each_id_chunk(active_revs.view_of()) { rev_chunk =>
+                        let in_revs = sql.list(rev_chunk)
                         let cand_rows = tx.query_as<Hit>(sql"SELECT t.project_id, COALESCE(p.name, '') AS project_name, e.thread_id, t.title, e.turn, e.entry, e.cursor, e.kind, e.body, e.platform FROM entries e JOIN threads t ON t.id = e.thread_id LEFT JOIN projects p ON p.id = t.project_id WHERE e.turn IN $in_revs AND e.kind=$assistant_k AND NOT ($hide_cap_act = 1 AND t.kind = 'captain') AND ($tid IS NULL OR e.thread_id=$tid) AND ($pid IS NULL OR t.project_id=$pid) AND e.cursor<$end")?
                         for cr in move cand_rows {
                             if seen_cursors.contains(cr.cursor) { continue }
@@ -326,7 +315,6 @@ fn read_history(q: viz.core.Query) -> viz.core.Page needs { sql.Db } fails { sql
                                 added = true
                             }
                         }
-                        off = chunk_end
                     }
                     if added {
                         rows.sort_by { a, b =>

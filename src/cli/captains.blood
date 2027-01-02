@@ -354,7 +354,7 @@ fn wait_command(
         .None => (WAIT_SSE_IDLE_MS, viz.runtime.HTTP_COMMAND_TIMEOUT_NS)
     }
     let events = try {
-        link.open_events(.Some(c.snapshot().sync_seq), idle_ms, connect_timeout_ns, .Some(c.snapshot().incarnation))?
+        link.open_events(.Some(c.snapshot().sync_seq), idle_ms, connect_timeout_ns, c.snapshot().incarnation)?
     } catch {
         viz.runtime.ClientFailure.Transport(.TimedOut) => {
             if deadline is .Some(end_ns) && std.sys.Clock.now() >= end_ns {

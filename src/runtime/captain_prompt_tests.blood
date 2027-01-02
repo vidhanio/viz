@@ -103,7 +103,7 @@ test "Captain prompt Layer 1 & 3: built-in brief, override file + mtime, crew ru
     assert with_captain_note(UNANSWERED_PROMPT, .System, false) == UNANSWERED_PROMPT
     assert with_captain_note(MOVED_PROMPT, .System, true) == MOVED_PROMPT
 
-    // 5. with_untold_notices: formats Taken, GivenBack, and caps Said to latest 10 notices!
+    // 5. with_untold_notices: formats Taken, GivenBack, and ALL Said notices (no invented cap).
     let notices: Vec<CaptainNotice> = [
         cp_make_notice(1, .Taken, 10, "Auth Fix"),
         cp_make_notice(2, .GivenBack, 11, "Old Task"),
@@ -115,7 +115,7 @@ test "Captain prompt Layer 1 & 3: built-in brief, override file + mtime, crew ru
     assert combined.contains("The user handed you these threads to manage:\n- Thread #10 (Auth Fix)")
     assert combined.contains("The user took these threads back from your management:\n- Thread #11 (Old Task)")
     assert combined.contains("The user wrote directly to your worker threads:")
-    assert !combined.contains("msg-1\n") && !combined.contains("msg-2\n")
+    assert combined.contains("msg-1\n") && combined.contains("msg-2\n")
     assert combined.contains("msg-3") && combined.contains("msg-12")
     assert combined.ends_with("\n\nnext step")
 }
@@ -134,9 +134,11 @@ test "Captain prompt Layer 2 & isolation: AcpSession brief/override/crew re-inje
         harness_name: "alpha",
         dispatched_selection: viz.core.AgentSelection {},
         is_captain: true,
-        target_brief: compose_captain_brief(.None, "Rule v1"),
-        target_brief_rev: 1,
-        target_brief_file_mtime: 0,
+        prompt_context: .Captain {
+            brief: compose_captain_brief(.None, "Rule v1"),
+            brief_rev: 1,
+            brief_file_mtime: 0,
+        },
         session_gen: viz.core.SessionGen { value: 1 },
         version: .V2,
     })
@@ -173,14 +175,22 @@ test "Captain prompt Layer 2 & isolation: AcpSession brief/override/crew re-inje
     cp_finish_turn(mut cap_sess, "cap-1", id3)?
 
     // 5. Editing Captain instructions (rev 1 -> 2) re-injects updated brief immediately!
-    cap_sess.set_prompt_context(compose_captain_brief(.None, "Rule v2"), 2, 0, "", 0)
+    cap_sess.set_prompt_context(.Captain {
+        brief: compose_captain_brief(.None, "Rule v2"),
+        brief_rev: 2,
+        brief_file_mtime: 0,
+    })
     cap_sess.begin(owner, "after edit", 4u64, "", [], Map.new(), .User, [])?
     let .Some((id4, turn4_wire)) = cp_extract_prompt(cap_sess.take_outbox().view_of()) else { assert false; return }
     assert turn4_wire.contains("## Captain Instructions\nRule v2") && cap_sess.brief_rev == 2u64
     cp_finish_turn(mut cap_sess, "cap-1", id4)?
 
     // 6. Changing override file mtime (0 -> 999) re-injects custom override brief!
-    cap_sess.set_prompt_context(compose_captain_brief(.Some("Org Override"), "Rule v2"), 2, 999, "", 0)
+    cap_sess.set_prompt_context(.Captain {
+        brief: compose_captain_brief(.Some("Org Override"), "Rule v2"),
+        brief_rev: 2,
+        brief_file_mtime: 999,
+    })
     cap_sess.begin(owner, "after override", 5u64, "", [], Map.new(), .User, [])?
     let .Some((id5, turn5_wire)) = cp_extract_prompt(cap_sess.take_outbox().view_of()) else { assert false; return }
     assert turn5_wire.contains("Org Override") && turn5_wire.contains("custom Captain instructions")
@@ -191,9 +201,12 @@ test "Captain prompt Layer 2 & isolation: AcpSession brief/override/crew re-inje
     cap_sess.begin(owner, MOVED_PROMPT.clone(), 6u64, "", [], Map.new(), .System, [cp_make_notice(2, .Taken, 9, "Worker9")])?
     let .Some((id6, moved_wire)) = cp_extract_prompt(cap_sess.take_outbox().view_of()) else { assert false; return }
     assert moved_wire.contains("Worker9") && moved_wire.ends_with(MOVED_PROMPT) && !moved_wire.contains("[Captain note:")
+    assert cap_sess.delivered_notice_max_id == .Some(2u64)
     cp_finish_turn(mut cap_sess, "cap-1", id6)?
 
-    // 8. Worker thread under a Captain inherits ## Crew Rules on fresh session and re-injects on crew_rev bump!
+    // 8. Worker thread under a Captain inherits ## Crew Rules, re-injects on rev bump, reparent (same rev!), and clear!
+    let cap_a_id = viz.core.Thread { value: 10 }
+    let cap_b_id = viz.core.Thread { value: 20 }
     let worker_sess = AcpSession.new(AcpSessionConfig {
         target: viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } },
         cwd: "/work",
@@ -201,22 +214,36 @@ test "Captain prompt Layer 2 & isolation: AcpSession brief/override/crew re-inje
         harness_name: "alpha",
         dispatched_selection: viz.core.AgentSelection {},
         is_captain: false,
-        target_crew_rules: compose_crew_rules("Use strict types") ?? "",
-        target_crew_rev: 1,
+        prompt_context: .Crew { captain_id: cap_a_id, instructions: "Use strict types", rev: 1 },
         session_gen: viz.core.SessionGen { value: 1 },
         version: .V2,
     })
     let w1_wire = cp_open_ready_session(mut worker_sess, owner, "worker-1")?
-    assert w1_wire.contains("## Crew Rules\nUse strict types") && !w1_wire.contains("[Captain note:") && worker_sess.crew_rev == 1u64
+    assert w1_wire.contains("## Crew Rules\nUse strict types") && !w1_wire.contains("[Captain note:")
+    assert worker_sess.crew_captain_id == 10u64 && worker_sess.crew_rev == 1u64
 
     worker_sess.begin(owner, "second task", 2u64, "", [], Map.new(), .User, [])?
     let .Some((wid2, w2_wire)) = cp_extract_prompt(worker_sess.take_outbox().view_of()) else { assert false; return }
     assert !w2_wire.contains("## Crew Rules") && w2_wire == "second task"
     cp_finish_turn(mut worker_sess, "worker-1", wid2)?
 
-    worker_sess.set_prompt_context("", 0, 0, compose_crew_rules("Always run tests") ?? "", 2)
-    worker_sess.begin(owner, "third task", 3u64, "", [], Map.new(), .User, [])?
+    // Reparenting warm worker from Captain A (rev 1) to Captain B (also rev 1!) MUST inject Captain B's rules!
+    worker_sess.set_prompt_context(.Crew { captain_id: cap_b_id, instructions: "Captain B rules", rev: 1 })
+    worker_sess.begin(owner, "reparented task", 3u64, "", [], Map.new(), .User, [])?
     let .Some((wid3, w3_wire)) = cp_extract_prompt(worker_sess.take_outbox().view_of()) else { assert false; return }
-    assert w3_wire.contains("## Crew Rules\nAlways run tests") && worker_sess.crew_rev == 2u64
+    assert w3_wire.contains("## Crew Rules\nCaptain B rules") && worker_sess.crew_captain_id == 20u64 && worker_sess.crew_rev == 1u64
     cp_finish_turn(mut worker_sess, "worker-1", wid3)?
+
+    // Clearing crew_instructions to "" injects CREW_RULES_CLEARED once and resets crew_rev to 0!
+    worker_sess.set_prompt_context(.Crew { captain_id: cap_b_id, instructions: "", rev: 2 })
+    worker_sess.begin(owner, "cleared task", 4u64, "", [], Map.new(), .User, [])?
+    let .Some((wid4, w4_wire)) = cp_extract_prompt(worker_sess.take_outbox().view_of()) else { assert false; return }
+    assert w4_wire.contains(CREW_RULES_CLEARED) && worker_sess.crew_rev == 0u64
+    cp_finish_turn(mut worker_sess, "worker-1", wid4)?
+
+    // Next turn after clear does NOT re-inject CREW_RULES_CLEARED!
+    worker_sess.begin(owner, "after clear", 5u64, "", [], Map.new(), .User, [])?
+    let .Some((wid5, w5_wire)) = cp_extract_prompt(worker_sess.take_outbox().view_of()) else { assert false; return }
+    assert w5_wire == "after clear"
+    cp_finish_turn(mut worker_sess, "worker-1", wid5)?
 }

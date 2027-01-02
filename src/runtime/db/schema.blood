@@ -96,7 +96,8 @@ CREATE TABLE queue (
     origin TEXT NOT NULL DEFAULT 'user' CHECK (origin IN ('user','agent','system','timer')),
     note TEXT NOT NULL,
     accepted_at INTEGER NOT NULL,
-    position INTEGER NOT NULL
+    position INTEGER NOT NULL,
+    captain_seen INTEGER NOT NULL DEFAULT 0 CHECK (captain_seen IN (0, 1))
 ) STRICT;
 CREATE INDEX queue_by_thread ON queue(thread_id, position);
 CREATE INDEX queue_by_state ON queue(state, thread_id, position);
@@ -185,6 +186,7 @@ CREATE TABLE captain_notices (
     kind TEXT NOT NULL CHECK (kind IN ('taken','given_back','said')),
     body TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL,
+    wake_dispatched INTEGER NOT NULL DEFAULT 0 CHECK (wake_dispatched IN (0, 1)),
     told INTEGER NOT NULL DEFAULT 0 CHECK (told IN (0, 1))
 ) STRICT;
 CREATE INDEX captain_notices_pending ON captain_notices(captain_thread_id, told, id);
@@ -197,8 +199,10 @@ CREATE TABLE sessions (
     session_id TEXT NOT NULL,
     updated_version INTEGER NOT NULL,
     last_turn INTEGER NOT NULL DEFAULT 0,
+    is_captain INTEGER NOT NULL DEFAULT 0 CHECK (is_captain IN (0, 1)),
     brief_rev INTEGER NOT NULL DEFAULT 0,
     brief_file_mtime INTEGER NOT NULL DEFAULT 0,
+    crew_captain_id INTEGER NOT NULL DEFAULT 0,
     crew_rev INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (thread_id, harness)
 ) STRICT;
@@ -373,13 +377,6 @@ pub struct RelayedMessage {
     pub at: viz.core.Timestamp
 }
 
-/// Availability check for blobs referenced by `Send` / `Queue` / `EditQueue` attachments.
-@derive(Copy, Eq)
-pub enum BlobCheck {
-    Available
-    Missing
-}
-
 /// Side effects produced by a committed `Store.submit` command for live worker control.
 pub struct SubmitSideEffect {
     pub answered: Option<(viz.core.Target, viz.core.QuestionId, viz.core.AnswerValue)> = .None
@@ -396,6 +393,16 @@ pub struct SubmitOutcome {
 }
 
 priv const SQL_IN_CHUNK: u64 = 500u64
+
+@inline
+fn for_each_id_chunk<T>(items: [T], body: |[T]| -> () fails E) fails E {
+    let off: u64 = 0u64
+    while off < items.len {
+        let end = std.num.min(off + SQL_IN_CHUNK, items.len)
+        body(items[off..end])?
+        off = end
+    }
+}
 
 fn valid_sql_id(val: u64) -> bool {
     val != 0u64 && val <= std.i64.MAX.to_u64()
@@ -469,12 +476,6 @@ fn turn_origin_from_str(text: str) -> viz.core.TurnOrigin fails { sql.Error } {
         "timer" => .Timer
         _ => fail .Decode
     }
-}
-
-fn truncate_utf8_bytes(s: str, max_bytes: u64) -> str {
-    if s.len() <= max_bytes { return s.clone() }
-    let cut = s.floor_char_boundary(max_bytes)
-    s[0u64..cut].clone()
 }
 
 fn watch_mode_from_str(text: str) -> viz.core.WatchMode fails { sql.Error } {

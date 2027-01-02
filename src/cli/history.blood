@@ -362,7 +362,7 @@ fn follow_sent(
 ) -> u8 needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { viz.runtime.ClientFailure, std.sys.IoError } {
     c.watch_chunks(.Some(op))
     defer c.watch_chunks(.None)
-    let events = link.open_events(.Some(c.snapshot().sync_seq), FOLLOW_SSE_IDLE_MS, viz.runtime.HTTP_COMMAND_TIMEOUT_NS, .Some(c.snapshot().incarnation))?
+    let events = link.open_events(.Some(c.snapshot().sync_seq), FOLLOW_SSE_IDLE_MS, viz.runtime.HTTP_COMMAND_TIMEOUT_NS, c.snapshot().incarnation)?
     defer events.close()
     let offset: u64 = 0
     let full_output = ""
@@ -433,7 +433,7 @@ fn complete_submission(
             defer c.watch_steering(.None)
             let pre_seq = c.snapshot().sync_seq
             let pre_inc = c.snapshot().incarnation
-            let events = link.open_events(.Some(pre_seq), FOLLOW_SSE_IDLE_MS, viz.runtime.HTTP_COMMAND_TIMEOUT_NS, .Some(pre_inc))?
+            let events = link.open_events(.Some(pre_seq), FOLLOW_SSE_IDLE_MS, viz.runtime.HTTP_COMMAND_TIMEOUT_NS, pre_inc)?
             defer events.close()
             loop {
                 if c.take_steering_resolution(qid) is .Some((outcome, note)) {

@@ -121,9 +121,9 @@ pub fn Conversation.needs_attention(c: Conversation, subtree_questions: [Pending
     match c.settled_at {
         .None => c.last_news_at.value > 0u64 || !subtree_questions.is_empty()
         .Some(st) => {
-            if c.last_news_at >= st { return true }
+            if c.last_news_at > st { return true }
             for q in subtree_questions {
-                if q.created_at >= st { return true }
+                if q.created_at > st { return true }
             }
             false
         }

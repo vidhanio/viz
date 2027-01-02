@@ -63,14 +63,6 @@ pub fn BlobDigest.parse(raw: str) -> BlobDigest fails { BlobError } {
     BlobDigest { value: BlobDigestStr(raw.clone()) }
 }
 
-impl cli.Value for BlobDigest {
-    fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        parse_cli_value(move texts, "a 64-character lowercase SHA-256 hex digest") { t => (try BlobDigest.parse(t.trim())).ok() }?
-    }
-    fn choices() -> Vec<str> { [] }
-}
-
 pub fn BlobDigest.from_bytes(bytes: [u8]) -> BlobDigest {
     let raw = std.crypto.sha256(bytes)
     BlobDigest { value: BlobDigestStr(std.enc.hex_32(raw)) }

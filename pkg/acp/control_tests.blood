@@ -865,4 +865,27 @@ test "R6 ACP FSM fixes: mid-turn V1 -32002, V2 early_idle Failed preserves side 
     let _ = c_open.open("/work")?
     let .Some(open_ok) = c_open.outstanding() else { assert false; return }
     assert c_open.receive(ok_resp(open_ok, "{\"sessionId\":\"ok-after-cancel\"}")?)? == .Opened(SessionId { value: "ok-after-cancel" })
+
+    // 5. Mid-turn V2 -32002 transitions to .Ready with SessionLost, clears session-scoped in_flight
+    //    (while keeping non-session Login), and expire_request clears timed-out side RPCs + tickets.
+    let v2_lost = Client.new()
+    let _ = init_with_caps(mut v2_lost, .V2, V2_CAPS_JSON)?
+    let _ = v2_lost.open("/work")?
+    let .Some(o_v2l) = v2_lost.outstanding() else { assert false; return }
+    let _ = v2_lost.receive(ok_resp(o_v2l, "{\"sessionId\":\"s-v2l\"}")?)?
+    let p_v2l = v2_lost.prompt("go-v2")?
+    let sess_cfg = v2_lost.control(.Set(ConfigId { value: "model" }, .Id("m2")))?
+    let sess_elicit = "{\"jsonrpc\":\"2.0\",\"id\":701,\"method\":\"elicitation/create\",\"params\":{\"requestId\":${sess_cfg.id.value},\"mode\":\"url\",\"message\":\"Cfg\",\"elicitationId\":\"e701\",\"url\":\"https://example.invalid/cfg\"}}"
+    let .Asked(sess_cfg_inq) = v2_lost.receive(sess_elicit)? else { assert false; return }
+    let auth_side = v2_lost.control(.Login(MethodId { value: "oauth" }))?
+    assert (try v2_lost.receive(err_resp(p_v2l.id, -32002, "session expired")?)) is .Err(.SessionLost)
+    assert v2_lost.phase is .Ready && v2_lost.session.is_none()
+    assert (try v2_lost.respond(sess_cfg_inq.ticket, .AcceptUrl)) is .Err(.Mismatch)
+    // Auth side RPC survived, and expire_request removes it + withdraws its inquiry.
+    let auth_elicit = "{\"jsonrpc\":\"2.0\",\"id\":702,\"method\":\"elicitation/create\",\"params\":{\"requestId\":${auth_side.id.value},\"mode\":\"url\",\"message\":\"Auth\",\"elicitationId\":\"e702\",\"url\":\"https://example.invalid/auth\"}}"
+    let .Asked(auth_inq) = v2_lost.receive(auth_elicit)? else { assert false; return }
+    let withdrawn = v2_lost.expire_request(auth_side.id)
+    assert withdrawn == [auth_inq.ticket.clone()]
+    assert !v2_lost.has_in_flight()
+    assert (try v2_lost.respond(auth_inq.ticket, .AcceptUrl)) is .Err(.Mismatch)
 }

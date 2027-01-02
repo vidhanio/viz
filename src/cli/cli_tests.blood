@@ -140,7 +140,7 @@ test "stdin decoding, literal slash prompts, wait deleted, and exit codes" {
     let bad_preset: Option<Option<viz.core.AgentSelection>> = try resolve_selection_arg(client, SelectionArgs { preset: .Some(NonBlankArg { value: "missing" }) })
     assert(bad_proj.is_none() && bad_preset.is_none())
 
-    let deleted = wait_state_row(client, viz.core.client.destination(.None, 42))
+    let deleted = wait_state_row(client, viz.core.Target { project: .None, thread: viz.core.Thread { value: 42 } })
     assert(deleted.status == "deleted" && deleted.ready && wait_has_deleted([deleted]))
 
     assert(decode_stdin_prompt(['h', 'i'])? == "hi")
@@ -306,9 +306,9 @@ test "uncertain worktree admission preserves worktree when server drops after St
 }
 
 test "format_answer_command and CLI question outputs propagate --machine label" {
-    let target2 = viz.core.client.destination(.None, 2)
-    let target3 = viz.core.client.destination(.None, 3)
-    let target4 = viz.core.client.destination(.None, 4)
+    let target2 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
+    let target3 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 3 } }
+    let target4 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 4 } }
     let ts = viz.core.Timestamp { value: 1000 }
     let perm_q = viz.core.PendingQuestion {
         id: viz.core.QuestionId { value: 1 },

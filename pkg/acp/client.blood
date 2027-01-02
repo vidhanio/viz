@@ -374,6 +374,25 @@ priv fn Client.clear_primary_pending(mut c: Client) {
     c.pending = move kept
 }
 
+/// Expires a timed-out side request from `in_flight` and returns any withdrawn inquiry tickets.
+pub fn Client.expire_request(mut c: Client, id: RequestId) -> Vec<Ticket> {
+    let _ = c.in_flight.remove(id)
+    c.clear_request_pending(id)
+}
+
+priv fn Client.clear_session_in_flight(mut c: Client) {
+    let drop_ids: Vec<RequestId> = []
+    for req_id in c.in_flight.keys_view() {
+        if c.in_flight.get_view(req_id) is .Some(entry) && entry.session.is_some() {
+            drop_ids.push(req_id)
+        }
+    }
+    for req_id in drop_ids {
+        let _ = c.in_flight.remove(req_id)
+        let _ = c.clear_request_pending(req_id)
+    }
+}
+
 pub fn Client.cancel(mut c: Client, request: RequestId) -> str fails { Error } {
     if request.value != c.primary || !(c.phase is .Working | .Inserted) { fail .Mismatch }
     if c.cancelling { fail .Busy }
@@ -652,11 +671,12 @@ priv fn Client.dispatch(mut c: Client, msg: jsonrpc.Message) -> Event fails { Er
                         c.phase = .Closed
                         fail .Unsupported
                     }
-                    if (opening_saved || (c.phase is .Working && c.capabilities.version == .V1)) && is_session_lost(err.code) {
-                        let mid_turn_v1 = c.phase is .Working && c.capabilities.version == .V1
+                    if (opening_saved || c.phase is .Working) && is_session_lost(err.code) {
+                        let mid_turn = c.phase is .Working
                         c.clear_primary_pending()
                         c.streamed_messages.clear()
-                        if mid_turn_v1 {
+                        if mid_turn {
+                            c.clear_session_in_flight()
                             c.session = .None
                             c.offers = Offers { modes: .None }
                             c.last_message = .None

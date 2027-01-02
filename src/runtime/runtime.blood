@@ -51,7 +51,6 @@ pub struct Runtime {
     priv store: Store
     priv blobs: BlobStore
     priv zones: Map<str, time.TimeZone>
-    priv tz_retry_after: Map<str, u64> = Map.new<str, u64>()
     priv pending_answers: Vec<(viz.core.Target, viz.core.QuestionId, viz.core.AnswerValue)> = []
     priv pending_cancels: Vec<(viz.core.Target, viz.core.TaskId, viz.core.TaskKind, viz.core.SessionGen)> = []
     priv pending_wipes: Vec<viz.core.Target> = []
@@ -114,8 +113,8 @@ pub fn Runtime.ready_unattempted_turns(r: Runtime) -> Vec<ReadyTurnDispatch> nee
     r.store.ready_unattempted_turns() catch { _ => fail Error.Storage }
 }
 
-pub fn Runtime.tick_probe(r: Runtime, now: viz.core.Timestamp) -> TickProbe needs { sql.Db } fails { Error } {
-    r.store.tick_probe(now) catch { _ => fail Error.Storage }
+pub fn Runtime.tick_probe(r: Runtime, now: viz.core.Timestamp, mono_now_ns: u64 = 0u64) -> TickProbe needs { sql.Db } fails { Error } {
+    r.store.tick_probe(now, mono_now_ns) catch { _ => fail Error.Storage }
 }
 
 pub fn Runtime.blobs_clone(r: Runtime) -> BlobStore { r.blobs.clone() }
@@ -133,8 +132,8 @@ pub fn Runtime.events_since(r: Runtime, since: viz.core.SyncSeq) -> Option<(viz.
 pub fn Runtime.find_thread_for_platform(
     r: Runtime,
     binding: viz.core.PlatformRef,
-) -> Option<(viz.core.Target, bool)> needs { sql.Db } {
-    (try r.store.find_thread_for_platform(binding)).ok().unwrap_or(.None)
+) -> Option<(viz.core.Target, bool)> needs { sql.Db } fails { Error } {
+    r.store.find_thread_for_platform(binding) catch { _ => fail Error.Storage }
 }
 
 pub fn Runtime.subtree_questions(
@@ -144,11 +143,11 @@ pub fn Runtime.subtree_questions(
     r.store.subtree_questions(target) catch { _ => fail Error.Storage }
 }
 
-pub fn Runtime.take_untold_captain_notices(
-    mut r: Runtime,
+pub fn Runtime.peek_untold_captain_notices(
+    r: Runtime,
     captain: viz.core.Thread,
 ) -> Vec<CaptainNotice> needs { sql.Db } fails { Error } {
-    r.store.take_untold_captain_notices(captain) catch { _ => fail Error.Storage }
+    r.store.peek_untold_captain_notices(captain) catch { _ => fail Error.Storage }
 }
 
 pub fn Runtime.tick_captain_moves(
@@ -180,15 +179,8 @@ pub fn Runtime.submit_internal(
 ) -> viz.core.Reply needs { sql.Db, std.sys.Fs } fails { Error } {
     let raw_hash = cmd.hash()
     let repeating_due = compute_repeating_due(cmd, now, mut r.zones, mut r.store.missing_zones)
-    let outcome = if command_has_attachments(cmd) {
-        let (canon_cmd, blobs_ok) = canonicalize_command_blobs(cmd) catch { _ => fail Error.Storage }
-        let blobs: BlobCheck = if blobs_ok { .Available } else { .Missing }
-        let dir_ok = valid_directory(canon_cmd)
-        r.store.submit(canon_cmd, now, dir_ok, repeating_due, blobs, .Some(raw_hash)) catch { _ => fail Error.Storage }
-    } else {
-        let dir_ok = valid_directory(cmd)
-        r.store.submit(cmd, now, dir_ok, repeating_due, .Available, .Some(raw_hash)) catch { _ => fail Error.Storage }
-    }
+    let dir_ok = valid_directory(cmd)
+    let outcome = r.store.submit(cmd, now, dir_ok, repeating_due, .Some(raw_hash)) catch { _ => fail Error.Storage }
     if outcome.side_effect.answered is .Some((target, qid, val)) {
         r.pending_answers.push((target, qid, val))
     }
@@ -224,7 +216,7 @@ pub fn Runtime.tick_timers(
     now: viz.core.Timestamp,
     mono_now_ns: u64 = 0u64,
 ) -> Vec<(viz.core.Target, viz.core.TimerId)> needs { sql.Db, std.sys.Fs } fails { Error } {
-    let .Ok(next_due_opt) = try r.store.next_timer_due() else { fail Error.Storage }
+    let .Ok(next_due_opt) = try r.store.next_timer_due(mono_now_ns) else { fail Error.Storage }
     let .Some(next_due) = next_due_opt else { return [] }
     if next_due.value > now.value { return [] }
     let .Ok(rep_tzs) = try r.store.repeating_timer_zones() else { fail Error.Storage }
@@ -233,7 +225,7 @@ pub fn Runtime.tick_timers(
         if tz == "UTC" || tz == "Etc/UTC" || r.zones.contains(tz) || r.store.missing_zones.contains(tz) {
             continue
         }
-        if r.tz_retry_after.lookup(tz) is .Some(retry_at) && mono_now_ns < retry_at {
+        if r.store.tz_retry_after.lookup(tz) is .Some(retry_at) && mono_now_ns < retry_at {
             continue
         }
         if !needed_tzs.contains(tz) {
@@ -242,31 +234,17 @@ pub fn Runtime.tick_timers(
     }
     for tz in needed_tzs {
         match load_timezone_cached(mut r.zones, mut r.store.missing_zones, tz) {
-            .Some(_) => { let _ = r.tz_retry_after.remove(tz) }
+            .Some(_) => { let _ = r.store.tz_retry_after.remove(tz) }
             .None => {
                 if r.store.missing_zones.contains(tz) {
-                    let _ = r.tz_retry_after.remove(tz)
+                    let _ = r.store.tz_retry_after.remove(tz)
                 } else {
-                    r.tz_retry_after.insert(tz.clone(), mono_now_ns.saturating_add(TZ_TRANSIENT_RETRY_NS))
+                    r.store.tz_retry_after.insert(tz.clone(), mono_now_ns.saturating_add(TZ_TRANSIENT_RETRY_NS))
                 }
             }
         }
     }
-    let backed_off: Vec<str> = []
-    for tz in r.tz_retry_after.keys_view() {
-        if r.tz_retry_after.lookup(tz) is .Some(retry_at) && mono_now_ns < retry_at {
-            if !r.store.missing_zones.contains(tz) {
-                backed_off.push(tz.clone())
-            }
-        }
-    }
-    for tz in backed_off { let _ = r.store.missing_zones.insert(tz.clone()) }
-    let res = try r.store.tick_timers(now, mut r.zones)
-    for tz in backed_off { let _ = r.store.missing_zones.remove(tz) }
-    match res {
-        .Ok(fired) => fired
-        .Err(_) => fail Error.Storage
-    }
+    r.store.tick_timers(now, mut r.zones, mono_now_ns) catch { _ => fail Error.Storage }
 }
 
 pub fn Runtime.drain_wakeups(
@@ -378,8 +356,7 @@ pub fn Runtime.cleanup_blobs(
     retention_ns: u64,
     now: viz.core.Timestamp,
 ) -> Result<(u64, u64), viz.core.BlobError> needs { sql.Db, std.sys.Fs } fails { Error } {
-    let .Ok(eligible) = try list_eligible_unreferenced_blobs(retention_ns, now) else { fail .Storage }
-    if (try delete_blob_metadata_rows(eligible.view_of())).is_err() { fail .Storage }
+    let .Ok(eligible) = try prune_eligible_unreferenced_blobs(retention_ns, now) else { fail .Storage }
     let .Ok(known) = try load_all_blob_digests() else { fail .Storage }
     let unlinked: u64 = 0u64
     let had_io_error = false
@@ -404,8 +381,9 @@ pub fn Runtime.progress(
     now: viz.core.Timestamp = viz.core.Timestamp { value: 0 },
     binding: Option<Binding> = .None,
     active_selection: Option<viz.core.AgentSelection> = .None,
+    told_notice_max_id: Option<u64> = .None,
 ) needs { sql.Db } fails { Error } {
-    r.store.advance(owner, change, now, binding, active_selection) catch {
+    r.store.advance(owner, change, now, binding, active_selection, told_notice_max_id) catch {
         NotFound {} => fail Error.Unavailable
         _ => fail Error.Storage
     }

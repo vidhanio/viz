@@ -143,7 +143,7 @@ test "sealed label newtypes reject empty, untrimmed, and control bytes across pa
     assert((try StatusText.parse(std.text.repeat("a", 80u64))).is_ok())
     assert((try StatusText.parse(std.text.repeat("a", 81u64))).is_err())
 
-    // Conversation.needs_attention respects settled_at vs last_news_at and subtree_questions.
+    // Conversation.needs_attention respects settled_at vs last_news_at and subtree_questions (strict >).
     let cap_target = Target { project: .None, thread: Thread { value: 10 } }
     let child_target = Target { project: .None, thread: Thread { value: 11 } }
     let cap = Conversation { target: cap_target, title: "Cap", kind: .Captain }
@@ -154,8 +154,30 @@ test "sealed label newtypes reject empty, untrimmed, and control bytes across pa
     assert(!cap.needs_attention([]))
     let old_q = PendingQuestion { id: QuestionId { value: 1 }, target: child_target, kind: .CaptainAsk { text: "old?", choices: [] }, blocking: false, created_at: Timestamp { value: 150 } }
     assert(!cap.needs_attention([old_q]))
-    let new_q = PendingQuestion { id: QuestionId { value: 2 }, target: child_target, kind: .CaptainAsk { text: "new?", choices: ["yes"] }, blocking: false, created_at: Timestamp { value: 200 } }
+    let same_ts_q = PendingQuestion { id: QuestionId { value: 2 }, target: child_target, kind: .CaptainAsk { text: "same?", choices: ["yes"] }, blocking: false, created_at: Timestamp { value: 200 } }
+    assert(!cap.needs_attention([same_ts_q]))
+    let new_q = PendingQuestion { id: QuestionId { value: 3 }, target: child_target, kind: .CaptainAsk { text: "new?", choices: ["yes"] }, blocking: false, created_at: Timestamp { value: 201 } }
     assert(cap.needs_attention([new_q]))
     cap.last_news_at = Timestamp { value: 200 }
+    assert(!cap.needs_attention([]))
+    cap.last_news_at = Timestamp { value: 201 }
     assert(cap.needs_attention([]))
+
+    // AgentCatalog.validate_selection clears prior model/effort when switching to a harness with empty lists.
+    let h_a = HarnessName.parse("alpha")?
+    let h_b = HarnessName.parse("beta")?
+    let m1 = ModelName.parse("m1")?
+    let e_hi = EffortLevel.parse("high")?
+    let agents = AgentCatalog {
+        default_harness: .Some(h_a.clone()),
+        harnesses: [
+            HarnessSpec { name: h_a.clone(), models: [m1.clone()], default_model: .Some(m1.clone()), efforts: [e_hi.clone()], default_effort: .Some(e_hi.clone()) },
+            HarnessSpec { name: h_b.clone(), models: [], default_model: .None, efforts: [], default_effort: .None },
+        ],
+    }
+    let switched = agents.validate_selection(
+        AgentSelection { harness: .Some(h_a), model: .Some(m1), effort: .Some(e_hi) },
+        AgentSelection { harness: .Some(h_b.clone()) },
+    )?
+    assert(switched.harness == .Some(h_b) && switched.model.is_none() && switched.effort.is_none())
 }

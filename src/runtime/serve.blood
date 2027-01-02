@@ -345,11 +345,7 @@ struct DispatchJob {
     effort_name: Option<str>
     effective_selection: viz.core.AgentSelection
     is_captain: bool = false
-    target_brief: str = ""
-    target_brief_rev: u64 = 0
-    target_brief_file_mtime: u64 = 0
-    target_crew_rules: str = ""
-    target_crew_rev: u64 = 0
+    prompt_context: PromptContext = .Plain
     pinned: Option<acp.Version>
 }
 
@@ -456,26 +452,34 @@ priv fn load_attachment_bytes(blobs: BlobStore, attachments: [viz.core.Attachmen
     loaded
 }
 
-priv fn resolve_captain_prompt_context(
+priv fn resolve_prompt_context(
     state_dir: str,
     kind: viz.core.ThreadKind,
     instructions: str,
     instructions_rev: u64,
-    parent_crew_instructions: str,
-    parent_crew_instructions_rev: u64,
-) -> (str, u64, u64, str, u64) needs { std.sys.Fs } {
+    crew_captain: Option<viz.core.Thread>,
+    crew_instructions: str,
+    crew_instructions_rev: u64,
+) -> PromptContext needs { std.sys.Fs } {
     if kind.is_captain() {
         let (ov_text, ov_mtime): (Option<str>, u64) = match read_captain_instructions_override(state_dir) {
             .Some((text, mtime)) => (.Some(text), mtime)
             .None => (.None, 0u64)
         }
-        let brief = compose_captain_brief(ov_text, instructions)
-        return (brief, instructions_rev, ov_mtime, "", 0u64)
+        return .Captain {
+            brief: compose_captain_brief(ov_text, instructions),
+            brief_rev: instructions_rev,
+            brief_file_mtime: ov_mtime,
+        }
     }
-    match compose_crew_rules(parent_crew_instructions) {
-        .Some(rules) => ("", 0u64, 0u64, rules, parent_crew_instructions_rev)
-        .None => ("", 0u64, 0u64, "", 0u64)
+    if crew_captain is .Some(captain_id) {
+        return .Crew {
+            captain_id,
+            instructions: crew_instructions.clone(),
+            rev: crew_instructions_rev,
+        }
     }
+    .Plain
 }
 
 pub fn Runtime.dispatch(
@@ -515,15 +519,15 @@ pub fn Runtime.dispatch(
                 let model_name: Option<str> = eff.model.clone().map { move m => m.value }
                 let effort_name: Option<str> = eff.effort.clone().map { move e => e.value }
                 let (launch_args, launch_env) = ep.effective_args_env(is_captain)
-                let (target_brief, target_brief_rev, target_brief_file_mtime, target_crew_rules, target_crew_rev) =
-                    resolve_captain_prompt_context(
-                        ops.state_dir,
-                        row.kind,
-                        row.instructions,
-                        row.instructions_rev,
-                        row.parent_crew_instructions,
-                        row.parent_crew_instructions_rev,
-                    )
+                let prompt_context = resolve_prompt_context(
+                    ops.state_dir,
+                    row.kind,
+                    row.instructions,
+                    row.instructions_rev,
+                    row.crew_captain,
+                    row.crew_instructions,
+                    row.crew_instructions_rev,
+                )
                 ready.push(.Launch(DispatchJob {
                     target,
                     id: row.id,
@@ -539,11 +543,7 @@ pub fn Runtime.dispatch(
                     effort_name,
                     effective_selection: eff,
                     is_captain,
-                    target_brief,
-                    target_brief_rev,
-                    target_brief_file_mtime,
-                    target_crew_rules,
-                    target_crew_rev,
+                    prompt_context,
                     pinned: ep.version,
                 }))
             }
@@ -574,7 +574,7 @@ pub fn Runtime.dispatch(
             _ => fail .Unavailable
         }
         let notices: Vec<CaptainNotice> = if item.is_captain && !is_literal_slash_command(prompt) {
-            r.take_untold_captain_notices(item.target.thread)?
+            r.peek_untold_captain_notices(item.target.thread)?
         } else {
             []
         }
@@ -607,13 +607,7 @@ pub fn Runtime.dispatch(
                         pool.runners[idx].core.effort_name = item.effort_name.clone()
                     }
                     pool.runners[idx].core.dispatched_selection = item.effective_selection.clone()
-                    pool.runners[idx].core.set_prompt_context(
-                        item.target_brief,
-                        item.target_brief_rev,
-                        item.target_brief_file_mtime,
-                        item.target_crew_rules,
-                        item.target_crew_rev,
-                    )
+                    pool.runners[idx].core.set_prompt_context(item.prompt_context)
                 }
             }
         }
@@ -623,7 +617,7 @@ pub fn Runtime.dispatch(
             .Some(idx) => idx
             .None => {
                 let offer = item.pinned ?? acp.Version.V2
-                let .Ok(raw_saved) = try previous(item.target, item.harness_name, item.cwd) else { fail .Storage }
+                let .Ok(raw_saved) = try previous(item.target, item.harness_name, item.cwd, item.is_captain) else { fail .Storage }
                 let saved: Option<Binding> = match raw_saved {
                     .Some(b) if b.program == item.program => .Some(b)
                     _ => .None
@@ -656,7 +650,8 @@ pub fn Runtime.dispatch(
                 new_idx
             }
         }
-        if (try AcpRunner.begin(mut pool.runners[index], job, move prompt, item.revision.value, begin_warm, move attachments, move blob_bytes, item.origin, move notices)).is_err() {
+        let now_ns = std.sys.Clock.now()
+        if (try AcpRunner.begin(mut pool.runners[index], job, move prompt, item.revision.value, begin_warm, move attachments, move blob_bytes, item.origin, move notices, now_ns)).is_err() {
             r.evict_runner(mut pool, mut ops, index, "begin_failed", wall_now)?
             r.progress(job, .Interrupted("cannot begin prompt"), wall_now)?
             ops.log_turn_finished(item.target, item.id, "interrupted")
@@ -756,13 +751,15 @@ priv fn Runtime.drive_runner_controls(
     mut runner: AcpRunner,
     dest: viz.core.Target,
     active: Option<Finished>,
+    turn_status: Option<viz.core.Status>,
     now: u64,
     wall_now: viz.core.Timestamp,
 ) -> bool needs { sql.Db, std.sys.Fs } fails { Error } {
     let did_work = false
+    let turn_active = turn_status is .Some(.Running | .Stopping)
     let harness_opt = runner.core.dispatched_selection.harness.clone()
     let model_opt = runner.core.dispatched_selection.model.clone()
-    if !runner.has_pending_write() {
+    if turn_active && !runner.has_pending_write() {
         if r.take_pending_answer_for(dest) is .Some((qid, val)) {
             did_work = true
             match (try AcpRunner.respond_question(mut runner, qid, val)) {
@@ -794,7 +791,7 @@ priv fn Runtime.drive_runner_controls(
             }
         }
     }
-    if !runner.has_pending_write() && runner.core.ready {
+    if !(turn_status is .Some(.Accepted)) && !runner.has_pending_write() && runner.core.ready {
         if r.take_pending_cancel_for(dest) is .Some((task_id, kind, cancel_gen)) {
             did_work = true
             if runner.core.session_gen == cancel_gen {
@@ -826,7 +823,7 @@ priv fn Runtime.drive_runner_controls(
             }
         }
     }
-    if active.is_some() && runner.core.request.is_some() && !runner.core.stopping && !runner.has_pending_write() && runner.core.ready && !runner.core.has_in_flight_steer() {
+    if turn_active && active.is_some() && runner.core.request.is_some() && !runner.core.stopping && !runner.has_pending_write() && runner.core.ready && !runner.core.has_in_flight_steer() {
         let next_steer = r.store.next_steering_work(dest) catch { _ => fail Error.Storage }
         if next_steer is .Some(item) && !runner.core.is_steering_in_flight(item.id) {
             did_work = true
@@ -890,6 +887,46 @@ priv fn idle_runner_retire_reason(
         .Err(_) => return .Some("harness_unavailable")
     }
     .None
+}
+
+priv fn Runtime.evict_misbehaving_runner(
+    mut r: Runtime,
+    mut pool: AcpPool,
+    mut ops: ServerOps,
+    index: u64,
+    active: Option<Finished>,
+    dest: viz.core.Target,
+    reason_label: str,
+    diag_msg: str,
+    wall_now: viz.core.Timestamp,
+) needs { AcpTransport, sql.Db, std.Log, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let _ = ops.log_event(LogEvent {
+        level: .Warn,
+        thread_id: .Some(dest.thread),
+        component: "worker",
+        event: "runner_evicted_unexpected",
+        detail: diag_msg.clone(),
+        fields: project_log_fields(dest, [std.log.OwnedField.str("reason", reason_label)]),
+    })
+    r.evict_runner(mut pool, mut ops, index, reason_label, wall_now)?
+    if active is .Some(job) {
+        try {
+            r.progress(job, .Interrupted(diag_msg.clone()), wall_now)?
+            ops.log_turn_finished(dest, job.id, "interrupted")
+        } catch {
+            Error.Unavailable => {
+                let _ = ops.log_event(LogEvent {
+                    level: .Debug,
+                    thread_id: .Some(dest.thread),
+                    component: "worker",
+                    event: "runner_evict_turn_already_closed",
+                    detail: diag_msg.clone(),
+                    fields: project_log_fields(dest, [std.log.OwnedField.str("reason", reason_label)]),
+                })
+            }
+            err => fail err
+        }
+    }
 }
 
 pub fn Runtime.drive(
@@ -1107,35 +1144,54 @@ pub fn Runtime.drive(
             continue
         }
 
-        if r.drive_runner_controls(mut pool.runners[index], dest, active, now, wall_now)? { did_work = true }
+        if r.drive_runner_controls(mut pool.runners[index], dest, active, turn_status, now, wall_now)? { did_work = true }
         if session_lost {
-            let .Some(job) = active else { fail .Unavailable }
+            let .Some(job) = active else {
+                r.evict_misbehaving_runner(mut pool, mut ops, index, active, dest, "session_lost_idle", "agent reported session lost without an active turn", wall_now)?
+                continue
+            }
             let rev = viz.core.Revision { value: pool.runners[index].core.current_turn_rev }
-            let work = r.work(job.id) catch {
-                NotFound {} => fail .Unavailable
+            let work_opt: Option<viz.core.Command> = try {
+                .Some(r.work(job.id)?)
+            } catch {
+                NotFound {} => .None
                 err => fail err
+            }
+            let .Some(work) = work_opt else {
+                r.evict_misbehaving_runner(mut pool, mut ops, index, active, dest, "session_lost_missing_work", "active turn disappeared before session recovery", wall_now)?
+                continue
             }
             let (full_prompt, full_attachments): (str, Vec<viz.core.AttachmentSlot>) = match work.intent {
                 .Send { prompt: p, attachments: atts, .. } => (p, atts)
-                _ => fail .Unavailable
+                _ => {
+                    r.evict_misbehaving_runner(mut pool, mut ops, index, active, dest, "session_lost_invalid_work", "active turn has unexpected intent during session recovery", wall_now)?
+                    continue
+                }
             }
             if !coalesced_chunk.is_empty() { r.progress(job, .Chunk(coalesced_chunk), wall_now)? }
             let .Ok(_) = try delete_session(dest, pool.runners[index].core.harness_name) else { fail .Storage }
             let to_harness = pool.runners[index].core.harness_name.clone()
+            let is_cap = pool.runners[index].core.is_captain
             let ctx_since = match r.thread_runtime_meta(dest)? {
                 .Some(meta) => {
-                    let (tb, tbr, tbm, tcr, tcrv) = resolve_captain_prompt_context(
+                    let ctx = resolve_prompt_context(
                         ops.state_dir,
                         meta.kind,
                         meta.instructions,
                         meta.instructions_rev,
-                        meta.parent_crew_instructions,
-                        meta.parent_crew_instructions_rev,
+                        meta.crew_captain,
+                        meta.crew_instructions,
+                        meta.crew_instructions_rev,
                     )
-                    pool.runners[index].core.set_prompt_context(tb, tbr, tbm, tcr, tcrv)
+                    pool.runners[index].core.set_prompt_context(ctx)
                     meta.context_since
                 }
                 .None => viz.core.EntryPos { value: 0 }
+            }
+            let recovery_notices: Vec<CaptainNotice> = if is_cap && !is_literal_slash_command(full_prompt) {
+                r.peek_untold_captain_notices(dest.thread)?
+            } else {
+                []
             }
             let pending_handoff = build_pending_handoff(
                 dest, rev, ctx_since, 0u64, false, .SessionLost, .Some(to_harness.clone()), to_harness,
@@ -1145,7 +1201,7 @@ pub fn Runtime.drive(
             } else {
                 load_attachment_bytes(r.blobs, full_attachments.view_of())
             }
-            if (try AcpRunner.reopen_fresh(mut pool.runners[index], move full_prompt, rev.value, move pending_handoff, move full_attachments, move blob_bytes)).is_err() {
+            if (try AcpRunner.reopen_fresh(mut pool.runners[index], move full_prompt, rev.value, move pending_handoff, move full_attachments, move blob_bytes, move recovery_notices)).is_err() {
                 r.evict_runner(mut pool, mut ops, index, "recovery_failed", wall_now)?
                 r.progress(job, .Interrupted("session recovery failed"), wall_now)?
                 ops.log_turn_finished(dest, job.id, "interrupted")
@@ -1153,16 +1209,26 @@ pub fn Runtime.drive(
             continue
         }
         if !coalesced_chunk.is_empty() {
-            let .Some(job) = active else { fail .Unavailable }
+            let .Some(job) = active else {
+                r.evict_misbehaving_runner(mut pool, mut ops, index, active, dest, "unexpected_chunk", "agent emitted output chunk without an active turn", wall_now)?
+                continue
+            }
             r.progress(job, .Chunk(coalesced_chunk), wall_now)?
         }
         if final_event is .Some(change) {
-            let .Some(job) = active else { fail .Unavailable }
+            let .Some(job) = active else {
+                r.evict_misbehaving_runner(mut pool, mut ops, index, active, dest, "unexpected_progress", "agent emitted turn progress without an active turn", wall_now)?
+                continue
+            }
             if change is .Started {
-                let .Some(current_b) = pool.runners[index].core.current_binding() else { fail .Unavailable }
+                let .Some(current_b) = pool.runners[index].core.current_binding() else {
+                    r.evict_misbehaving_runner(mut pool, mut ops, index, active, dest, "missing_binding", "agent emitted turn started without an open session binding", wall_now)?
+                    continue
+                }
                 let discovered_ver = protocol_number(pool.runners[index].core.version)
                 let dispatched_sel = pool.runners[index].core.dispatched_selection.clone()
-                r.progress(job, change, wall_now, .Some(current_b), .Some(dispatched_sel))?
+                let told_notice_max_id = std.mem.replace(mut pool.runners[index].core.delivered_notice_max_id, .None)
+                r.progress(job, change, wall_now, .Some(current_b), .Some(dispatched_sel), told_notice_max_id)?
                 pool.runners[index].core.needs_binding_save = false
                 r.record_discovered_version(pool.runners[index].core.harness_name, discovered_ver, pool.runners[index].core.caps_steering, [])
                 discovered_updated = true
@@ -1237,7 +1303,7 @@ priv layer VizTicker(
                     if !st.platforms.is_empty_linear() {
                         let _ = st.platforms[0].step(mut st.rt, tc.ops, now, wall_now)?
                     }
-                    let probe = st.rt.tick_probe(wall_now)?
+                    let probe = st.rt.tick_probe(wall_now, now)?
                     if probe.has_due_timer != 0 {
                         let fired_timers = st.rt.tick_timers(wall_now, now)?
                         for (target, timer_id) in fired_timers {
@@ -1522,6 +1588,8 @@ priv fn serve_loop(
             }
             ex_state.release()
             tick_state.release()
+            ticker_core.with_mutex { mut tc => begin_server_shutdown(mut tc.ops) }
+            worker_hub.discord.signal_shutdown()
 
             if move tcp_handle_opt is .Some(th) {
                 th.shutdown()

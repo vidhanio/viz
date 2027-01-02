@@ -189,11 +189,11 @@ test "identical bytes preserve per-occurrence filename and MIME across show, que
                     machine, intent: .Send { thread: t1.thread, prompt: "compare", attachments: slots },
                 }, rt_blob_ts(4))?.result is .Accepted(_))
 
-                // Invalid caller filename/MIME is refused cleanly.
+                // Invalid caller filename/MIME is refused cleanly inside atomic Store.submit.
                 let bad_fn = viz.core.BlobRef { digest: digest.clone(), size_bytes: shared_bytes.len(), mime: "text/plain", filename: "../escape.txt" }
                 let bad_mime = viz.core.BlobRef { digest: digest.clone(), size_bytes: shared_bytes.len(), mime: "bad mime", filename: "ok.txt" }
-                assert(canonicalize_attachments([viz.core.AttachmentSlot { position: 0, blob: bad_fn }])?.is_none())
-                assert(canonicalize_attachments([viz.core.AttachmentSlot { position: 0, blob: bad_mime }])?.is_none())
+                assert(sql.tx(|mut tx: sql.Tx| { canonicalize_attachments_tx(mut tx, [viz.core.AttachmentSlot { position: 0, blob: bad_fn }])? })?.is_none())
+                assert(sql.tx(|mut tx: sql.Tx| { canonicalize_attachments_tx(mut tx, [viz.core.AttachmentSlot { position: 0, blob: bad_mime }])? })?.is_none())
 
                 let q_ref = viz.core.BlobRef { digest: digest.clone(), size_bytes: shared_bytes.len(), mime: "text/markdown", filename: "after.txt" }
                 assert(rt_blob_submit(mut r.store, viz.core.Command {

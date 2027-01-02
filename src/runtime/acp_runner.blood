@@ -389,11 +389,7 @@ fn AcpRunner.launch(
         effort_name: item.effort_name.clone(),
         dispatched_selection: item.effective_selection.clone(),
         is_captain: item.is_captain,
-        target_brief: item.target_brief.clone(),
-        target_brief_rev: item.target_brief_rev,
-        target_brief_file_mtime: item.target_brief_file_mtime,
-        target_crew_rules: item.target_crew_rules.clone(),
-        target_crew_rev: item.target_crew_rev,
+        prompt_context: item.prompt_context.clone(),
         session_gen,
         version,
         binding,
@@ -508,8 +504,9 @@ fn AcpRunner.begin(
     move blob_bytes: Map<viz.core.BlobDigest, Vec<u8>> = Map.new(),
     origin: viz.core.TurnOrigin = .User,
     move notices: Vec<CaptainNotice> = [],
+    now: u64 = 0u64,
 ) fails { acp.Error } {
-    r.core.begin(owner, move prompt, rev, warm_output, move attachments, move blob_bytes, origin, move notices)?
+    r.core.begin(owner, move prompt, rev, warm_output, move attachments, move blob_bytes, origin, move notices, now)?
     r.flush_outbox()
 }
 
@@ -520,8 +517,9 @@ fn AcpRunner.reopen_fresh(
     move pending_handoff: Option<HandoffSummary> = .None,
     move attachments: Vec<viz.core.AttachmentSlot> = [],
     move blob_bytes: Map<viz.core.BlobDigest, Vec<u8>> = Map.new(),
+    move notices: Vec<CaptainNotice> = [],
 ) fails { acp.Error } {
-    r.core.reopen_fresh(move prompt, rev, move pending_handoff, move attachments, move blob_bytes)?
+    r.core.reopen_fresh(move prompt, rev, move pending_handoff, move attachments, move blob_bytes, move notices)?
     r.flush_outbox()
 }
 
@@ -561,7 +559,7 @@ priv fn AcpRunner.step_once(
     r.flush(now)?
     if stop_batch { return true }
     let .Some(line) = r.line()? else { return true }
-    let barrier = r.core.receive_line(line, turn_status, mut coalesced_chunk)?
+    let barrier = r.core.receive_line(line, turn_status, mut coalesced_chunk, now)?
     r.flush_outbox()
     r.flush(now)?
     barrier

@@ -22,6 +22,10 @@ priv struct SeenMessageRing {
     priv set: Set<discord.MessageId> = Set.new<discord.MessageId>()
 }
 
+priv fn SeenMessageRing.contains(ring: SeenMessageRing, id: discord.MessageId) -> bool {
+    ring.set.contains(id)
+}
+
 priv fn SeenMessageRing.insert(mut ring: SeenMessageRing, id: discord.MessageId) -> bool {
     if !ring.set.insert(id) { return false }
     if ring.order.len() >= SEEN_MESSAGES_CAP {
@@ -87,6 +91,7 @@ pub struct DiscordRestHub {
     priv bot_index: Map<str, u64>
     priv blobs: BlobStore
     priv bindings: PlatformBindingTable
+    priv shutdown: std.sync.Shared<std.sync.Atomic<bool>>
 }
 
 pub fn DiscordRestHub.share(h: DiscordRestHub) -> DiscordRestHub {
@@ -100,13 +105,19 @@ pub fn DiscordRestHub.share(h: DiscordRestHub) -> DiscordRestHub {
         bot_index: h.bot_index.clone(),
         blobs: h.blobs.clone(),
         bindings: h.bindings.share(),
+        shutdown: std.sync.Shared.share(h.shutdown),
     }
 }
 
+pub fn DiscordRestHub.signal_shutdown(h: DiscordRestHub) {
+    h.shutdown.with { flag => flag.store(true, .Release) }
+}
+
 pub fn DiscordRestHub.release(move h: DiscordRestHub) {
-    let DiscordRestHub { bots, bindings, .. } = move h
+    let DiscordRestHub { bots, bindings, shutdown, .. } = move h
     std.Vec.drain_with(move bots) { move b => std.sync.Shared.release_mutex(move b) }
     bindings.release()
+    std.sync.Shared.release(move shutdown)
 }
 
 priv struct DiscordGatewayBot {
@@ -182,9 +193,10 @@ pub fn DiscordDriver.new(
         rest_bots.push(std.sync.Shared.share(shared))
         gw_bots.push(DiscordGatewayBot { name: cfg.name.clone(), shared })
     }
+    let shutdown = std.sync.Shared.new(std.sync.Atomic.new(false))
     DiscordDriver {
         bots: gw_bots,
-        rest: DiscordRestHub { bots: rest_bots, bot_names, bot_index, blobs: blobs.clone(), bindings },
+        rest: DiscordRestHub { bots: rest_bots, bot_names, bot_index, blobs: blobs.clone(), bindings, shutdown },
         op_session: viz.core.SessionId { value: rand_u64() },
     }
 }
@@ -238,9 +250,10 @@ pub fn DiscordDriver.platform_infos(d: DiscordDriver, catalog: view viz.core.Cat
     out
 }
 
-/// Closes all open gateway connections and marks bots stopped on shutdown.
+/// Closes all open gateway connections, signals shutdown to sleeping REST retries, and marks bots stopped.
 pub fn DiscordDriver.close(move d: DiscordDriver) needs { DiscordTransport } {
     let DiscordDriver { bots, rest, .. } = move d
+    rest.signal_shutdown()
     std.Vec.drain_with(move bots) { move bot =>
         let DiscordGatewayBot { ws_handle, shared, .. } = move bot
         if ws_handle is .Some(h) {
@@ -351,7 +364,7 @@ priv fn DiscordDriver.handle_message_create(
         log_discord(ops, name, .Info, "discord_inbound_denied", "reason=${std.text.show(access)} channel=${msg.channel_id} user=${msg.author.id}")
         return
     }
-    if !d.bots[bot_idx].seen_messages.insert(msg.id) { return }
+    if d.bots[bot_idx].seen_messages.contains(msg.id) { return }
 
     let .Ok(profile) = try viz.core.PlatformProfile.parse(name) else {
         log_discord(ops, name, .Warn, "discord_inbound_ignored", "reason=invalid_profile channel=${msg.channel_id}")
@@ -367,7 +380,9 @@ priv fn DiscordDriver.handle_message_create(
     d.next_op_seq += 1u64
     let op = viz.core.Operation { session: d.op_session, sequence: seq }
     let prompt = format_inbound_prompt(name, msg, quoted_ref)
-    match route_inbound_message(mut r, viz.core.PlatformRef { kind: .Discord, profile }, prompt, op, wall_now)? {
+    let routed = route_inbound_message(mut r, viz.core.PlatformRef { kind: .Discord, profile }, prompt, op, wall_now)?
+    let _ = d.bots[bot_idx].seen_messages.insert(msg.id)
+    match routed {
         .Routed { target } => {
             log_discord(ops, name, .Info, "discord_inbound_routed", "channel=${msg.channel_id} message=${msg.id} op_seq=$seq", .Some(target.thread))
         }
@@ -465,9 +480,23 @@ priv fn DiscordDriver.flush_gateway_output(
     if frames.is_empty() { return false }
     for frame in frames {
         if (try DiscordTransport.ws_send(handle, frame)) is .Err(err) {
-            DiscordTransport.ws_close(handle, .Reconnect)
-            d.handle_ws_closed(bot_idx, .None, mut r, ops, now_ns, wall_now)?
             log_discord(ops, d.bots[bot_idx].name, .Warn, "discord_gateway_send_error", err.detail)
+            // Drain any buffered close event first so fatal close codes (4004/4014) are observed
+            // instead of turning into infinite reconnect loops.
+            let closed_code: Option<Option<u16>> = loop {
+                match DiscordTransport.ws_poll(handle) {
+                    .Closed(code) => break .Some(code)
+                    .Empty => break .None
+                    .Frame(_) => {}
+                }
+            }
+            match closed_code {
+                .Some(code) => d.handle_ws_closed(bot_idx, code, mut r, ops, now_ns, wall_now)?
+                .None => {
+                    DiscordTransport.ws_close(handle, .Reconnect)
+                    d.handle_ws_closed(bot_idx, .None, mut r, ops, now_ns, wall_now)?
+                }
+            }
             return true
         }
     }
@@ -677,18 +706,26 @@ priv fn DiscordRestHub.resolve_bot(
         if enabled_idx is .Some(idx) { return idx }
     }
     if enabled_count == 0u64 {
-        fail PlatformRpcError { kind: .Usage, message: "missing --profile <NAME>: no enabled Discord profiles configured" }
+        fail PlatformRpcError { kind: .Usage, message: "no enabled Discord profiles configured" }
     }
-    fail PlatformRpcError { kind: .Usage, message: "missing --profile <NAME>: multiple Discord profiles configured; specify --profile <NAME>" }
+    fail PlatformRpcError { kind: .Usage, message: "ambiguous Discord profile: multiple enabled profiles configured; specify 'profile' (e.g. discord:<profile>)" }
 }
 
-priv fn sleep_until_or_cancel(wait_ns: u64, deadline_ns: u64) needs { std.sys.Clock } fails { PlatformRpcError } {
+priv fn is_rest_shutting_down(shutdown: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    shutdown.with { flag => flag.load(.Acquire) } || std.tasks.scope_cancelled()
+}
+
+priv fn sleep_until_or_cancel(
+    wait_ns: u64,
+    deadline_ns: u64,
+    shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Clock } fails { PlatformRpcError } {
     let target = std.u64.saturating_add(std.sys.Clock.now(), wait_ns)
     if target > deadline_ns {
         fail PlatformRpcError { kind: .Refused, message: "Discord request timed out waiting for rate-limit permit" }
     }
     loop {
-        if std.tasks.scope_cancelled() {
+        if is_rest_shutting_down(shutdown) {
             fail PlatformRpcError { kind: .Refused, message: "Discord request cancelled" }
         }
         let now = std.sys.Clock.now()
@@ -720,7 +757,7 @@ priv fn DiscordRestHub.execute_request(
     let bot_shared = h.bots[bot_idx]
     let attempt: u64 = 0u64
     loop {
-        if std.tasks.scope_cancelled() {
+        if is_rest_shutting_down(h.shutdown) {
             fail PlatformRpcError { kind: .Refused, message: "Discord request cancelled" }
         }
         let now_ns = std.sys.Clock.now()
@@ -742,7 +779,7 @@ priv fn DiscordRestHub.execute_request(
         let (permit, token) = match move step {
             .Granted(p, t) => (move p, t)
             .Wait(wait_ns) => {
-                sleep_until_or_cancel(wait_ns, deadline_ns)?
+                sleep_until_or_cancel(wait_ns, deadline_ns, h.shutdown)?
                 continue
             }
             .Failed(msg) => fail PlatformRpcError { kind: .Refused, message: msg }
@@ -789,7 +826,7 @@ priv fn DiscordRestHub.execute_request(
             match decision {
                 .RetryAfter { wait_ns, next_attempt, .. } => {
                     attempt = next_attempt
-                    sleep_until_or_cancel(wait_ns, deadline_ns)?
+                    sleep_until_or_cancel(wait_ns, deadline_ns, h.shutdown)?
                     continue
                 }
                 .Exhausted => fail PlatformRpcError { kind: .Refused, message: "Discord rate limit retries exhausted" }

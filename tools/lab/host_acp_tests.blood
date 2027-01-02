@@ -594,7 +594,7 @@ test "multi-harness, handoff, session recovery, and dynamic configOptions" {
         let enc_beta = std.json.encode(beta)
         std.sys.write_text(
             cfg.config,
-            "default_harness = \"alpha\"\n\n[harnesses.alpha]\nprogram = $enc_alpha\nmodels = [\"m1\", \"m2\"]\nefforts = [\"low\", \"high\", \"max\"]\ndefault_model = \"m1\"\ndefault_effort = \"low\"\n\n[harnesses.beta]\nprogram = $enc_beta\nacp_version = 1\nmodels = [\"b1\"]\nefforts = [\"low\", \"high\"]\ndefault_model = \"b1\"\ndefault_effort = \"low\"\n\n[presets.fast]\nharness = \"alpha\"\nmodel = \"m1\"\neffort = \"low\"\n",
+            "default_harness = \"alpha\"\n\n[harnesses.alpha]\nprogram = $enc_alpha\nmodels = [\"m1\", \"m2\"]\nefforts = [\"low\", \"high\", \"max\"]\ndefault_model = \"m1\"\ndefault_effort = \"low\"\n\n[harnesses.beta]\nprogram = $enc_beta\nacp_version = 1\nmodels = [\"b1\"]\nefforts = [\"low\", \"high\"]\ndefault_model = \"b1\"\ndefault_effort = \"low\"\n\n[harnesses.gamma]\nprogram = $enc_alpha\n\n[presets.fast]\nharness = \"alpha\"\nmodel = \"m1\"\neffort = \"low\"\n",
         )?
 
         let tid = ""
@@ -606,7 +606,7 @@ test "multi-harness, handoff, session recovery, and dynamic configOptions" {
             let ic = std.json.Cursor.new(info)
             assert(ic.field("default_harness")?.as_str()? == "alpha")
             let h_arr = ic.field("harnesses")?
-            assert(proc_json_count(h_arr)? == 2)
+            assert(proc_json_count(h_arr)? == 3)
             let h0 = h_arr.index(0)?
             let h1 = h_arr.index(1)?
             assert(h0.field("name")?.as_str()? == "alpha" && h0.opt_u64("acp_version")?.is_none())
@@ -660,16 +660,16 @@ test "multi-harness, handoff, session recovery, and dynamic configOptions" {
                 assert(last_l.0 == "alpha")
                 alpha_pid = last_l.1
 
-                // Confirm unpinned alpha auto-negotiated ACP v2 and merged advertised configOptions.
+                // Confirm unpinned alpha auto-negotiated ACP v2 while respecting its explicit config.toml allowlists.
                 let after_start = proc_cli(cfg, ["models", "--json"])?
                 let as_h = std.json.Cursor.new(after_start).field("harnesses")?
                 assert(as_h.index(0)?.field("name")?.as_str()? == "alpha" && as_h.index(0)?.opt_u64("acp_version")? == .Some(2))
                 assert(as_h.index(1)?.field("name")?.as_str()? == "beta" && as_h.index(1)?.opt_u64("acp_version")? == .Some(1))
-                assert(proc_json_strs(as_h.index(0)?.field("efforts")?)?.contains("medium"))
+                assert(proc_json_strs(as_h.index(0)?.field("efforts")?)? == ["low", "high", "max"])
 
                 let disc = proc_cli(cfg, ["models", "--harness", "alpha", "--json"])?
                 let d0 = std.json.Cursor.new(disc).field("harnesses")?.index(0)?
-                assert(proc_json_strs(d0.field("models")?)? == ["m1", "m2", "script-default", "script-fast"])
+                assert(proc_json_strs(d0.field("models")?)? == ["m1", "m2"])
                 assert(d0.field("default_model")?.as_str()? == "m1")
 
                 // Change model mid-turn: active stays m1 while next updates to m2 and keeps effort high.
@@ -754,6 +754,13 @@ test "multi-harness, handoff, session recovery, and dynamic configOptions" {
             let rb_row = proc_cli(cfg, ["thread", "show", rb_tid, "--json"])?
             let rb_next = std.json.Cursor.new(rb_row).field("next_selection")?
             assert(rb_next.field("harness")?.as_str()? == "beta" && rb_next.field("model")?.as_str()? == "b1" && rb_next.opt_str("effort")?.is_none())
+
+            // Unconfigured harness `gamma` dynamically discovers advertised configOptions.
+            let _ = proc_cli(cfg, ["run", "protocol", "--harness", "gamma"])?
+            let g_info = proc_cli(cfg, ["models", "--harness", "gamma", "--json"])?
+            let g0 = std.json.Cursor.new(g_info).field("harnesses")?.index(0)?
+            assert(proc_json_strs(g0.field("models")?)? == ["script-default", "script-fast"])
+            assert(proc_json_strs(g0.field("efforts")?)?.contains("medium"))
             server
         }
         proc_shutdown_server(move s1, cfg, "launches")?

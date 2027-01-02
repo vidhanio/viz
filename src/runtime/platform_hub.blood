@@ -48,7 +48,7 @@ pub fn route_inbound_message(
     op: viz.core.Operation,
     wall_now: viz.core.Timestamp,
 ) -> InboundRouteResult needs { sql.Db, std.sys.Fs } fails { Error } {
-    let .Some((target, paused)) = r.find_thread_for_platform(binding) else {
+    let .Some((target, paused)) = r.find_thread_for_platform(binding)? else {
         return .Unbound
     }
     if paused {

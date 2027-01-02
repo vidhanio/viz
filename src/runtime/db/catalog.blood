@@ -188,13 +188,6 @@ fn check_thread_writable_tx(mut tx: sql.Tx, target: viz.core.Target) needs { sql
     if flags.archived == 1 { fail viz.core.Refusal.Archived }
 }
 
-fn thread_halted_tx(mut tx: sql.Tx, target: viz.core.Target) -> bool needs { sql.Db } fails { sql.Error } {
-    match thread_flags_tx(mut tx, target)? {
-        .Some(f) => f.halted == 1
-        .None => false
-    }
-}
-
 fn subtree_targets_tx(mut tx: sql.Tx, scope: viz.core.Scope) -> Vec<viz.core.Target> needs { sql.Db } fails { sql.Error } {
     match scope {
         .All => {
@@ -401,16 +394,24 @@ priv struct ThreadDirRow {
 }
 
 @derive(sql.Row)
+priv struct AncestorCrewRow {
+    priv id: u64
+    priv parent_id: Option<u64>
+    priv kind: str
+    priv crew_instructions: str
+    priv crew_instructions_rev: u64
+}
+
+@derive(sql.Row)
 priv struct ThreadRuntimeMetaRow {
     priv project_id: Option<u64>
     priv id: u64
+    priv parent_id: Option<u64>
     priv thread_cwd: Option<str>
     priv project_cwd: Option<str>
     priv kind: str
     priv instructions: str
     priv instructions_rev: u64
-    priv parent_crew_instructions: str
-    priv parent_crew_instructions_rev: u64
     priv context_since: u64
     priv archived: u64
     priv harness: Option<str>
@@ -425,11 +426,42 @@ pub struct ThreadRuntimeMeta {
     pub selection: viz.core.AgentSelection
     pub instructions: str
     pub instructions_rev: u64
-    pub parent_crew_instructions: str
-    pub parent_crew_instructions_rev: u64
+    pub crew_captain: Option<viz.core.Thread> = .None
+    pub crew_instructions: str = ""
+    pub crew_instructions_rev: u64 = 0
     pub kind: viz.core.ThreadKind
     pub context_since: viz.core.EntryPos
     pub archived: bool
+}
+
+/// Walks `start_parent_id` ancestors upward to find the nearest owning Captain's
+/// `(captain_id, crew_instructions, crew_instructions_rev)`.
+fn find_nearest_captain_crew_tx(
+    mut tx: sql.Tx,
+    start_parent_id: Option<u64>,
+) -> Option<(viz.core.Thread, str, u64)> needs { sql.Db } fails { sql.Error } {
+    let .Some(first_id) = start_parent_id else { return .None }
+    let .Some(first) = tx.query_opt<AncestorCrewRow>(sql"SELECT id, parent_id, kind, crew_instructions, crew_instructions_rev FROM threads WHERE id=$first_id")? else {
+        return .None
+    }
+    if first.kind == "captain" {
+        return .Some((viz.core.Thread { value: first.id }, first.crew_instructions, first.crew_instructions_rev))
+    }
+    let .Some(second_id) = first.parent_id else { return .None }
+    let visited = Set.new<u64>()
+    let _ = visited.insert(first_id)
+    let cur: Option<u64> = .Some(second_id)
+    while cur is .Some(cid) {
+        if !visited.insert(cid) { break }
+        let .Some(row) = tx.query_opt<AncestorCrewRow>(sql"SELECT id, parent_id, kind, crew_instructions, crew_instructions_rev FROM threads WHERE id=$cid")? else {
+            break
+        }
+        if row.kind == "captain" {
+            return .Some((viz.core.Thread { value: row.id }, row.crew_instructions, row.crew_instructions_rev))
+        }
+        cur = row.parent_id
+    }
+    .None
 }
 
 pub fn Store.thread_directory(s: Store, target: viz.core.Target) -> str needs { sql.Db } fails { sql.Error } {
@@ -444,39 +476,47 @@ pub fn Store.thread_directory(s: Store, target: viz.core.Target) -> str needs { 
     s.cwd.clone()
 }
 
-/// Indexed single-query metadata lookup for `target`, returning `.None` if deleted or mismatched.
+/// Indexed metadata lookup for `target`, walking ancestors to the nearest Captain for Crew Rules.
 pub fn Store.thread_runtime_meta(s: Store, target: viz.core.Target) -> Option<ThreadRuntimeMeta> needs { sql.Db } fails { sql.Error } {
     if !valid_sql_id(target.thread.value) { return .None }
     let tid = target.thread.value
-    let .Some(row) = sql"""
-SELECT t.project_id, t.id, t.cwd AS thread_cwd, p.cwd AS project_cwd,
+    sql.tx(|mut tx: sql.Tx| -> Option<ThreadRuntimeMeta> {
+        let .Some(row) = tx.query_opt<ThreadRuntimeMetaRow>(sql"""
+SELECT t.project_id, t.id, t.parent_id, t.cwd AS thread_cwd, p.cwd AS project_cwd,
        t.kind, t.instructions, t.instructions_rev,
-       COALESCE(par.crew_instructions, '') AS parent_crew_instructions,
-       COALESCE(par.crew_instructions_rev, 0) AS parent_crew_instructions_rev,
        t.context_since, t.archived, t.harness, t.model, t.effort
 FROM threads t
 LEFT JOIN projects p ON p.id = t.project_id
-LEFT JOIN threads par ON par.id = t.parent_id AND par.kind = 'captain'
 WHERE t.id=$tid
-""".query_opt<ThreadRuntimeMetaRow>()? else {
-        return .None
-    }
-    if target_from_cols(row.project_id, row.id) != target { return .None }
-    let cwd = if row.thread_cwd is .Some(dir) { dir } else if row.project_cwd is .Some(pdir) { pdir } else { s.cwd.clone() }
-    let selection = parse_selection_cols(row.harness, row.model, row.effort)?
-    let kind = thread_kind_from_str(row.kind)?
-    .Some(ThreadRuntimeMeta {
-        target,
-        cwd,
-        selection,
-        instructions: row.instructions,
-        instructions_rev: row.instructions_rev,
-        parent_crew_instructions: row.parent_crew_instructions,
-        parent_crew_instructions_rev: row.parent_crew_instructions_rev,
-        kind,
-        context_since: viz.core.EntryPos { value: row.context_since },
-        archived: row.archived == 1,
-    })
+""")? else {
+            return .None
+        }
+        if target_from_cols(row.project_id, row.id) != target { return .None }
+        let cwd = if row.thread_cwd is .Some(dir) { dir } else if row.project_cwd is .Some(pdir) { pdir } else { s.cwd.clone() }
+        let selection = parse_selection_cols(row.harness, row.model, row.effort)?
+        let kind = thread_kind_from_str(row.kind)?
+        let (crew_captain, crew_instructions, crew_instructions_rev): (Option<viz.core.Thread>, str, u64) = if !kind.is_captain() {
+            match find_nearest_captain_crew_tx(mut tx, row.parent_id)? {
+                .Some((cap_id, instr, rev)) => (.Some(cap_id), instr, rev)
+                .None => (.None, "", 0u64)
+            }
+        } else {
+            (.None, "", 0u64)
+        }
+        .Some(ThreadRuntimeMeta {
+            target,
+            cwd,
+            selection,
+            instructions: row.instructions,
+            instructions_rev: row.instructions_rev,
+            crew_captain,
+            crew_instructions,
+            crew_instructions_rev,
+            kind,
+            context_since: viz.core.EntryPos { value: row.context_since },
+            archived: row.archived == 1,
+        })
+    })?
 }
 
 pub fn Store.find_thread_for_platform(
@@ -531,44 +571,42 @@ fn record_direct_worker_chat_notice_tx(
     let .Some(pid) = parent_id else { return }
     let is_cap = tx.scalar_opt<u64>(sql"SELECT 1 FROM threads WHERE id=$pid AND kind='captain' LIMIT 1")?.is_some()
     if !is_cap { return }
-    let body = truncate_utf8_bytes(prompt.trim(), 500u64)
+    let body = prompt.trim().clone()
     let ts = now.value
     let kind_str = viz.core.CaptainNoticeKind.Said.as_str()
     let _ = tx.exec(sql"INSERT INTO captain_notices(captain_thread_id, subject_thread_id, subject_title, kind, body, created_at, told) VALUES($pid, $subject_tid, $subject_title, $kind_str, $body, $ts, 0)")?
 }
 
-/// Loads all untold `captain_notices` for `captain` in ascending ID order and marks them `told = 1`.
-pub fn Store.take_untold_captain_notices(
-    mut s: Store,
+/// Peeks all untold `captain_notices` for `captain` in ascending ID order without marking them told.
+/// Notices are only marked `told = 1` in `Store.advance` once `AcpSession` confirms prompt delivery (`.Started`).
+pub fn Store.peek_untold_captain_notices(
+    s: Store,
     captain: viz.core.Thread,
 ) -> Vec<CaptainNotice> needs { sql.Db } fails { sql.Error } {
     let _ = s.machine
     if !valid_sql_id(captain.value) { return [] }
     let cid = captain.value
-    sql.tx_write(|mut tx: sql.Tx| -> Vec<CaptainNotice> {
-        let rows = tx.query_as<CaptainNoticeRow>(sql"SELECT id, captain_thread_id, subject_thread_id, subject_title, kind, body, created_at FROM captain_notices WHERE captain_thread_id=$cid AND told=0 ORDER BY id ASC")?
-        if rows.is_empty() { return [] }
-        let max_id = rows[rows.len() - 1].id
-        let _ = tx.exec(sql"UPDATE captain_notices SET told=1 WHERE captain_thread_id=$cid AND told=0 AND id<=$max_id")?
-        let out: Vec<CaptainNotice> = Vec.with_capacity(rows.len())
-        for r in rows {
-            let .Ok(kind) = try viz.core.CaptainNoticeKind.parse(r.kind) else { fail .Decode }
-            out.push(CaptainNotice {
-                id: r.id,
-                captain_thread_id: viz.core.Thread { value: r.captain_thread_id },
-                subject_thread_id: viz.core.Thread { value: r.subject_thread_id },
-                subject_title: r.subject_title.clone(),
-                kind,
-                body: r.body.clone(),
-                created_at: viz.core.Timestamp { value: r.created_at },
-            })
-        }
-        out
-    })?
+    let rows = sql"SELECT id, captain_thread_id, subject_thread_id, subject_title, kind, body, created_at FROM captain_notices WHERE captain_thread_id=$cid AND told=0 ORDER BY id ASC".query_as<CaptainNoticeRow>()?
+    let out: Vec<CaptainNotice> = Vec.with_capacity(rows.len())
+    for r in rows {
+        let .Ok(kind) = try viz.core.CaptainNoticeKind.parse(r.kind) else { fail .Decode }
+        out.push(CaptainNotice {
+            id: r.id,
+            captain_thread_id: viz.core.Thread { value: r.captain_thread_id },
+            subject_thread_id: viz.core.Thread { value: r.subject_thread_id },
+            subject_title: r.subject_title.clone(),
+            kind,
+            body: r.body.clone(),
+            created_at: viz.core.Timestamp { value: r.created_at },
+        })
+    }
+    out
 }
 
 /// Enqueues ONE `origin = .System` `MOVED_PROMPT` wakeup for each idle, unpaused, unhalted Captain
-/// whose untold `taken` notices have settled for at least 1 second (`CAPTAIN_MOVE_SETTLE_NS`).
+/// whose untold, un-dispatched `taken` notices have settled for at least 1 second (`CAPTAIN_MOVE_SETTLE_NS`).
+/// Marks `wake_dispatched = 1` on those notices so unavailable harnesses never spin, while keeping
+/// `told = 0` until `.Started` confirms prompt injection.
 pub fn Store.tick_captain_moves(
     mut s: Store,
     now: viz.core.Timestamp,
@@ -584,6 +622,7 @@ SELECT c.project_id, cn.captain_thread_id
 FROM captain_notices cn
 JOIN threads c ON c.id = cn.captain_thread_id
 WHERE cn.told = 0
+  AND cn.wake_dispatched = 0
   AND cn.kind = 'taken'
   AND c.kind = 'captain'
   AND c.archived = 0
@@ -598,10 +637,13 @@ LIMIT 1
 """)? else {
                 return .None
             }
-            let target = target_from_cols(row.project_id, row.captain_thread_id)
-            let rev = viz.core.Revision { value: bump_head_tx(mut tx, token)?.revision }
-            let deltas = dispatch_synthetic_tx(mut tx, target, MOVED_PROMPT, rev, now, .System)?
+            let cid = row.captain_thread_id
+            let target = target_from_cols(row.project_id, cid)
+            let next_rev = viz.core.Revision { value: tx.scalar<u64>(sql"SELECT revision + 1 FROM head WHERE singleton=1 AND instance=$token")? }
+            let deltas = dispatch_synthetic_tx(mut tx, target, MOVED_PROMPT, next_rev, now, .System)?
             if deltas.is_empty() { return .None }
+            let _ = bump_head_tx(mut tx, token)?
+            let _ = tx.exec(sql"UPDATE captain_notices SET wake_dispatched=1 WHERE captain_thread_id=$cid AND told=0 AND wake_dispatched=0 AND kind='taken'")?
             .Some((target, deltas))
         })?
         let .Some((target, deltas)) = next_res else { break }
@@ -688,8 +730,14 @@ priv fn tx_start_thread(
     check_name(resolved_title)?
     if parent is .Some(parent_thread) {
         if parent_thread.value == 0 { fail viz.core.Refusal.Invalid }
-        let dest = viz.core.Target { project, thread: parent_thread }
-        if resolve_thread_tx(mut tx, parent_thread)? != .Some(dest) { fail viz.core.Refusal.Invalid }
+        let .Some((parent_target, pflags)) = resolve_thread_flags_tx(mut tx, parent_thread)? else {
+            fail viz.core.Refusal.Invalid
+        }
+        let same_project = parent_target.project == project
+        let active_captain = thread_kind_from_str(pflags.kind)?.is_captain() && pflags.archived == 0
+        if !same_project && !active_captain {
+            fail viz.core.Refusal.Invalid
+        }
     }
     let resolved_cwd: Option<str> = match cwd {
         .Some(dir) => {
@@ -890,6 +938,19 @@ priv fn tx_delete(
     }
     check_not_busy_tx(mut tx, scope)?
     if seen != current_rev { fail viz.core.Refusal.Invalid }
+    if target is .Project(pid) {
+        let pv = pid.value
+        let ext_children = tx.scalar<u64>(sql"""
+SELECT COUNT(*)
+FROM threads child
+JOIN threads par ON par.id = child.parent_id
+WHERE par.project_id = $pv
+  AND (child.project_id IS NULL OR child.project_id <> $pv)
+""")?
+        if ext_children > 0 {
+            fail viz.core.Refusal.HasChildren
+        }
+    }
     if target is .Thread(tid) {
         let tv = tid.value
         if tx.scalar_opt<u64>(sql"SELECT 1 FROM projects WHERE captain_thread_id=$tv LIMIT 1")?.is_some() {
@@ -1020,7 +1081,7 @@ priv fn tx_settle_thread(
     let tid = target.thread.value
     let ts = now.value
     let n = if settled {
-        tx.exec(sql"UPDATE threads SET settled_at=$ts WHERE id=$tid")?
+        tx.exec(sql"UPDATE threads SET settled_at=CASE WHEN last_news_at > $ts THEN last_news_at ELSE $ts END WHERE id=$tid")?
     } else {
         tx.exec(sql"UPDATE threads SET settled_at=NULL, last_news_at=CASE WHEN last_news_at < $ts THEN $ts ELSE last_news_at END WHERE id=$tid")?
     }
@@ -1070,8 +1131,13 @@ priv fn tx_reparent_thread(
         if flags.parent_id is .Some(old_pid) {
             let old_is_cap = tx.scalar_opt<u64>(sql"SELECT 1 FROM threads WHERE id=$old_pid AND kind='captain' LIMIT 1")?.is_some()
             if old_is_cap {
-                let kind_str = viz.core.CaptainNoticeKind.GivenBack.as_str()
-                let _ = tx.exec(sql"INSERT INTO captain_notices(captain_thread_id, subject_thread_id, subject_title, kind, body, created_at, told) VALUES($old_pid, $tid, $subject_title, $kind_str, '', $ts, 0)")?
+                // Cancel an unmatched pending 'taken' notice if the thread is returned before the
+                // old Captain was ever woken or told about taking it.
+                let cancelled = tx.exec(sql"DELETE FROM captain_notices WHERE captain_thread_id=$old_pid AND subject_thread_id=$tid AND kind='taken' AND told=0 AND wake_dispatched=0")?
+                if cancelled == 0 {
+                    let kind_str = viz.core.CaptainNoticeKind.GivenBack.as_str()
+                    let _ = tx.exec(sql"INSERT INTO captain_notices(captain_thread_id, subject_thread_id, subject_title, kind, body, created_at, told) VALUES($old_pid, $tid, $subject_title, $kind_str, '', $ts, 0)")?
+                }
             }
         }
         if new_pid_opt is .Some(new_pid) {
@@ -1079,8 +1145,28 @@ priv fn tx_reparent_thread(
             let _ = tx.exec(sql"INSERT INTO captain_notices(captain_thread_id, subject_thread_id, subject_title, kind, body, created_at, told) VALUES($new_pid, $tid, $subject_title, $kind_str, '', $ts, 0)")?
         }
     }
+    let deltas: Vec<viz.core.Delta> = []
     let .Some(conv) = load_thread_tx(mut tx, tid, ephemeral)? else { fail sql.Error.Decode }
-    TxMutation { deltas: [.ThreadUpsert { revision, thread: conv }] }
+    deltas.push(.ThreadUpsert { revision, thread: conv })
+    if new_pid_opt is .Some(new_pid) {
+        let moved_targets = subtree_targets_tx(mut tx, .Thread(thread))?
+        let moved_tids: Vec<u64> = [t.thread.value for t in moved_targets]
+        let has_pending_q = false
+        for_each_id_chunk(moved_tids.view_of()) { chunk =>
+            if !has_pending_q {
+                let in_tids = sql.list(chunk)
+                if tx.scalar_opt<u64>(sql"SELECT 1 FROM questions WHERE status='pending' AND thread_id IN $in_tids LIMIT 1")?.is_some() {
+                    has_pending_q = true
+                }
+            }
+        }
+        if has_pending_q {
+            for d in unsettle_captain_ancestors_tx(mut tx, new_pid, revision, now, ephemeral)? {
+                deltas.push(d.clone())
+            }
+        }
+    }
+    TxMutation { deltas }
 }
 
 priv fn tx_captain_message(
@@ -1090,7 +1176,6 @@ priv fn tx_captain_message(
     message: str,
     platform: Option<viz.core.PlatformRef>,
     question: Option<viz.core.CaptainAskSpec>,
-    seen_unread: Set<viz.core.QueueId>,
     revision: viz.core.Revision,
     now: viz.core.Timestamp,
     ephemeral: view EphemeralActivity,
@@ -1107,32 +1192,25 @@ priv fn tx_captain_message(
     }
 
     let tid = target.thread.value
-    // T3 unread-user interlock: refuse AT MOST ONCE per unread `origin='user'` queued message.
-    let unread_rows = tx.query_as<UnreadUserQueueRow>(sql"SELECT id, prompt FROM queue WHERE thread_id=$tid AND origin='user' AND state IN ('waiting','steering') ORDER BY position ASC, id ASC")?
-    let post_commit: PostCommit = .Noop
-    if unread_rows.is_empty() {
-        post_commit = .ClearUnreadSeen(thread)
-    } else {
-        let fresh_ids: Vec<viz.core.QueueId> = []
-        let fresh_texts: Vec<str> = []
+    // T3 unread-user interlock (SQLite-backed): refuse AT MOST ONCE per unread `origin='user'` queued message.
+    let unread_rows = tx.query_as<UnreadUserQueueRow>(sql"SELECT id, prompt FROM queue WHERE thread_id=$tid AND origin='user' AND state IN ('waiting','steering') AND captain_seen=0 ORDER BY position ASC, id ASC")?
+    if !unread_rows.is_empty() {
+        let fresh_texts: Vec<str> = Vec.with_capacity(unread_rows.len())
+        let max_seen_id: u64 = 0u64
         for r in unread_rows {
-            let qid = viz.core.QueueId { value: r.id }
-            if !seen_unread.contains(qid) {
-                fresh_ids.push(qid)
-                fresh_texts.push(r.prompt.clone())
-            }
+            fresh_texts.push(r.prompt.clone())
+            if r.id > max_seen_id { max_seen_id = r.id }
         }
-        if !fresh_ids.is_empty() {
-            let joined = std.text.join(fresh_texts, "\n\n")
-            let notice = "Not sent. The user wrote while you were working:\n\n$joined\n\nAccount for this message, then call message_user again."
-            return TxMutation {
-                refused_unread: .Some((.Busy, notice)),
-                post_commit: .MarkUnreadSeen { thread, ids: fresh_ids },
-            }
+        let _ = tx.exec(sql"UPDATE queue SET captain_seen=1 WHERE thread_id=$tid AND origin='user' AND state IN ('waiting','steering') AND captain_seen=0 AND id<=$max_seen_id")?
+        let joined = std.text.join(fresh_texts, "\n\n")
+        let notice = "Not sent. The user wrote while you were working:\n\n$joined\n\nAccount for this message, then call message_user again."
+        return TxMutation {
+            refused_unread: .Some((.Busy, notice)),
         }
     }
 
-    index_captain_message(mut tx, op, target, revision, message, platform)?
+    let active_turn_rev = tx.scalar_opt<u64>(sql"SELECT revision FROM turns WHERE thread_id=$tid AND pending=1 ORDER BY revision DESC LIMIT 1")? ?? revision.value
+    index_captain_message(mut tx, op, target, viz.core.Revision { value: active_turn_rev }, message, platform)?
     let deltas: Vec<viz.core.Delta> = []
     let quiet_cleared = tx.exec(sql"UPDATE turns SET quiet=0 WHERE thread_id=$tid AND pending=1 AND quiet=1")?
     if quiet_cleared > 0 {
@@ -1141,10 +1219,6 @@ priv fn tx_captain_message(
         }
     }
     let ts = now.value
-    let _ = tx.exec(sql"UPDATE threads SET last_news_at=$ts, settled_at=NULL WHERE id=$tid")?
-    if load_thread_tx(mut tx, tid, ephemeral)? is .Some(conv) {
-        deltas.push(.ThreadUpsert { revision, thread: conv })
-    }
     if question is .Some(spec) {
         let max_id = std.i64.MAX.to_u64()
         let .Some(next_q) = tx.scalar_opt<u64>(sql"UPDATE head SET next_question=next_question+1 WHERE singleton=1 AND next_question<$max_id RETURNING next_question - 1")? else {
@@ -1156,9 +1230,20 @@ priv fn tx_captain_message(
             let ch = spec.choices[i]
             let _ = tx.exec(sql"INSERT INTO question_choices(question_id, position, choice_id, label) VALUES($next_q, $i, $ch, $ch)")?
         }
+        for d in unsettle_captain_ancestors_tx(mut tx, tid, revision, now, ephemeral)? {
+            deltas.push(d.clone())
+        }
         deltas.push(.Questions { revision, questions: load_pending_questions_tx(mut tx)? })
+        for w in apply_child_events_tx(mut tx, [(target, revision, .Question, "Thread ${target.thread.value} asked question #$next_q", now)])? {
+            deltas.push(.WatchUpsert { revision, watch: w.clone() })
+        }
+    } else {
+        let _ = tx.exec(sql"UPDATE threads SET last_news_at=$ts, settled_at=NULL WHERE id=$tid")?
+        if load_thread_tx(mut tx, tid, ephemeral)? is .Some(conv) {
+            deltas.push(.ThreadUpsert { revision, thread: conv })
+        }
     }
-    TxMutation { deltas, post_commit }
+    TxMutation { deltas }
 }
 
 priv fn tx_set_paused(
@@ -1193,13 +1278,15 @@ priv fn tx_wipe(
     let proposed = if max_entry == 0u64 { 0u64 } else { max_entry + 1u64 }
     let context_since = std.num.max(proposed, flags.context_since)
     let wipe_gen = flags.wipe_gen + 1u64
-    let n = tx.exec(sql"UPDATE threads SET wipe_gen=$wipe_gen, context_since=$context_since WHERE id=$tid")?
+    let n = tx.exec(sql"UPDATE threads SET wipe_gen=$wipe_gen, context_since=$context_since, status_text='' WHERE id=$tid")?
     if n != 1 { fail sql.Error.Decode }
     let _ = tx.exec(sql"DELETE FROM sessions WHERE thread_id=$tid")?
+    let _ = tx.exec(sql"DELETE FROM captain_notices WHERE captain_thread_id=$tid")?
+    let _ = tx.exec(sql"DELETE FROM pending_wakeups WHERE subscriber_thread=$tid")?
+    let _ = tx.exec(sql"UPDATE queue SET captain_seen=0 WHERE thread_id=$tid")?
     let .Some(conv) = load_thread_tx(mut tx, tid, ephemeral)? else { fail sql.Error.Decode }
     TxMutation {
         deltas: [.ThreadUpsert { revision, thread: conv }],
         side_effect: SubmitSideEffect { wiped_target: .Some(target) },
-        post_commit: .ClearUnreadSeen(thread),
     }
 }

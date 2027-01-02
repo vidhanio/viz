@@ -8,8 +8,8 @@ Package {
         Dep { name: "verify", source: .Blood }
     ]
     batches: [
-        Batch { name: "model", include: ["src/core/model/*.blood"], exclude: ["src/core/*_tests.blood"] }
-        Batch { name: "client", include: ["src/core/client/*.blood"], exclude: ["src/core/*_tests.blood"] }
-        Batch { name: "tests", marks: [.Test, .Leaf], include: ["src/core/*_tests.blood"] }
+        Batch { name: "model", include: ["src/core/model/*.blood"], exclude: ["src/core/model/*_tests.blood"] }
+        Batch { name: "client", include: ["src/core/client/*.blood"], exclude: ["src/core/client/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["src/core/model/*_tests.blood", "src/core/client/*_tests.blood"] }
     ]
 }

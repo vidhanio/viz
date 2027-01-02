@@ -19,13 +19,6 @@ priv struct QueueIdRow {
     priv id: u64
 }
 
-@derive(sql.Row)
-priv struct QueueHeadRow {
-    priv id: u64
-    priv state: str
-    priv position: i64
-}
-
 @derive(Copy, sql.Row)
 priv struct ReadyQueueRow {
     priv project_id: Option<u64>
@@ -171,23 +164,32 @@ priv fn move_queue_item_to_front_tx(
 ) needs { sql.Db } fails { sql.Error } {
     let mode_str = mode.as_str()
     let state_str = state.as_str()
-    let first = tx.query_opt<QueueHeadRow>(sql"SELECT id, state, position FROM queue WHERE thread_id=$tid AND id<>$qid ORDER BY position ASC, id ASC LIMIT 1")?
-    let new_pos: i64 = match first {
-        .None => 0i64
-        .Some(f) if before_steering || f.state != "steering" => f.position - 1i64
-        .Some(f) => {
-            let next_non_steer = tx.scalar_opt<i64>(sql"SELECT position FROM queue WHERE thread_id=$tid AND id<>$qid AND state<>'steering' ORDER BY position ASC, id ASC LIMIT 1")?
-            match next_non_steer {
-                .None => tx.scalar<i64>(sql"SELECT COALESCE(MAX(position) + 1, 0) FROM queue WHERE thread_id=$tid AND id<>$qid")?
-                .Some(np) => {
-                    let prefix = tx.query_as<QueueIdRow>(sql"SELECT id FROM queue WHERE state='steering' AND thread_id=$tid AND id<>$qid AND position<$np ORDER BY position ASC, id ASC")?
-                    let base = f.position - prefix.len().to_i64() - 1i64
-                    for i in 0..prefix.len() {
-                        let sid = prefix[i].id
-                        let spos = base + i.to_i64()
-                        let _ = tx.exec(sql"UPDATE queue SET position=$spos WHERE id=$sid")?
+    let new_pos: i64 = if before_steering {
+        match tx.scalar_opt<i64>(sql"SELECT MIN(position) FROM queue WHERE thread_id=$tid AND id<>$qid")? {
+            .Some(min_p) => min_p - 1i64
+            .None => 0i64
+        }
+    } else {
+        match tx.scalar_opt<i64>(sql"SELECT MAX(position) FROM queue WHERE thread_id=$tid AND id<>$qid AND state='steering'")? {
+            .None => match tx.scalar_opt<i64>(sql"SELECT MIN(position) FROM queue WHERE thread_id=$tid AND id<>$qid")? {
+                .Some(min_p) => min_p - 1i64
+                .None => 0i64
+            }
+            .Some(max_steer) => match tx.scalar_opt<i64>(sql"SELECT MIN(position) FROM queue WHERE thread_id=$tid AND id<>$qid AND state<>'steering'")? {
+                .None => max_steer + 1i64
+                .Some(first_non_steer) => {
+                    if max_steer + 1i64 < first_non_steer {
+                        max_steer + 1i64
+                    } else {
+                        let steer_ids = tx.query_as<QueueIdRow>(sql"SELECT id FROM queue WHERE state='steering' AND thread_id=$tid AND id<>$qid ORDER BY position ASC, id ASC")?
+                        let base = first_non_steer - steer_ids.len().to_i64() - 1i64
+                        for i in 0..steer_ids.len() {
+                            let sid = steer_ids[i].id
+                            let spos = base + i.to_i64()
+                            let _ = tx.exec(sql"UPDATE queue SET position=$spos WHERE id=$sid")?
+                        }
+                        first_non_steer - 1i64
                     }
-                    f.position - 1i64
                 }
             }
         }
@@ -499,9 +501,14 @@ priv fn tx_edit_queue(
     if otid != target.thread.value { fail viz.core.Refusal.Invalid }
     let .Some(item) = load_queue_item_tx(mut tx, target, id)? else { fail viz.core.Refusal.NotRunning }
     if !item.state.is_editable() { fail viz.core.Refusal.NotRunning }
+    let prompt_changed = item.prompt != prompt
     item.prompt = prompt.clone()
     item.attachments = attachments.clone()
-    let _ = tx.exec(sql"UPDATE queue SET prompt=$prompt WHERE id=$qv")?
+    if prompt_changed {
+        let _ = tx.exec(sql"UPDATE queue SET prompt=$prompt, captain_seen=0 WHERE id=$qv")?
+    } else {
+        let _ = tx.exec(sql"UPDATE queue SET prompt=$prompt WHERE id=$qv")?
+    }
     let _ = tx.exec(sql"DELETE FROM queue_attachments WHERE queue_id=$qv")?
     insert_attachments(mut tx, .Queue(qv), attachments.view_of())?
     TxMutation {
@@ -777,11 +784,9 @@ priv fn tx_stop_tree(
     let sorted_subtree = subtree_list.clone()
     sorted_subtree.sort()
     let subtree = Set.new<viz.core.Target>()
-    let target_by_id = Map.new<u64, viz.core.Target>()
     let subtree_ids: Vec<u64> = Vec.with_capacity(sorted_subtree.len())
     for t in sorted_subtree {
         let _ = subtree.insert(t)
-        target_by_id.insert(t.thread.value, t)
         subtree_ids.push(t.thread.value)
     }
 
@@ -791,11 +796,8 @@ priv fn tx_stop_tree(
     let stopping_turns: Vec<viz.core.Operation> = []
     let cancelled_turns: Vec<(viz.core.Operation, viz.core.Target)> = []
 
-    let off: u64 = 0
-    while off < subtree_ids.len() {
-        let end = std.num.min(off + SQL_IN_CHUNK, subtree_ids.len())
-        let chunk = subtree_ids.slice(off, end)
-        let in_ids = sql.list(chunk.view_of())
+    for_each_id_chunk(subtree_ids.view_of()) { chunk =>
+        let in_ids = sql.list(chunk)
         for r in (tx.query_as<ThreadIdRow>(sql"SELECT id FROM threads WHERE id IN $in_ids AND halted=0")?) {
             let _ = unhalted_ids.insert(r.id)
         }
@@ -824,7 +826,6 @@ priv fn tx_stop_tree(
         for r in (tx.query_as<ThreadIdRow>(sql"SELECT DISTINCT thread_id AS id FROM queue WHERE state='halted' AND thread_id IN $in_ids")?) {
             let _ = halted_tids.insert(r.id)
         }
-        off = end
     }
 
     let halted_targets: Vec<viz.core.Target> = []
@@ -844,7 +845,6 @@ priv fn tx_stop_tree(
             if q_changed { updated_queues.push((target, move tq)) }
         }
     }
-    let _ = target_by_id
     let halted_groups = collect_halted_groups(halted_all.view_of(), subtree)
     apply_stop_tx(mut tx, stopping_turns.view_of(), cancelled_turns.view_of(), halted_targets.view_of(), move updated_queues, halted_groups, revision, now, ephemeral)?
 }
@@ -878,6 +878,7 @@ FROM queue q
 JOIN threads t ON t.id = q.thread_id
 WHERE q.state = 'waiting'
   AND t.archived = 0
+  AND t.paused = 0
   AND t.halted = 0
   AND NOT EXISTS (SELECT 1 FROM turns tu WHERE tu.pending = 1 AND tu.thread_id = q.thread_id)
   AND NOT EXISTS (SELECT 1 FROM queue qs WHERE qs.state = 'steering' AND qs.thread_id = q.thread_id)
@@ -904,7 +905,7 @@ pub fn Store.dispatch_queued(
     let token = "${s.instance.value}"
     let deltas_opt = sql.tx_write(|mut tx: sql.Tx| -> Option<Vec<viz.core.Delta>> {
         let .Some(flags) = thread_flags_tx(mut tx, target)? else { return .None }
-        if flags.archived == 1 || flags.halted == 1 { return .None }
+        if flags.archived == 1 || flags.paused == 1 || flags.halted == 1 { return .None }
         let tid = target.thread.value
         if active_turn_status_tx(mut tx, tid)?.is_some()
             || has_queue_state_tx(mut tx, tid, "steering")?
@@ -949,7 +950,7 @@ pub fn Store.resolve_steering(
     if !valid_sql_id(target.thread.value) || !valid_sql_id(id.value) { fail NotFound {} }
     let token = "${s.instance.value}"
     let deltas_opt = sql.tx_write(|mut tx: sql.Tx| -> Option<Vec<viz.core.Delta>> {
-        if resolve_thread_tx(mut tx, target.thread)? != .Some(target) { return .None }
+        let .Some(flags) = thread_flags_tx(mut tx, target)? else { return .None }
         let .Some(item) = load_queue_item_tx(mut tx, target, id)? else { return .None }
         if item.state != .Steering { return .None }
         let tid = target.thread.value
@@ -962,12 +963,20 @@ pub fn Store.resolve_steering(
         } else {
             .None
         }
-        let halted = thread_halted_tx(mut tx, target)?
+        let halted = flags.halted == 1
+        let is_captain = flags.kind == "captain"
         let rev = viz.core.Revision { value: bump_head_tx(mut tx, token)?.revision }
+        let updated_turn_delta: Option<viz.core.Delta> = .None
         let (resolved_note, queue_delta): (str, viz.core.Delta) = match outcome {
             .Confirmed => {
                 let .Some(turn_rev_u64) = confirm_turn_rev else { return .None }
                 index_confirmed_steering(mut tx, item, viz.core.Revision { value: turn_rev_u64 })?
+                if item.origin == .User && is_captain {
+                    let _ = tx.exec(sql"UPDATE turns SET origin='user', quiet=1 WHERE revision=$turn_rev_u64")?
+                    if load_active_turn_tx(mut tx, target)? is .Some(active_turn) {
+                        updated_turn_delta = .Some(.TurnUpsert { revision: rev, turn: active_turn })
+                    }
+                }
                 let _ = tx.exec(sql"DELETE FROM queue WHERE id=$qv")?
                 ("", .QueueRemoved { revision: rev, target, id })
             }
@@ -988,10 +997,14 @@ pub fn Store.resolve_steering(
             }
         }
         let effective_outcome: viz.core.SteeringOutcome = if outcome == .Missed && halted { .Halted } else { outcome }
-        .Some([
+        let out_deltas: Vec<viz.core.Delta> = [
             .SteeringResolved { revision: rev, target, id, outcome: effective_outcome, note: resolved_note },
             queue_delta,
-        ])
+        ]
+        if updated_turn_delta is .Some(td) {
+            out_deltas.push(move td)
+        }
+        .Some(out_deltas)
     })?
     let .Some(deltas) = deltas_opt else { fail NotFound {} }
     let _ = s.events.push_all(move deltas)

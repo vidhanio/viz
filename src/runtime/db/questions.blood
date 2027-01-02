@@ -79,11 +79,8 @@ pub fn Store.subtree_questions(s: Store, target: viz.core.Target) -> Vec<viz.cor
         for t in targets { tids.push(t.thread.value) }
         let rows: Vec<QuestionRow> = []
         let choices_by_q = Map.new<u64, Vec<viz.core.PermissionChoice>>()
-        let off: u64 = 0u64
-        while off < tids.len() {
-            let end = std.num.min(off + SQL_IN_CHUNK, tids.len())
-            let chunk = tids.slice(off, end)
-            let in_tids = sql.list(chunk.view_of())
+        for_each_id_chunk(tids.view_of()) { chunk =>
+            let in_tids = sql.list(chunk)
             let queried = tx.query_as<QuestionRow>(sql"SELECT q.id, t.project_id, q.thread_id, q.kind, q.prompt, q.detail, q.blocking, q.created_at FROM questions q JOIN threads t ON t.id = q.thread_id WHERE q.status = 'pending' AND q.thread_id IN $in_tids ORDER BY q.id ASC")?
             for r in queried {
                 rows.push(r.clone())
@@ -93,7 +90,6 @@ pub fn Store.subtree_questions(s: Store, target: viz.core.Target) -> Vec<viz.cor
                 list.push(viz.core.PermissionChoice { id: c.choice_id.clone(), label: c.label.clone() })
                 choices_by_q.insert(c.question_id, move list)
             }
-            off = end
         }
         rows.sort_by { a, b =>
             if a.id < b.id { .Less } else if a.id > b.id { .Greater } else { .Equal }
@@ -108,8 +104,10 @@ priv fn tx_answer_question(
     qid: viz.core.QuestionId,
     value: viz.core.AnswerValue,
     revision: viz.core.Revision,
+    now: viz.core.Timestamp,
+    ephemeral: view EphemeralActivity,
 ) -> TxMutation needs { sql.Db } fails { sql.Error, viz.core.Refusal } {
-    let .Some(target) = resolve_thread_tx(mut tx, thread)? else { fail viz.core.Refusal.UnknownThread }
+    let .Some((target, flags)) = resolve_thread_flags_tx(mut tx, thread)? else { fail viz.core.Refusal.UnknownThread }
     let next_q = tx.scalar<u64>(sql"SELECT next_question FROM head WHERE singleton=1")?
     if !valid_sql_id(qid.value) || qid.value >= next_q { fail viz.core.Refusal.Invalid }
     let pending = load_pending_questions_tx(mut tx)?
@@ -163,13 +161,49 @@ priv fn tx_answer_question(
     let changed = tx.exec(sql"UPDATE questions SET status=$st WHERE id=$id_val AND status='pending'")?
     if changed != 1 { fail sql.Error.Decode }
     let remaining = pending.filter { item => item.id != qid }
+    let deltas: Vec<viz.core.Delta> = [.Questions { revision, questions: remaining }]
+
+    if q.kind is .CaptainAsk { text, .. } && flags.archived == 0 {
+        let decision_text = match value {
+            .AllowOption(chosen) => "[Answer to question #${qid.value}] Question: $text\nDecision: $chosen"
+            _ => "[Answer to question #${qid.value}] Question: $text\nDecision: declined"
+        }
+        let op = viz.core.Operation {
+            session: viz.core.SessionId { value: 0 },
+            sequence: revision.value,
+        }
+        let sub = TurnSubmission {
+            target,
+            op,
+            prompt: decision_text,
+            attachments: [],
+            origin: .User,
+            revision,
+            now,
+        }
+        let tid = target.thread.value
+        let delivery = if flags.paused == 0
+            && active_turn_status_tx(mut tx, tid)?.is_none()
+            && !has_queue_state_tx(mut tx, tid, "waiting")?
+            && !has_queue_state_tx(mut tx, tid, "steering")?
+            && !has_pending_question_tx(mut tx, target)?
+        {
+            start_turn_tx(mut tx, sub, flags, ephemeral, .None, move deltas)?
+        } else {
+            enqueue_tx(mut tx, sub, .Queue, .Waiting, "", move deltas)?
+        }
+        return TxMutation {
+            deltas: delivery.deltas,
+        }
+    }
+
     let answered_effect: Option<(viz.core.Target, viz.core.QuestionId, viz.core.AnswerValue)> = if q.blocking {
         .Some((target, qid, value.clone()))
     } else {
         .None
     }
     TxMutation {
-        deltas: [.Questions { revision, questions: remaining }],
+        deltas,
         side_effect: SubmitSideEffect { answered: answered_effect },
     }
 }

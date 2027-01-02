@@ -78,15 +78,11 @@ priv fn load_turn_attachments_tx(mut tx: sql.Tx, revisions: [u64]) -> Map<u64, V
     let turns = Map.new<u64, Vec<viz.core.AttachmentSlot>>()
     if revisions.is_empty() { return turns }
     if tx.scalar_opt<u64>(sql"SELECT 1 FROM turn_attachments LIMIT 1")?.is_none() { return turns }
-    let off: u64 = 0
-    while off < revisions.len {
-        let end = std.num.min(off + SQL_IN_CHUNK, revisions.len)
-        let chunk = revisions[off..end]
+    for_each_id_chunk(revisions) { chunk =>
         let in_revs = sql.list(chunk)
         for row in (tx.query_as<OwnerAttachmentRow>(sql"SELECT r.turn_revision AS owner_id, r.position, r.digest, b.size, r.mime, r.filename FROM turn_attachments r JOIN blobs b ON r.digest = b.digest WHERE r.turn_revision IN $in_revs ORDER BY r.turn_revision ASC, r.ord ASC")?) {
             push_owner_attachment(mut turns, row)?
         }
-        off = end
     }
     turns
 }
@@ -95,6 +91,7 @@ priv fn load_turn_attachments_tx(mut tx: sql.Tx, revisions: [u64]) -> Map<u64, V
 priv struct ReadyTurnDispatchRow {
     priv project_id: Option<u64>
     priv thread_id: u64
+    priv parent_id: Option<u64>
     priv session: str
     priv sequence: str
     priv revision: u64
@@ -105,14 +102,12 @@ priv struct ReadyTurnDispatchRow {
     priv kind: str
     priv instructions: str
     priv instructions_rev: u64
-    priv parent_crew_instructions: str
-    priv parent_crew_instructions_rev: u64
     priv harness: Option<str>
     priv model: Option<str>
     priv effort: Option<str>
 }
 
-/// Ready-to-dispatch unattempted turn loaded via a single indexed SQL query without `Store.snapshot()`.
+/// Ready-to-dispatch unattempted turn loaded via an indexed SQL transaction without `Store.snapshot()`.
 pub struct ReadyTurnDispatch {
     pub target: viz.core.Target
     pub id: viz.core.Operation
@@ -124,8 +119,9 @@ pub struct ReadyTurnDispatch {
     pub kind: viz.core.ThreadKind
     pub instructions: str
     pub instructions_rev: u64
-    pub parent_crew_instructions: str
-    pub parent_crew_instructions_rev: u64
+    pub crew_captain: Option<viz.core.Thread> = .None
+    pub crew_instructions: str = ""
+    pub crew_instructions_rev: u64 = 0
 }
 
 fn load_active_turn_tx(mut tx: sql.Tx, target: viz.core.Target) -> Option<viz.core.Turn> needs { sql.Db } fails { sql.Error } {
@@ -228,44 +224,53 @@ pub fn Store.active_turn_status(s: Store, op: viz.core.Operation) -> Option<viz.
     .Some(status_from_str(raw)?)
 }
 
-/// Returns all pending unattempted turns with their thread metadata via one indexed SQL query.
+/// Returns all pending unattempted turns with their thread metadata (walking ancestors to the nearest Captain for Crew Rules).
 pub fn Store.ready_unattempted_turns(s: Store) -> Vec<ReadyTurnDispatch> needs { sql.Db } fails { sql.Error } {
-    let rows = sql"""
-SELECT t.project_id, tu.thread_id, tu.session, tu.sequence, tu.revision, tu.origin,
+    sql.tx(|mut tx: sql.Tx| -> Vec<ReadyTurnDispatch> {
+        let rows = tx.query_as<ReadyTurnDispatchRow>(sql"""
+SELECT t.project_id, tu.thread_id, t.parent_id, tu.session, tu.sequence, tu.revision, tu.origin,
        t.context_since, t.cwd AS thread_cwd, p.cwd AS project_cwd,
        t.kind, t.instructions, t.instructions_rev,
-       COALESCE(par.crew_instructions, '') AS parent_crew_instructions,
-       COALESCE(par.crew_instructions_rev, 0) AS parent_crew_instructions_rev,
        t.harness, t.model, t.effort
 FROM turns tu
 JOIN threads t ON t.id = tu.thread_id
 LEFT JOIN projects p ON p.id = t.project_id
-LEFT JOIN threads par ON par.id = t.parent_id AND par.kind = 'captain'
 WHERE tu.pending = 1 AND tu.attempted = 0
 ORDER BY tu.revision ASC
-""".query_as<ReadyTurnDispatchRow>()?
-    let out: Vec<ReadyTurnDispatch> = Vec.with_capacity(rows.len())
-    for row in rows {
-        let cwd = if row.thread_cwd is .Some(dir) { dir.clone() } else if row.project_cwd is .Some(pdir) { pdir.clone() } else { s.cwd.clone() }
-        out.push(ReadyTurnDispatch {
-            target: target_from_cols(row.project_id, row.thread_id),
-            id: viz.core.Operation {
-                session: viz.core.SessionId { value: unsigned(row.session)? },
-                sequence: unsigned(row.sequence)?,
-            },
-            revision: viz.core.Revision { value: row.revision },
-            origin: turn_origin_from_str(row.origin)?,
-            context_since: viz.core.EntryPos { value: row.context_since },
-            cwd,
-            selection: parse_selection_cols(row.harness, row.model, row.effort)?,
-            kind: thread_kind_from_str(row.kind)?,
-            instructions: row.instructions.clone(),
-            instructions_rev: row.instructions_rev,
-            parent_crew_instructions: row.parent_crew_instructions.clone(),
-            parent_crew_instructions_rev: row.parent_crew_instructions_rev,
-        })
-    }
-    out
+""")?
+        let out: Vec<ReadyTurnDispatch> = Vec.with_capacity(rows.len())
+        for row in rows {
+            let cwd = if row.thread_cwd is .Some(dir) { dir.clone() } else if row.project_cwd is .Some(pdir) { pdir.clone() } else { s.cwd.clone() }
+            let kind = thread_kind_from_str(row.kind)?
+            let (crew_captain, crew_instructions, crew_instructions_rev): (Option<viz.core.Thread>, str, u64) = if !kind.is_captain() {
+                match find_nearest_captain_crew_tx(mut tx, row.parent_id)? {
+                    .Some((cap_id, instr, rev)) => (.Some(cap_id), instr, rev)
+                    .None => (.None, "", 0u64)
+                }
+            } else {
+                (.None, "", 0u64)
+            }
+            out.push(ReadyTurnDispatch {
+                target: target_from_cols(row.project_id, row.thread_id),
+                id: viz.core.Operation {
+                    session: viz.core.SessionId { value: unsigned(row.session)? },
+                    sequence: unsigned(row.sequence)?,
+                },
+                revision: viz.core.Revision { value: row.revision },
+                origin: turn_origin_from_str(row.origin)?,
+                context_since: viz.core.EntryPos { value: row.context_since },
+                cwd,
+                selection: parse_selection_cols(row.harness, row.model, row.effort)?,
+                kind,
+                instructions: row.instructions.clone(),
+                instructions_rev: row.instructions_rev,
+                crew_captain,
+                crew_instructions,
+                crew_instructions_rev,
+            })
+        }
+        out
+    })?
 }
 
 pub fn Store.pending_count(s: Store) -> u64 needs { sql.Db } fails { sql.Error } {
@@ -367,6 +372,7 @@ pub fn Store.advance(
     now: viz.core.Timestamp = viz.core.Timestamp { value: 0 },
     binding: Option<Binding> = .None,
     active_selection: Option<viz.core.AgentSelection> = .None,
+    told_notice_max_id: Option<u64> = .None,
 ) needs { sql.Db } fails { sql.Error, NotFound } {
     if owner.machine != s.machine { fail NotFound {} }
     let session = "${owner.id.session.value}"
@@ -437,6 +443,10 @@ pub fn Store.advance(
                 }
                 if binding is .Some(b) {
                     save_session(mut tx, owner.target, b, new_ver)?
+                }
+                if told_notice_max_id is .Some(max_nid) {
+                    let cap_tid = owner.target.thread.value
+                    let _ = tx.exec(sql"UPDATE captain_notices SET told=1 WHERE captain_thread_id=$cap_tid AND told=0 AND id<=$max_nid")?
                 }
                 index_progress(mut tx, owner.id, change, resolved_status)?
                 .TurnStatus { revision: rev, id: owner.id, status: resolved_status }
@@ -637,16 +647,12 @@ pub fn Store.usage_report(s: Store, scope: viz.core.Scope = .All) -> viz.core.Us
                     let tids: Vec<u64> = Vec.with_capacity(targets.len())
                     for t in targets { tids.push(t.thread.value) }
                     let collected: Vec<ThreadUsageRow> = []
-                    let off: u64 = 0
-                    while off < tids.len() {
-                        let end = std.num.min(off + SQL_IN_CHUNK, tids.len())
-                        let chunk = tids.slice(off, end)
-                        let in_tids = sql.list(chunk.view_of())
+                    for_each_id_chunk(tids.view_of()) { chunk =>
+                        let in_tids = sql.list(chunk)
                         let batch = tx.query_as<ThreadUsageRow>(sql"SELECT t.project_id, u.thread_id, u.revision, u.input_tokens, u.output_tokens, u.currency, u.amount FROM thread_usage u JOIN threads t ON t.id = u.thread_id WHERE u.thread_id IN $in_tids")?
                         for r in move batch {
                             collected.push(move r)
                         }
-                        off = end
                     }
                     collected
                 }

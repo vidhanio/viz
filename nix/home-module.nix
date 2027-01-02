@@ -59,7 +59,7 @@ in
       description = ''
         TOML settings written to `config.toml` and validated by `viz server validate`.
         Supported top-level keys: `machine_id`, `harness`, `acp_version`, `default_harness`,
-        `sessions`, `harnesses`, `presets`, `platforms`, and `machines`.
+        `server`, `sessions`, `harnesses`, `presets`, `platforms`, and `machines`.
       '';
     };
     environmentFile = lib.mkOption {

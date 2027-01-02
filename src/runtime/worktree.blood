@@ -2,8 +2,6 @@ namespace viz.runtime
 
 // Lean Git worktree creation and pre-admission linear rollback for `viz run --worktree`.
 
-priv const DEFAULT_GIT_TIMEOUT_MS: u64 = 30_000u64
-
 @sealed
 @derive(Eq, Ord, Hash, Show)
 pub struct RepoRoot {
@@ -71,7 +69,6 @@ priv fn run_git_cmd_with_env(move args: Vec<str>, git_env: [str]) -> std.sys.Out
     let cmd = std.sys.command("git")
     cmd.args = move args
     cmd.env = .Some(git_env.to_vec())
-    cmd.timeout_ns = DEFAULT_GIT_TIMEOUT_MS * 1_000_000u64
     let out = std.sys.Process.run_status(cmd) catch {
         std.sys.IoError { kind, path, .. } => fail .Io { kind, path }
     }
@@ -340,43 +337,26 @@ priv fn cleanup_empty_claimed_dir(path: str) -> Option<str> needs { std.sys.Fs }
     }
 }
 
-priv fn run_git_cleanup(move args: Vec<str>, git_env: [str]) -> Option<str> needs { std.sys.Process } {
-    try {
-        let out = run_git_cmd_with_env(move args, git_env)?
-        if out.status is .Code { code: 0u8 } { .None } else { .Some(out.stderr.trim()) }
-    } catch {
-        err => .Some(std.text.show(err))
-    }
-}
-
-priv fn rollback_partial_worktree_add(
+priv fn cleanup_partial_worktree_add(
     repo_root: RepoRoot,
     target_path: str,
     branch: BranchName,
+    base_oid: str,
     preexisting_branch: bool,
     git_env: [str],
-) -> Vec<str> needs { std.sys.Process, std.sys.Fs } {
-    let notes: Vec<str> = []
-    if run_git_cleanup(["-C", repo_root.path.clone(), "worktree", "remove", "--force", "--", target_path.clone()], git_env) is .Some(n) && !n.is_empty() {
-        notes.push(n)
-    }
-    if run_git_cleanup(["-C", repo_root.path.clone(), "worktree", "prune"], git_env) is .Some(n) && !n.is_empty() {
-        notes.push(n)
-    }
-    if !preexisting_branch {
-        if run_git_cleanup(["-C", repo_root.path.clone(), "branch", "-D", "--", branch.value.clone()], git_env) is .Some(n) && !n.is_empty() {
-            notes.push(n)
+) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    // Only roll back if WE created `target_path`, `branch` did not exist before,
+    // AND git actually registered OUR `target_path` as a linked worktree on `branch`
+    // (using non-force `git worktree remove` + `git update-ref -d` — never `branch -D` or `remove_tree`).
+    let registered_ours = !preexisting_branch
+        && repo_root.owns_worktree(target_path, branch, git_env) == .Ok(true)
+    if registered_ours {
+        if (try rollback_worktree_inner(repo_root, target_path, branch, base_oid, git_env)) is .Err(rb_err) {
+            return .Some("cleanup: ${rb_err.message}")
         }
+        return .None
     }
-    let rm_note: Option<str> = try {
-        std.sys.Fs.remove_tree(target_path)?
-        .None
-    } catch {
-        std.sys.IoError { kind: .NotFound, .. } => .None
-        std.sys.IoError { kind, .. } => .Some(kind.message())
-    }
-    if rm_note is .Some(n) { notes.push(n) }
-    notes
+    cleanup_empty_claimed_dir(target_path)
 }
 
 /// Creates a linked git worktree wrapped in a linear `UnadmittedWorktree` token using a
@@ -434,22 +414,13 @@ pub fn create_unadmitted_worktree_with_env(
         "worktree", "add", "-b", branch.value.clone(), "--", target_path.clone(), base_oid.clone(),
     ], git_env) catch {
         err => {
-            let _ = rollback_partial_worktree_add(repo_root, target_path, branch, preexisting_branch, git_env)
+            let _ = cleanup_partial_worktree_add(repo_root, target_path, branch, base_oid, preexisting_branch, git_env)
             fail err
         }
     }
     if !(add_out.status is .Code { code: 0u8 }) {
         let stderr = add_out.stderr.trim()
-        // Only roll back if WE created `target_path`, `branch` did not exist before,
-        // AND git actually registered OUR `target_path` as a linked worktree on `branch`
-        // (e.g., failing post-checkout hook). Otherwise only remove our own empty dir.
-        let registered_ours = !preexisting_branch
-            && repo_root.owns_worktree(target_path, branch, git_env) == .Ok(true)
-        if registered_ours {
-            if (try rollback_worktree_inner(repo_root, target_path, branch, base_oid, git_env)) is .Err(rb_err) {
-                stderr = if stderr.is_empty() { rb_err.message } else { "$stderr (cleanup: ${rb_err.message})" }
-            }
-        } else if cleanup_empty_claimed_dir(target_path) is .Some(note) {
+        if cleanup_partial_worktree_add(repo_root, target_path, branch, base_oid, preexisting_branch, git_env) is .Some(note) {
             stderr = if stderr.is_empty() { note } else { "$stderr ($note)" }
         }
         let code = match add_out.status { .Code { code: c } => c.to_i64().to_i32(), .Signal { number } => -(number.to_i64().to_i32()), .Unknown => -1i32 }

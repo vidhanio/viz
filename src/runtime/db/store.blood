@@ -8,11 +8,13 @@ pub struct Store {
     priv instance: viz.core.StoreId
     priv cwd: str
     priv agents: viz.core.AgentCatalog = viz.core.AgentCatalog {}
+    priv configured_models: Set<viz.core.HarnessName> = Set.new()
+    priv configured_efforts: Set<viz.core.HarnessName> = Set.new()
     priv ephemeral: EphemeralActivity = EphemeralActivity {}
     priv events: EventLog
     priv crons: Map<viz.core.TimerId, schedule.CronSchedule> = Map.new()
     priv missing_zones: Set<str> = Set.new()
-    priv seen_unread_queue_ids: Map<viz.core.Thread, Set<viz.core.QueueId>> = Map.new()
+    priv tz_retry_after: Map<str, u64> = Map.new()
 }
 
 @derive(sql.Row)
@@ -102,13 +104,19 @@ pub fn Store.open(
     sql.sqlite.Sqlite.pragma_exec("foreign_keys = ON")?
     let .Ok(inc_bytes) = try std.sys.Random.bytes(8) else { fail .Internal }
     let incarnation = viz.core.EventIncarnation.from_random_u64(std.bytes.load_u64_be(inc_bytes, 0))
+    let configured_models = Set.new<viz.core.HarnessName>()
+    let configured_efforts = Set.new<viz.core.HarnessName>()
+    for h in agents.harnesses {
+        if !h.models.is_empty() { let _ = configured_models.insert(h.name.clone()) }
+        if !h.efforts.is_empty() { let _ = configured_efforts.insert(h.name.clone()) }
+    }
     if existed {
         let has_head = sql"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='head'".scalar<u64>()? == 1
         if has_head {
             if sql"SELECT machine, instance, cwd FROM head WHERE singleton=1 AND format=$SCHEMA_FORMAT".query_opt<HeadIdentityRow>()? is .Some(head) {
                 if unsigned(head.machine)? != machine.value { fail .Usage }
                 let instance = viz.core.StoreId { value: unsigned(head.instance)? }
-                sql.sqlite.Sqlite.pragma_exec("synchronous = NORMAL")?
+                sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
                 sql.sqlite.Sqlite.pragma_exec("journal_mode = WAL")?
                 let _ = sql.migrate([sql.Migration { version: 1, name: MIGRATION_NAME, up: SCHEMA }])?
                 let ephemeral = EphemeralActivity {}
@@ -122,6 +130,8 @@ pub fn Store.open(
                     instance,
                     cwd: head.cwd,
                     agents: agents.clone(),
+                    configured_models,
+                    configured_efforts,
                     ephemeral,
                     events: EventLog.new(incarnation),
                 }
@@ -133,7 +143,7 @@ pub fn Store.open(
     let instance = viz.core.StoreId { value: std.bytes.load_u64_be(bytes, 0) }
     let owner = "${machine.value}"
     let token = "${instance.value}"
-    sql.sqlite.Sqlite.pragma_exec("synchronous = NORMAL")?
+    sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
     sql.sqlite.Sqlite.pragma_exec("journal_mode = WAL")?
     let _ = sql.migrate([sql.Migration { version: 1, name: MIGRATION_NAME, up: SCHEMA }])?
     sql.tx_write(|mut tx: sql.Tx| {
@@ -146,6 +156,8 @@ pub fn Store.open(
         instance,
         cwd: cwd.clone(),
         agents: agents.clone(),
+        configured_models,
+        configured_efforts,
         events: EventLog.new(incarnation),
     }
 }
@@ -155,6 +167,8 @@ pub fn Store.instance(s: Store) -> viz.core.StoreId { s.instance }
 pub fn Store.incarnation(s: Store) -> viz.core.EventIncarnation { s.events.incarnation() }
 pub fn Store.sync_seq(s: Store) -> viz.core.SyncSeq { s.events.seq() }
 pub fn Store.agents_view(s: Store) -> view viz.core.AgentCatalog from { s } { s.agents }
+pub fn Store.models_locked(s: Store, name: viz.core.HarnessName) -> bool { s.configured_models.contains(name) }
+pub fn Store.efforts_locked(s: Store, name: viz.core.HarnessName) -> bool { s.configured_efforts.contains(name) }
 
 pub fn Store.events_since(s: Store, since: viz.core.SyncSeq) -> Option<(viz.core.SyncSeq, Vec<viz.core.Delta>)> {
     s.events.since(since)
@@ -185,14 +199,25 @@ pub fn Store.revision(s: Store) -> viz.core.Revision needs { sql.Db } fails { sq
     viz.core.Revision { value: sql"SELECT revision FROM head WHERE singleton=1".scalar<u64>()? }
 }
 
+fn Store.skipped_zones(s: Store, mono_now_ns: u64) -> Vec<str> {
+    let out: Vec<str> = [z.clone() for z in s.missing_zones.items_view()]
+    for tz in s.tz_retry_after.keys_view() {
+        if s.tz_retry_after.lookup(tz) is .Some(retry_at) && mono_now_ns < retry_at {
+            if !out.contains(tz) {
+                out.push(tz.clone())
+            }
+        }
+    }
+    out
+}
+
 /// Single indexed read-only probe used by `VizTicker.on_tick` so idle ticks avoid write
 /// transactions and redundant per-subsystem scans.
-pub fn Store.tick_probe(s: Store, now: viz.core.Timestamp) -> TickProbe needs { sql.Db } fails { sql.Error } {
+pub fn Store.tick_probe(s: Store, now: viz.core.Timestamp, mono_now_ns: u64 = 0u64) -> TickProbe needs { sql.Db } fails { sql.Error } {
     let now_val = now.value
     let move_ready: u64 = if now_val >= CAPTAIN_MOVE_SETTLE_NS { 1u64 } else { 0u64 }
     let move_cutoff = now_val.saturating_sub(CAPTAIN_MOVE_SETTLE_NS)
-    if s.missing_zones.is_empty() {
-        return sql"""
+    let probe = sql"""
 SELECT
     EXISTS(
         SELECT 1 FROM timers tm
@@ -210,6 +235,7 @@ SELECT
         JOIN threads c ON c.id = cn.captain_thread_id
         WHERE $move_ready = 1
           AND cn.told = 0
+          AND cn.wake_dispatched = 0
           AND cn.kind = 'taken'
           AND c.kind = 'captain'
           AND c.archived = 0
@@ -225,6 +251,7 @@ SELECT
         JOIN threads t ON t.id = q.thread_id
         WHERE q.state = 'waiting'
           AND t.archived = 0
+          AND t.paused = 0
           AND t.halted = 0
           AND NOT EXISTS (SELECT 1 FROM turns tu WHERE tu.pending = 1 AND tu.thread_id = q.thread_id)
           AND NOT EXISTS (SELECT 1 FROM queue qs WHERE qs.state = 'steering' AND qs.thread_id = q.thread_id)
@@ -232,50 +259,22 @@ SELECT
     ) AS has_waiting_queue,
     EXISTS(SELECT 1 FROM turns WHERE pending = 1 AND attempted = 0) AS has_unattempted_turn
 """.query_one<TickProbe>()?
+    if probe.has_due_timer == 1u64 && (!s.missing_zones.is_empty() || !s.tz_retry_after.is_empty()) {
+        let skipped = s.skipped_zones(mono_now_ns)
+        if !skipped.is_empty() {
+            let skipped_list = sql.list(skipped.view_of())
+            probe.has_due_timer = sql"""
+SELECT EXISTS(
+    SELECT 1 FROM timers tm
+    JOIN threads t ON t.id = tm.thread_id
+    WHERE tm.next_due <= $now_val
+      AND NOT (tm.kind = 'once' AND t.halted = 1)
+      AND NOT (tm.kind = 'repeating' AND tm.tz IN $skipped_list)
+)
+""".scalar<u64>()?
+        }
     }
-    let missing_vec: Vec<str> = [z.clone() for z in s.missing_zones.items_view()]
-    let missing_list = sql.list(missing_vec.view_of())
-    sql"""
-SELECT
-    EXISTS(
-        SELECT 1 FROM timers tm
-        JOIN threads t ON t.id = tm.thread_id
-        WHERE tm.next_due <= $now_val
-          AND NOT (tm.kind = 'once' AND t.halted = 1)
-          AND NOT (tm.kind = 'repeating' AND tm.tz IN $missing_list)
-    ) AS has_due_timer,
-    EXISTS(
-        SELECT 1 FROM pending_wakeups pw
-        JOIN threads t ON t.id = pw.subscriber_thread
-        WHERE t.archived = 0 AND t.paused = 0 AND t.halted = 0
-    ) AS has_wakeup,
-    EXISTS(
-        SELECT 1 FROM captain_notices cn
-        JOIN threads c ON c.id = cn.captain_thread_id
-        WHERE $move_ready = 1
-          AND cn.told = 0
-          AND cn.kind = 'taken'
-          AND c.kind = 'captain'
-          AND c.archived = 0
-          AND c.paused = 0
-          AND c.halted = 0
-          AND NOT EXISTS (SELECT 1 FROM turns tu WHERE tu.pending = 1 AND tu.thread_id = c.id)
-          AND NOT EXISTS (SELECT 1 FROM queue q WHERE q.thread_id = c.id AND q.state IN ('waiting', 'steering'))
-        GROUP BY cn.captain_thread_id
-        HAVING MAX(cn.created_at) <= $move_cutoff
-    ) AS has_settled_captain_move,
-    EXISTS(
-        SELECT 1 FROM queue q
-        JOIN threads t ON t.id = q.thread_id
-        WHERE q.state = 'waiting'
-          AND t.archived = 0
-          AND t.halted = 0
-          AND NOT EXISTS (SELECT 1 FROM turns tu WHERE tu.pending = 1 AND tu.thread_id = q.thread_id)
-          AND NOT EXISTS (SELECT 1 FROM queue qs WHERE qs.state = 'steering' AND qs.thread_id = q.thread_id)
-          AND NOT EXISTS (SELECT 1 FROM questions qu WHERE qu.status = 'pending' AND qu.blocking = 1 AND qu.thread_id = q.thread_id)
-    ) AS has_waiting_queue,
-    EXISTS(SELECT 1 FROM turns WHERE pending = 1 AND attempted = 0) AS has_unattempted_turn
-""".query_one<TickProbe>()?
+    probe
 }
 
 /// Projects a consistent `Snapshot` directly from SQLite overlaid with ephemeral RAM activity.
@@ -292,7 +291,7 @@ pub fn Store.snapshot(s: Store) -> viz.core.Snapshot needs { sql.Db } fails { sq
             catalog,
             agents: s.agents.clone(),
             machine: s.machine,
-            incarnation: s.events.incarnation(),
+            incarnation: .Some(s.events.incarnation()),
             revision: rev,
             sync_seq: s.events.seq(),
             turns,
@@ -478,15 +477,11 @@ priv fn load_receipt_tx(mut tx: sql.Tx, op: viz.core.Operation) -> Option<viz.co
     if !item_rows.is_empty() {
         let item_ids: Vec<u64> = Vec.with_capacity(item_rows.len())
         for r in item_rows { item_ids.push(r.id) }
-        let off: u64 = 0
-        while off < item_ids.len() {
-            let end = std.num.min(off + SQL_IN_CHUNK, item_ids.len())
-            let chunk = item_ids.slice(off, end)
-            let in_ids = sql.list(chunk.view_of())
+        for_each_id_chunk(item_ids.view_of()) { chunk =>
+            let in_ids = sql.list(chunk)
             for att_row in (tx.query_as<OwnerAttachmentRow>(sql"SELECT receipt_item_id AS owner_id, position, digest, size, mime, filename FROM receipt_item_attachments WHERE receipt_item_id IN $in_ids ORDER BY receipt_item_id ASC, ord ASC")?) {
                 push_owner_attachment(mut atts_by_item, att_row)?
             }
-            off = end
         }
     }
     let taken: Vec<viz.core.TakenBackItem> = []
@@ -594,8 +589,6 @@ enum PostCommit {
         session_gen: viz.core.SessionGen
     }
     ForgetTimer(viz.core.TimerId)
-    MarkUnreadSeen { thread: viz.core.Thread, ids: Vec<viz.core.QueueId> }
-    ClearUnreadSeen(viz.core.Thread)
 }
 
 struct TxMutation {
@@ -625,7 +618,6 @@ pub fn Store.submit(
     now: viz.core.Timestamp,
     directory_ok: bool = true,
     repeating_next_due: Option<viz.core.Timestamp> = .None,
-    blobs: BlobCheck = .Available,
     command_hash: Option<viz.core.CommandHash> = .None,
 ) -> SubmitOutcome needs { sql.Db } fails { sql.Error } {
     let hash = command_hash ?? cmd.hash()
@@ -640,11 +632,6 @@ pub fn Store.submit(
     }
 
     let token = "${s.instance.value}"
-    let blobs_ok = blobs == .Available
-    let seen_unread_for_cmd: Set<viz.core.QueueId> = match cmd.intent {
-        .CaptainMessage { thread, .. } => s.seen_unread_queue_ids.lookup(thread) ?? Set.new<viz.core.QueueId>()
-        _ => Set.new<viz.core.QueueId>()
-    }
     let tx_res = sql.tx_write(|mut tx: sql.Tx| -> SubmitTxResult {
         if load_receipt_tx(mut tx, id)? is .Some(stored) {
             if stored.command_hash == hash {
@@ -686,22 +673,28 @@ pub fn Store.submit(
                     tx_delete(mut tx, s.cwd, target, seen, current_rev, new_rev, now, s.ephemeral)?
                 .Select { thread, selection } =>
                     tx_select(mut tx, s.agents, thread, selection, new_rev, s.ephemeral)?
-                .Send { thread, prompt, attachments, origin } =>
-                    tx_send(mut tx, s.agents, id, thread, prompt, attachments, origin, new_rev, now, blobs_ok, s.ephemeral)?
-                .Queue { thread, prompt, attachments, origin } =>
-                    tx_queue(mut tx, id, thread, prompt, attachments, origin, new_rev, now, blobs_ok, s.ephemeral)?
+                .Send { thread, prompt, attachments, origin } => {
+                    let (canon_atts, blobs_ok) = resolve_tx_attachments(mut tx, attachments)?
+                    tx_send(mut tx, s.agents, id, thread, prompt, canon_atts, origin, new_rev, now, blobs_ok, s.ephemeral)?
+                }
+                .Queue { thread, prompt, attachments, origin } => {
+                    let (canon_atts, blobs_ok) = resolve_tx_attachments(mut tx, attachments)?
+                    tx_queue(mut tx, id, thread, prompt, canon_atts, origin, new_rev, now, blobs_ok, s.ephemeral)?
+                }
                 .TakeBack { thread, id: qid_opt } =>
                     tx_take_back(mut tx, thread, qid_opt, new_rev)?
                 .Promote { thread, id: qid_opt } =>
                     tx_promote(mut tx, s.agents, thread, qid_opt, new_rev, s.ephemeral)?
-                .EditQueue { thread, id: qid, prompt, attachments } =>
-                    tx_edit_queue(mut tx, thread, qid, prompt, attachments, new_rev, blobs_ok)?
+                .EditQueue { thread, id: qid, prompt, attachments } => {
+                    let (canon_atts, blobs_ok) = resolve_tx_attachments(mut tx, attachments)?
+                    tx_edit_queue(mut tx, thread, qid, prompt, canon_atts, new_rev, blobs_ok)?
+                }
                 .Stop { thread, op, queue_id } =>
                     tx_stop(mut tx, thread, op, queue_id, new_rev, now, s.ephemeral)?
                 .StopTree(thread) =>
                     tx_stop_tree(mut tx, thread, new_rev, now, s.ephemeral)?
                 .Answer { thread, question, value } =>
-                    tx_answer_question(mut tx, thread, question, value, new_rev)?
+                    tx_answer_question(mut tx, thread, question, value, new_rev, now, s.ephemeral)?
                 .CancelTask { thread, task } => {
                     let .Some(target) = resolve_thread_tx(mut tx, thread)? else { fail viz.core.Refusal.UnknownThread }
                     let (task_id, kind, session_gen) = s.ephemeral.validate_cancel_task(target, task)?
@@ -727,7 +720,7 @@ pub fn Store.submit(
                 .ReparentThread { thread, parent, by_captain } =>
                     tx_reparent_thread(mut tx, thread, parent, by_captain, new_rev, now, s.ephemeral)?
                 .CaptainMessage { thread, message, platform, question } =>
-                    tx_captain_message(mut tx, id, thread, message, platform, question, seen_unread_for_cmd, new_rev, now, s.ephemeral)?
+                    tx_captain_message(mut tx, id, thread, message, platform, question, new_rev, now, s.ephemeral)?
                 .Pause(thread) =>
                     tx_set_paused(mut tx, thread, true, new_rev, s.ephemeral)?
                 .Resume(thread) =>
@@ -802,7 +795,6 @@ pub fn Store.submit(
         .RetainCatalog(catalog) => {
             s.ephemeral.retain_catalog(catalog)
             s.crons.clear()
-            s.seen_unread_queue_ids.clear()
         }
         .ClearActiveSelection(targets) => {
             for target in targets {
@@ -816,14 +808,6 @@ pub fn Store.submit(
         }
         .ForgetTimer(old_id) => {
             let _ = s.crons.remove(old_id)
-        }
-        .MarkUnreadSeen { thread, ids } => {
-            let set = s.seen_unread_queue_ids.remove(thread) ?? Set.new<viz.core.QueueId>()
-            for qid in ids { let _ = set.insert(qid) }
-            s.seen_unread_queue_ids.insert(thread, move set)
-        }
-        .ClearUnreadSeen(thread) => {
-            let _ = s.seen_unread_queue_ids.remove(thread)
         }
     }
 
@@ -873,7 +857,7 @@ fn load_blob_metadata(digest: viz.core.BlobDigest) -> Option<viz.core.BlobRef> n
     })
 }
 
-priv fn canonicalize_attachments(attachments: [viz.core.AttachmentSlot]) -> Option<Vec<viz.core.AttachmentSlot>> needs { sql.Db } fails { sql.Error } {
+priv fn canonicalize_attachments_tx(mut tx: sql.Tx, attachments: [viz.core.AttachmentSlot]) -> Option<Vec<viz.core.AttachmentSlot>> needs { sql.Db } fails { sql.Error } {
     if attachments.is_empty() { return .Some([]) }
     let digests: Vec<str> = []
     for slot in attachments {
@@ -883,12 +867,9 @@ priv fn canonicalize_attachments(attachments: [viz.core.AttachmentSlot]) -> Opti
         }
     }
     let by_digest = Map.new<str, viz.core.BlobRef>()
-    let off: u64 = 0
-    while off < digests.len() {
-        let end = std.num.min(off + SQL_IN_CHUNK, digests.len())
-        let chunk = digests.slice(off, end)
-        let in_digests = sql.list(chunk.view_of())
-        for row in (sql"SELECT digest, size, mime, filename, created_at FROM blobs WHERE digest IN $in_digests".query_as<BlobMetaRow>()?) {
+    for_each_id_chunk(digests.view_of()) { chunk =>
+        let in_digests = sql.list(chunk)
+        for row in (tx.query_as<BlobMetaRow>(sql"SELECT digest, size, mime, filename, created_at FROM blobs WHERE digest IN $in_digests")?) {
             let .Ok(parsed) = try viz.core.BlobDigest.parse(row.digest) else { fail .Decode }
             by_digest.insert(row.digest.clone(), viz.core.BlobRef {
                 digest: parsed,
@@ -897,7 +878,6 @@ priv fn canonicalize_attachments(attachments: [viz.core.AttachmentSlot]) -> Opti
                 filename: row.filename.clone(),
             })
         }
-        off = end
     }
     let out: Vec<viz.core.AttachmentSlot> = Vec.with_capacity(attachments.len)
     for slot in attachments {
@@ -927,50 +907,27 @@ priv fn canonicalize_attachments(attachments: [viz.core.AttachmentSlot]) -> Opti
     .Some(out)
 }
 
-fn command_has_attachments(cmd: viz.core.Command) -> bool {
-    match cmd.intent {
-        .Send { attachments, .. } | .Queue { attachments, .. } | .EditQueue { attachments, .. } => !attachments.is_empty()
-        _ => false
+priv fn resolve_tx_attachments(
+    mut tx: sql.Tx,
+    attachments: Vec<viz.core.AttachmentSlot>,
+) -> (Vec<viz.core.AttachmentSlot>, bool) needs { sql.Db } fails { sql.Error } {
+    if attachments.is_empty() { return ([], true) }
+    match canonicalize_attachments_tx(mut tx, attachments.view_of())? {
+        .Some(canon) => (canon, true)
+        .None => ([], false)
     }
 }
 
-fn canonicalize_command_blobs(cmd: viz.core.Command) -> (viz.core.Command, bool) needs { sql.Db } fails { sql.Error } {
-    match cmd.intent {
-        .Send { thread, prompt, attachments, origin } if !attachments.is_empty() => match canonicalize_attachments(attachments.view_of())? {
-            .Some(canon) => (viz.core.Command {
-                id: cmd.id,
-                machine: cmd.machine,
-                intent: .Send { thread, prompt: prompt.clone(), attachments: canon, origin },
-            }, true)
-            .None => (cmd.clone(), false)
-        }
-        .Queue { thread, prompt, attachments, origin } if !attachments.is_empty() => match canonicalize_attachments(attachments.view_of())? {
-            .Some(canon) => (viz.core.Command {
-                id: cmd.id,
-                machine: cmd.machine,
-                intent: .Queue { thread, prompt: prompt.clone(), attachments: canon, origin },
-            }, true)
-            .None => (cmd.clone(), false)
-        }
-        .EditQueue { thread, id, prompt, attachments } if !attachments.is_empty() => match canonicalize_attachments(attachments.view_of())? {
-            .Some(canon) => (viz.core.Command {
-                id: cmd.id,
-                machine: cmd.machine,
-                intent: .EditQueue { thread, id, prompt: prompt.clone(), attachments: canon },
-            }, true)
-            .None => (cmd.clone(), false)
-        }
-        _ => (cmd.clone(), true)
-    }
-}
-
-fn list_eligible_unreferenced_blobs(
+/// Atomically selects eligible unreferenced blobs (`created_at <= cutoff`) and deletes their
+/// metadata rows inside one SQLite write transaction so concurrent uploads/commands never race.
+fn prune_eligible_unreferenced_blobs(
     retention_ns: u64,
     now: viz.core.Timestamp,
 ) -> Vec<viz.core.BlobDigest> needs { sql.Db } fails { sql.Error } {
     if now.value < retention_ns { return [] }
     let cutoff = now.value - retention_ns
-    let rows = sql"""
+    sql.tx_write(|mut tx: sql.Tx| -> Vec<viz.core.BlobDigest> {
+        let rows = tx.query_as<DigestRow>(sql"""
 SELECT b.digest
 FROM blobs b
 WHERE b.created_at <= $cutoff
@@ -978,29 +935,25 @@ WHERE b.created_at <= $cutoff
   AND NOT EXISTS (SELECT 1 FROM turn_attachments ta WHERE ta.digest = b.digest)
   AND NOT EXISTS (SELECT 1 FROM queue_attachments qa WHERE qa.digest = b.digest)
 ORDER BY b.digest ASC
-""".query_as<DigestRow>()?
-    let eligible: Vec<viz.core.BlobDigest> = Vec.with_capacity(rows.len())
-    for row in rows {
-        if (try viz.core.BlobDigest.parse(row.digest)) is .Ok(digest) {
-            eligible.push(move digest)
-        }
-    }
-    eligible
-}
-
-fn delete_blob_metadata_rows(digests: [viz.core.BlobDigest]) needs { sql.Db } fails { sql.Error } {
-    if digests.is_empty() { return }
-    sql.tx_write(|mut tx: sql.Tx| {
-        for digest in digests {
-            let dv: str = digest.value
-            let _ = tx.exec(sql"""
+""")?
+        let deleted: Vec<viz.core.BlobDigest> = Vec.with_capacity(rows.len())
+        for row in rows {
+            let dv = row.digest
+            let n = tx.exec(sql"""
 DELETE FROM blobs
 WHERE digest=$dv
+  AND created_at <= $cutoff
   AND NOT EXISTS (SELECT 1 FROM entry_attachments WHERE digest=$dv)
   AND NOT EXISTS (SELECT 1 FROM turn_attachments WHERE digest=$dv)
   AND NOT EXISTS (SELECT 1 FROM queue_attachments WHERE digest=$dv)
 """)?
+            if n > 0 {
+                if (try viz.core.BlobDigest.parse(dv)) is .Ok(digest) {
+                    deleted.push(move digest)
+                }
+            }
         }
+        deleted
     })?
 }
 

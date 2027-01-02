@@ -1,13 +1,5 @@
 namespace viz.core.client
 
-pub fn destination(project: Option<u64>, thread: u64) -> viz.core.Target {
-    let proj: Option<viz.core.Project> = match project {
-        .Some(p) => .Some(viz.core.Project { value: p })
-        .None => .None
-    }
-    viz.core.Target { project: proj, thread: viz.core.Thread { value: thread } }
-}
-
 /// Build an `AgentSelection` by resolving an optional preset name against the
 /// observed catalog and applying explicit harness/model/effort overrides.
 pub fn Client.resolve_selection(

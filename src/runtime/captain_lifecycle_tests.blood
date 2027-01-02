@@ -208,7 +208,7 @@ test "Captain ReparentThread (cycle rejection, notices), direct worker chat said
         assert r.submit_internal(cl_cmd(machine, 7, .ReparentThread { thread: cap_a.thread, parent: .Some(cap_b.thread), by_captain: true }), t0)?.result == .Refused(.Invalid)
         // Detach CapB (by_captain=true -> no notices recorded).
         assert r.submit_internal(cl_cmd(machine, 8, .ReparentThread { thread: cap_b.thread, parent: .None, by_captain: true }), t0)?.result is .Accepted(_)
-        assert r.with_store({ mut s => s.take_untold_captain_notices(cap_a.thread)? }).is_empty()
+        assert r.peek_untold_captain_notices(cap_a.thread)?.is_empty()
 
         // User takes over WorkerW under CapA (by_captain=false) -> records 'taken' notice for CapA.
         assert r.submit_internal(cl_cmd(machine, 9, .ReparentThread { thread: worker.thread, parent: .Some(cap_a.thread), by_captain: false }), t0)?.result is .Accepted(_)
@@ -221,22 +221,23 @@ test "Captain ReparentThread (cycle rejection, notices), direct worker chat said
         assert woken == [cap_a]
         let cap_turns = r.snapshot()?.turns.filter { tr => tr.target == cap_a }
         assert cap_turns.len() == 1u64 && cap_turns[0].origin == .System && cap_turns[0].prompt == MOVED_PROMPT
-        let taken_notices = r.with_store({ mut s => s.take_untold_captain_notices(cap_a.thread)? })
+        let taken_notices = r.peek_untold_captain_notices(cap_a.thread)?
         assert taken_notices.len() == 1u64 && taken_notices[0].kind == .Taken && taken_notices[0].subject_thread_id == worker.thread
-        // Complete the MOVED_PROMPT turn so CapA is idle again.
+        // Complete the MOVED_PROMPT turn (passing told_notice_max_id on .Started marks the notice told!).
         let _ = r.attempt(cap_turns[0].id)?
         let mov_job = Finished { machine, target: cap_a, id: cap_turns[0].id }
-        r.progress(mov_job, .Started, t_settled)?
+        r.progress(mov_job, .Started, t_settled, .None, .None, .Some(taken_notices[0].id))?
+        assert r.peek_untold_captain_notices(cap_a.thread)?.is_empty()
         r.progress(mov_job, .Completed, t_settled)?
+        // Repeated tick_captain_moves NEVER spins on already wake-dispatched/told moves!
+        assert r.with_store({ mut s => s.tick_captain_moves(t_settled)? }).is_empty()
 
-        // Direct-to-worker user chat inserts UTF-8-safe <=500-byte 'said' notice on CapA!
+        // Direct-to-worker user chat inserts full untruncated 'said' notice on CapA (zero invented caps)!
         let emoji_msg = std.text.repeat("🔥", 200u64) // 800 bytes of 4-byte UTF-8 chars
-        let w_send = cl_cmd(machine, 10, .Send { thread: worker.thread, prompt: emoji_msg })
+        let w_send = cl_cmd(machine, 10, .Send { thread: worker.thread, prompt: emoji_msg.clone() })
         assert r.submit_internal(w_send, t_settled)?.result is .Accepted(_)
-        let said_notices = r.with_store({ mut s => s.take_untold_captain_notices(cap_a.thread)? })
-        assert said_notices.len() == 1u64 && said_notices[0].kind == .Said
-        assert said_notices[0].body.len() <= 500u64 && said_notices[0].body.len() > 0u64
-        assert (try std.bytes.validate_utf8(std.bytes.of_str(said_notices[0].body).view_of())).is_ok()
+        let said_notices = r.peek_untold_captain_notices(cap_a.thread)?
+        assert said_notices.len() == 1u64 && said_notices[0].kind == .Said && said_notices[0].body == emoji_msg
 
         // Settle CapA -> needs_attention becomes false.
         let t_settle = viz.core.Timestamp { value: t_settled.value + 1_000_000_000u64 }
@@ -261,9 +262,131 @@ test "Captain ReparentThread (cycle rejection, notices), direct worker chat said
 
         // Moving WorkerW from CapA to CapB records GivenBack on CapA and Taken on CapB!
         assert r.submit_internal(cl_cmd(machine, 12, .ReparentThread { thread: worker.thread, parent: .Some(cap_b.thread), by_captain: false }), t_q)?.result is .Accepted(_)
-        let a_gb = r.with_store({ mut s => s.take_untold_captain_notices(cap_a.thread)? })
-        let b_tk = r.with_store({ mut s => s.take_untold_captain_notices(cap_b.thread)? })
-        assert a_gb.len() == 1u64 && a_gb[0].kind == .GivenBack && a_gb[0].subject_thread_id == worker.thread
+        let a_all = r.peek_untold_captain_notices(cap_a.thread)?
+        assert a_all.any { n => n.kind == .GivenBack && n.subject_thread_id == worker.thread }
+        let b_tk = r.peek_untold_captain_notices(cap_b.thread)?
         assert b_tk.len() == 1u64 && b_tk[0].kind == .Taken && b_tk[0].subject_thread_id == worker.thread
+        // And because WorkerW has a pending question, CapB was automatically unsettled!
+        let cap_b_after = for c in r.snapshot()?.catalog.threads {
+            if c.target == cap_b { break c.clone() }
+        } else { assert false; return }
+        assert cap_b_after.settled_at.is_none() && cap_b_after.last_news_at == t_q
+    }
+}
+
+test "Batch A Captain & SQLite invariants: cross-project delegation/wakeup, CaptainAsk answer, active turn_rev, steer quiet, edit_queue unseen, paused queue, relay single-insert, external delete guard" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        let machine = viz.core.Machine { value: 75 }
+        let h = viz.core.HarnessName.parse("alpha")?
+        let agents = viz.core.AgentCatalog {
+            default_harness: .Some(h.clone()),
+            harnesses: [viz.core.HarnessSpec { name: h, steering: true }],
+        }
+        let store = Store.open(false, machine, "/work", agents)?
+        let t0 = viz.core.Timestamp { value: 20_000_000_000u64 }
+
+        // 1. Standalone Captain delegates a worker into a project -> cross-project StartThread succeeds
+        //    AND child completion wakes the standalone Captain under its own target (project = .None).
+        let .Some(.Thread(cap)) = submit_cmd(mut store, cl_cmd(machine, 1, .CreateCaptain {
+            title: viz.core.Label.parse("GlobalCap")?,
+        }), t0)?.allocated else { assert false; return }
+        let .Some(.Project(proj)) = submit_cmd(mut store, cl_cmd(machine, 2, .NewProject {
+            name: "ProjA",
+            cwd: "/work/a",
+        }), t0)?.allocated else { assert false; return }
+        let proj_cap = for ws in store.snapshot()?.catalog.projects {
+            if ws.id == proj { break ws.captain }
+        } else { assert false; return }
+        let .Some(.Thread(child)) = submit_cmd(mut store, cl_cmd(machine, 3, .StartThread {
+            project: .Some(proj),
+            title: "CrossProjWorker",
+            parent: .Some(cap.thread),
+        }), t0)?.allocated else { assert false; return }
+        assert child.project == .Some(proj)
+
+        // Complete a turn on child -> standalone Captain receives wakeup turn on cap (project = .None).
+        let cw = cl_cmd(machine, 4, .Send { thread: child.thread, prompt: "do work" })
+        assert submit_cmd(mut store, cw, t0)?.result is .Accepted(_)
+        let _ = store.attempt(cw.id)?
+        let c_job = Finished { machine, target: child, id: cw.id }
+        store.advance(c_job, .Started, t0)?
+        store.advance(c_job, .Chunk("done!"), t0)?
+        store.advance(c_job, .Completed, t0)?
+        assert store.drain_wakeups(t0)? == [cap]
+        let cap_wake = store.snapshot()?.turns.filter { tr => tr.target == cap && tr.status == .Accepted }
+        assert cap_wake.len() == 1u64 && cap_wake[0].origin == .Agent
+
+        // 2. CaptainMessage during active turn records active turn's revision in entries.turn,
+        //    and CaptainAsk answer atomically enqueues an origin=.User prompt on the Captain!
+        let wake_turn = cap_wake[0].clone()
+        let _ = store.attempt(wake_turn.id)?
+        let cap_job = Finished { machine, target: cap, id: wake_turn.id }
+        store.advance(cap_job, .Started, t0)?
+        assert submit_cmd(mut store, cl_cmd(machine, 5, .CaptainMessage {
+            thread: cap.thread,
+            message: "Should we ship?",
+            question: .Some(viz.core.CaptainAskSpec { text: "Ship release?", choices: ["Yes", "Hold"] }),
+        }), t0)?.result is .Accepted(_)
+        let turn_hist = read_history(viz.core.Query {
+            scope: .Thread(cap.thread),
+            kind: .Page { direction: .Before, cursor: viz.core.Cursor { value: 0 } },
+            limit: 50,
+            include_activity: false,
+        })?
+        assert turn_hist.entries.any { e => e.kind == .CaptainMessage && e.turn == wake_turn.revision && e.text == "Should we ship?" }
+
+        // 3. Human steering confirmed into running wakeup Captain turn flips origin=.User & quiet=true.
+        assert submit_cmd(mut store, cl_cmd(machine, 6, .Queue { thread: cap.thread, prompt: "also check metrics" }), t0)?.result is .Accepted(_)
+        let qid = store.snapshot()?.queue.filter { q => q.target == cap }[0].id
+        // First unread interlock marks captain_seen=1; editing queue prompt resets captain_seen=0!
+        assert submit_cmd(mut store, cl_cmd(machine, 7, .CaptainMessage { thread: cap.thread, message: "Draft" }), t0)?.result == .Refused(.Busy)
+        assert submit_cmd(mut store, cl_cmd(machine, 8, .EditQueue { thread: cap.thread, id: qid, prompt: "check latency metrics" }), t0)?.result is .Accepted(_)
+        assert submit_cmd(mut store, cl_cmd(machine, 9, .CaptainMessage { thread: cap.thread, message: "Draft2" }), t0)?.result == .Refused(.Busy)
+        assert submit_cmd(mut store, cl_cmd(machine, 18, .Promote { thread: cap.thread, id: .Some(qid) }), t0)?.result is .Accepted(_)
+        store.resolve_steering(cap, qid, .Confirmed, "")?
+        let steered_turn = store.snapshot()?.turns.filter { tr => tr.id == wake_turn.id }[0].clone()
+        assert steered_turn.origin == .User && steered_turn.quiet
+
+        // Finish Captain turn with a reply + CaptainAsk so it becomes idle, then explicitly answer CaptainAsk!
+        assert submit_cmd(mut store, cl_cmd(machine, 10, .CaptainMessage {
+            thread: cap.thread,
+            message: "Checked latency!",
+            question: .Some(viz.core.CaptainAskSpec { text: "Deploy now?", choices: ["Yes", "Hold"] }),
+        }), t0)?.result is .Accepted(_)
+        store.advance(cap_job, .Completed, t0)?
+        let ask_q = store.snapshot()?.questions.filter { q => q.target == cap }[0].id
+        assert submit_cmd(mut store, cl_cmd(machine, 11, .Answer {
+            thread: cap.thread,
+            question: ask_q,
+            value: .AllowOption("Yes"),
+        }), t0)?.result is .Accepted(_)
+        let answer_turns = store.snapshot()?.turns.filter { tr => tr.target == cap && tr.status == .Accepted }
+        assert answer_turns.len() == 1u64 && answer_turns[0].origin == .User && answer_turns[0].prompt.contains("Yes")
+
+        // 4. Delete(.Project) rejects .HasChildren when an external thread has parent_id inside the project.
+        let .Some(.Thread(ext)) = submit_cmd(mut store, cl_cmd(machine, 12, .StartThread {
+            title: "ExternalChild",
+            parent: .Some(proj_cap),
+        }), t0)?.allocated else { assert false; return }
+        assert ext.project.is_none()
+        let cur_rev = store.snapshot()?.revision
+        assert submit_cmd(mut store, cl_cmd(machine, 13, .Delete { target: .Project(proj), seen: cur_rev }), t0)?.result == .Refused(.HasChildren)
+
+        // 5. Paused thread does NOT dispatch pre-existing waiting queue items.
+        assert submit_cmd(mut store, cl_cmd(machine, 14, .Queue { thread: ext.thread, prompt: "queued while unpaused" }), t0)?.result is .Accepted(_)
+        assert submit_cmd(mut store, cl_cmd(machine, 15, .Pause(ext.thread)), t0)?.result is .Accepted(_)
+        assert !store.ready_queued_work()?.any { item => item.0 == ext }
+
+        // 6. RelayMessage to an unpaused idle thread creates ONE prompt entry (not double-inserted).
+        let .Some(.Thread(rx)) = submit_cmd(mut store, cl_cmd(machine, 16, .StartThread { title: "RelayTarget" }), t0)?.allocated else { assert false; return }
+        assert submit_cmd(mut store, cl_cmd(machine, 17, .RelayMessage { from: child.thread, to: rx.thread, body: "ping once" }), t0)?.result is .Accepted(_)
+        assert store.drain_wakeups(t0)? == [rx]
+        let rx_hist = read_history(viz.core.Query {
+            scope: .Thread(rx.thread),
+            kind: .Page { direction: .Before, cursor: viz.core.Cursor { value: 0 } },
+            limit: 20,
+        })?
+        let matching_entries = rx_hist.entries.filter { e => e.text.contains("ping once") }
+        assert matching_entries.len() == 1u64
     }
 }

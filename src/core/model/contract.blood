@@ -70,11 +70,11 @@ pub struct StoreId { pub value: u64 }
 @sealed
 @derive(Copy, Eq, Hash, Show, std.Json)
 @std.Json(transparent)
-pub struct EventIncarnation { pub value: u64 }
+pub struct EventIncarnation { pub value: PositiveU64 }
 
 pub fn EventIncarnation.parse(raw: u64) -> EventIncarnation fails { std.Malformed } {
     if raw == 0u64 { fail std.Malformed { at: 0 } }
-    EventIncarnation { value: raw }
+    EventIncarnation { value: PositiveU64(raw) }
 }
 
 pub fn EventIncarnation.from_str(raw: str) -> EventIncarnation fails { std.Malformed } {
@@ -87,7 +87,7 @@ pub fn EventIncarnation.from_str(raw: str) -> EventIncarnation fails { std.Malfo
 }
 
 pub fn EventIncarnation.from_random_u64(raw: u64) -> EventIncarnation {
-    EventIncarnation { value: if raw == 0u64 { 1u64 } else { raw } }
+    EventIncarnation { value: PositiveU64(if raw == 0u64 { 1u64 } else { raw }) }
 }
 
 @derive(Copy, Eq, Ord, Hash, std.Json)
@@ -396,7 +396,7 @@ pub struct Snapshot {
     pub catalog: Catalog = Catalog {}
     pub agents: AgentCatalog = AgentCatalog {}
     pub machine: Machine
-    pub incarnation: EventIncarnation = EventIncarnation { value: 0 }
+    pub incarnation: Option<EventIncarnation> = .None
     pub revision: Revision = Revision { value: 0 }
     pub sync_seq: SyncSeq = SyncSeq { value: 0 }
     pub turns: Vec<Turn> = []

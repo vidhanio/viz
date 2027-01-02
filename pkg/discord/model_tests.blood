@@ -418,6 +418,92 @@ test "BucketManager property: fixed-window reset, in-flight reservation, indepen
         assert(dec == .RetryAfter { wait_ns: 120_000_000_000u64, next_attempt: 1, global: false })
     }
 
+    // 3. BucketManager: cancel restores remaining, newer reset window is accepted even with higher remaining,
+    //    and older permits cannot clobber newer route-to-bucket mappings.
+    {
+        let mgr = BucketManager.new(test_key, BucketConfig { default_route_per_sec: 5, default_route_burst: 5 })
+        let r = RouteKey.EditMessage(ChannelId.new(55))
+        let t0 = 5_000_000_000u64
+        let p_seed = mgr.acquire(r, t0)?
+        mgr.complete(move p_seed, BucketHeaders {
+            bucket: .Some("b-old"),
+            limit: .Some(5),
+            remaining: .Some(1),
+            reset_after_ms: .Some(1_000),
+        }, t0)
+        // Cancel restores the consumed remaining slot.
+        let p_cancel = mgr.acquire(r, t0 + 1_000_000u64)?
+        mgr.cancel(move p_cancel)
+        let p_old = mgr.acquire(r, t0 + 2_000_000u64)?
+        // Advance into a newer window (t1) where server reports higher remaining=4 and new bucket hash "b-new".
+        let t1 = t0 + 1_500_000_000u64
+        match (try mgr.acquire(r, t1)) {
+            .Ok(p_new) => {
+                mgr.complete(move p_new, BucketHeaders {
+                    bucket: .Some("b-new"),
+                    limit: .Some(5),
+                    remaining: .Some(4),
+                    reset_after_ms: .Some(2_000),
+                }, t1)
+                // Late response from p_old must NOT overwrite the route mapping back to "b-old".
+                mgr.complete(move p_old, BucketHeaders {
+                    bucket: .Some("b-old"),
+                    limit: .Some(5),
+                    remaining: .Some(0),
+                    reset_after_ms: .Some(10_000),
+                }, t1)
+            }
+            .Err(_) => {
+                mgr.cancel(move p_old)
+                assert(false)
+            }
+        }
+        // Route still maps to "b-new" (remaining=4), so acquiring succeeds without waiting!
+        let p_check = mgr.acquire(r, t1 + 1_000_000u64)?
+        mgr.cancel(move p_check)
+        // Newer reset window on the same bucket with higher remaining (4 > 1) MUST be applied (not discarded by stale check).
+        let p_hi = mgr.acquire(r, t1 + 2_000_000u64)?
+        mgr.complete(move p_hi, BucketHeaders {
+            bucket: .Some("b-new"),
+            limit: .Some(5),
+            remaining: .Some(0),
+            reset_after_ms: .Some(500),
+        }, t1 + 2_000_000u64)
+        let t2 = t1 + 600_000_000u64
+        let p_w1 = mgr.acquire(r, t2)?
+        match (try mgr.acquire(r, t2 + 1_000_000u64)) {
+            .Ok(p_w2) => {
+                mgr.complete(move p_w1, BucketHeaders {
+                    bucket: .Some("b-new"),
+                    limit: .Some(5),
+                    remaining: .Some(2),
+                    reset_after_ms: .Some(500),
+                }, t2)
+                mgr.complete(move p_w2, BucketHeaders {
+                    bucket: .Some("b-new"),
+                    limit: .Some(5),
+                    remaining: .Some(4),
+                    reset_after_ms: .Some(2_000),
+                }, t2 + 1_000_000u64)
+            }
+            .Err(_) => {
+                mgr.cancel(move p_w1)
+                assert(false)
+            }
+        }
+        // Must have accepted remaining=4 from the newer window (can hold 4 concurrent permits).
+        let held = Vec.new_linear<Permit>()
+        let all_ok = true
+        for _ in 0u64..4u64 {
+            match (try mgr.acquire(r, t2 + 2_000_000u64)) {
+                .Ok(p) => held.push_linear(move p)
+                .Err(_) => all_ok = false
+            }
+        }
+        held.drain_with(|move p| { mgr.cancel(move p) })
+        assert(all_ok)
+    }
+
     verify.property(.{ seed: 707, trials: 120, name: "discord_buckets" }) { mut t =>
         let max_retries = t.uint_span(1, 5)
         let mgr = BucketManager.new(test_key, BucketConfig {
@@ -431,7 +517,7 @@ test "BucketManager property: fixed-window reset, in-flight reservation, indepen
         let ch_b = ChannelId.new(2)
         let now_ns = 10_000_000_000u64
 
-        // Fixed-window check: exact `rem` permits before reset_at_ns, then blocked until reset, then admitted.
+        // Fixed-window check: cancel restores budget; completing `rem` permits exhausts window until reset.
         let rem = t.uint_span(1, 4)
         let reset_ms = t.uint_span(300, 1_500)
         let fw_route = RouteKey.EditMessage(ChannelId.new(99))
@@ -442,9 +528,11 @@ test "BucketManager property: fixed-window reset, in-flight reservation, indepen
             remaining: .Some(rem)
             reset_after_ms: .Some(reset_ms.to_i64())
         }, now_ns)
+        let cancel_probe = mgr.acquire(fw_route, now_ns + 500_000u64) catch { RateLimitWait { .. } => return false }
+        mgr.cancel(move cancel_probe)
         for _ in 0u64..rem {
             let p = mgr.acquire(fw_route, now_ns + 1_000_000u64) catch { RateLimitWait { .. } => return false }
-            mgr.cancel(move p)
+            mgr.complete(move p, BucketHeaders {}, now_ns + 1_000_000u64)
         }
         match (try mgr.acquire(fw_route, now_ns + 2_000_000u64)) {
             .Ok(p) => { mgr.cancel(move p); assert(false) }

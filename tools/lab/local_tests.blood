@@ -359,7 +359,7 @@ priv fn cut_verify_store(db_path: str) -> bool needs { std.sys.Fs, std.sys.Clock
             let has_cut_turn = snap.turns.any { t => t.prompt == "cut-turn" }
             let has_cut_bot = snap.catalog.threads.any { t => t.title == "CutCaptain" && t.kind == .Captain }
             let .Ok(ops_ref) = try viz.core.PlatformRef.parse("discord:ops") else { return false }
-            let ops_binding = r.find_thread_for_platform(ops_ref)
+            let ops_binding = r.find_thread_for_platform(ops_ref)?
 
             let n_proj = snap.catalog.projects.len()
             let n_threads = snap.catalog.threads.len()

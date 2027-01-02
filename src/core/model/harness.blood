@@ -198,7 +198,7 @@ pub fn AgentCatalog.validate_selection(
         .Some(m.clone())
     } else if harness_changed {
         if current.model is .Some(cm) {
-            if spec is .Some(h) && (h.models.is_empty() || h.models.contains(cm)) {
+            if spec is .Some(h) && h.models.contains(cm) {
                 .Some(cm.clone())
             } else {
                 .None
@@ -215,7 +215,7 @@ pub fn AgentCatalog.validate_selection(
         .Some(e.clone())
     } else if harness_changed {
         if current.effort is .Some(ce) {
-            if spec is .Some(h) && (h.efforts.is_empty() || h.efforts.contains(ce)) {
+            if spec is .Some(h) && h.efforts.contains(ce) {
                 .Some(ce.clone())
             } else {
                 .None

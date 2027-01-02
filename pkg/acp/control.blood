@@ -124,7 +124,11 @@ priv struct CancelRequestParams {
 fn Client.side_call<P: std.Json>(mut c: Client, method: str, params: P, action: Action) -> Call fails { Error } {
     let frame = c.encode<P>(method, params)?
     let id = RequestId { value: c.serial }
-    c.in_flight.insert(id, InFlight { action, session: c.session.clone() })
+    let session_scope: Option<SessionId> = match action {
+        .Login | .Logout | .Status => .None
+        _ => c.session.clone()
+    }
+    c.in_flight.insert(id, InFlight { action, session: session_scope })
     Call { id, frame }
 }
 

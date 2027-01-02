@@ -11,8 +11,10 @@ pub struct Binding {
     pub session: acp.SessionId
     pub harness: str
     pub last_turn: u64 = 0
+    pub is_captain: bool = false
     pub brief_rev: u64 = 0
     pub brief_file_mtime: u64 = 0
+    pub crew_captain_id: u64 = 0
     pub crew_rev: u64 = 0
 }
 
@@ -24,8 +26,10 @@ priv struct SessionRow {
     priv acp_version: u64
     priv session_id: str
     priv last_turn: u64
+    priv is_captain: u64
     priv brief_rev: u64
     priv brief_file_mtime: u64
+    priv crew_captain_id: u64
     priv crew_rev: u64
 }
 
@@ -37,12 +41,14 @@ pub fn save_session(mut tx: sql.Tx, target: viz.core.Target, binding: Binding, v
     let acp_version = binding.version
     let session_id = binding.session.value
     let last_turn = binding.last_turn
+    let is_captain: u64 = if binding.is_captain { 1u64 } else { 0u64 }
     let brief_rev = binding.brief_rev
     let brief_file_mtime = binding.brief_file_mtime
+    let crew_captain_id = binding.crew_captain_id
     let crew_rev = binding.crew_rev
     let _ = tx.exec(sql"""
-INSERT INTO sessions(thread_id, harness, program, cwd, acp_version, session_id, updated_version, last_turn, brief_rev, brief_file_mtime, crew_rev)
-VALUES($tid, $harness, $program, $cwd, $acp_version, $session_id, $version, $last_turn, $brief_rev, $brief_file_mtime, $crew_rev)
+INSERT INTO sessions(thread_id, harness, program, cwd, acp_version, session_id, updated_version, last_turn, is_captain, brief_rev, brief_file_mtime, crew_captain_id, crew_rev)
+VALUES($tid, $harness, $program, $cwd, $acp_version, $session_id, $version, $last_turn, $is_captain, $brief_rev, $brief_file_mtime, $crew_captain_id, $crew_rev)
 ON CONFLICT(thread_id, harness) DO UPDATE SET
     program = excluded.program,
     cwd = excluded.cwd,
@@ -50,16 +56,18 @@ ON CONFLICT(thread_id, harness) DO UPDATE SET
     session_id = excluded.session_id,
     updated_version = excluded.updated_version,
     last_turn = excluded.last_turn,
+    is_captain = excluded.is_captain,
     brief_rev = excluded.brief_rev,
     brief_file_mtime = excluded.brief_file_mtime,
+    crew_captain_id = excluded.crew_captain_id,
     crew_rev = excluded.crew_rev
 """)?
 }
 
-pub fn previous(target: viz.core.Target, harness: str, cwd: str) -> Option<Binding> needs { sql.Db } fails { sql.Error } {
+pub fn previous(target: viz.core.Target, harness: str, cwd: str, is_captain: bool = false) -> Option<Binding> needs { sql.Db } fails { sql.Error } {
     let tid = target.thread.value
-    let .Some(row) = sql"SELECT harness, program, cwd, acp_version, session_id, last_turn, brief_rev, brief_file_mtime, crew_rev FROM sessions WHERE thread_id=$tid AND harness=$harness".query_opt<SessionRow>()? else { return .None }
-    if row.cwd != cwd { return .None }
+    let .Some(row) = sql"SELECT harness, program, cwd, acp_version, session_id, last_turn, is_captain, brief_rev, brief_file_mtime, crew_captain_id, crew_rev FROM sessions WHERE thread_id=$tid AND harness=$harness".query_opt<SessionRow>()? else { return .None }
+    if row.cwd != cwd || (row.is_captain == 1u64) != is_captain { return .None }
     .Some(Binding {
         program: row.program.clone(),
         cwd: row.cwd.clone(),
@@ -67,8 +75,10 @@ pub fn previous(target: viz.core.Target, harness: str, cwd: str) -> Option<Bindi
         session: acp.SessionId { value: row.session_id.clone() },
         harness: row.harness.clone(),
         last_turn: row.last_turn,
+        is_captain: row.is_captain == 1u64,
         brief_rev: row.brief_rev,
         brief_file_mtime: row.brief_file_mtime,
+        crew_captain_id: row.crew_captain_id,
         crew_rev: row.crew_rev,
     })
 }

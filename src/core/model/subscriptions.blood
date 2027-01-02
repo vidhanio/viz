@@ -150,14 +150,6 @@ pub fn DiscordChannelId.from_str(raw: str) -> DiscordChannelId fails { std.Malfo
     DiscordChannelId { value: parse_snowflake_u64(raw)? }
 }
 
-impl cli.Value for DiscordChannelId {
-    fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        parse_cli_value(move texts, "a positive Discord channel ID snowflake") { t => (try DiscordChannelId.from_str(t)).ok() }?
-    }
-    fn choices() -> Vec<str> { [] }
-}
-
 /// Validated Discord message snowflake identifier (strictly `> 0`), serialized as a JSON decimal string.
 @sealed
 @derive(Copy, Eq, Ord, Hash, Show)
@@ -181,14 +173,6 @@ pub fn DiscordMessageId.parse(raw: u64) -> DiscordMessageId fails { std.Malforme
 
 pub fn DiscordMessageId.from_str(raw: str) -> DiscordMessageId fails { std.Malformed } {
     DiscordMessageId { value: parse_snowflake_u64(raw)? }
-}
-
-impl cli.Value for DiscordMessageId {
-    fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        parse_cli_value(move texts, "a positive Discord message ID snowflake") { t => (try DiscordMessageId.from_str(t)).ok() }?
-    }
-    fn choices() -> Vec<str> { [] }
 }
 
 /// Validated Discord user snowflake identifier (strictly `> 0`), serialized as a JSON decimal string.
@@ -223,21 +207,8 @@ pub fn DiscordReadLimit.parse(raw: u64) -> DiscordReadLimit fails { std.Malforme
     DiscordReadLimit { value: raw }
 }
 
-pub fn DiscordReadLimit.from_str(raw: str) -> DiscordReadLimit fails { std.Malformed } {
-    let val = parse_snowflake_u64(raw)?
-    DiscordReadLimit.parse(val)?
-}
-
 pub fn DiscordReadLimit.default_page() -> DiscordReadLimit {
     DiscordReadLimit { value: 20u64 }
-}
-
-impl cli.Value for DiscordReadLimit {
-    fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        parse_cli_value(move texts, "an integer between 1 and 100") { t => (try DiscordReadLimit.from_str(t)).ok() }?
-    }
-    fn choices() -> Vec<str> { [] }
 }
 
 /// Validated non-empty trimmed reaction emoji string (no NUL or control bytes).
@@ -249,14 +220,6 @@ pub struct ReactionEmoji { pub value: LabelStr }
 pub fn ReactionEmoji.parse(raw: str) -> ReactionEmoji fails { std.Malformed } {
     if !is_valid_label(raw) { fail std.Malformed { at: 0 } }
     ReactionEmoji { value: LabelStr(raw.clone()) }
-}
-
-impl cli.Value for ReactionEmoji {
-    fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        parse_cli_value(move texts, "a Unicode emoji or custom name:id") { t => (try ReactionEmoji.parse(t.trim())).ok() }?
-    }
-    fn choices() -> Vec<str> { [] }
 }
 
 /// Validated safe single-segment upload filename (no path separators, control bytes, `.`, or `..`).
@@ -280,14 +243,6 @@ pub struct PlatformProfile { pub value: PlatformProfileStr }
 pub fn PlatformProfile.parse(raw: str) -> PlatformProfile fails { std.Malformed } {
     if !is_valid_platform_profile(raw) { fail std.Malformed { at: 0 } }
     PlatformProfile { value: PlatformProfileStr(raw.clone()) }
-}
-
-impl cli.Value for PlatformProfile {
-    fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        parse_cli_value(move texts, "a valid platform profile slug (ASCII [A-Za-z0-9][A-Za-z0-9_-]*)") { t => (try PlatformProfile.parse(t.trim())).ok() }?
-    }
-    fn choices() -> Vec<str> { [] }
 }
 
 /// Qualified reference to a configured platform profile (`<kind>:<profile>`).
@@ -361,7 +316,7 @@ pub struct PlatformInfo {
     @std.Json(omit_empty) pub bound_thread: Option<Target> = .None
 }
 
-/// Structured summary of one Discord channel message returned by `viz discord read`.
+/// Structured summary of one Discord channel message returned by platform message reads.
 @derive(Eq, std.Json)
 pub struct DiscordMessage {
     pub id: DiscordMessageId
@@ -413,7 +368,7 @@ pub fn CaptainNoticeKind.parse(raw: str) -> CaptainNoticeKind fails { std.Malfor
     }
 }
 
-/// Monotonic counter incremented each time a thread/bot's active context is wiped.
+/// Monotonic counter incremented each time a thread's active context is wiped.
 @derive(Copy, Eq, Ord, Hash, Show, std.Json)
 @std.Json(transparent)
 pub struct WipeGeneration { pub value: u64 }

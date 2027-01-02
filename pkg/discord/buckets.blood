@@ -100,6 +100,8 @@ pub linear struct Permit {
     pub route: RouteKey
     priv bucket_key: str
     priv gen: u64
+    priv seq: u64
+    priv consumed_remaining: bool
 }
 
 /// Result of recording a 429 rate-limit response at `now_ns`.
@@ -148,7 +150,8 @@ pub struct BucketManager {
     priv config: BucketConfig
     priv global_limiter: ratelimit.Limiter
     priv global_blocked_until_ns: u64 = 0
-    priv route_buckets: Map<RouteKey, str>
+    priv next_seq: u64 = 1u64
+    priv route_buckets: Map<RouteKey, (str, u64)>
     priv buckets: std.SecureMap<str, BucketState>
 }
 
@@ -159,7 +162,7 @@ pub fn BucketManager.new(key: std.crypto.SipKey, config: BucketConfig = BucketCo
     BucketManager {
         config
         global_limiter
-        route_buckets: Map.new<RouteKey, str>()
+        route_buckets: Map.new<RouteKey, (str, u64)>()
         buckets: std.SecureMap.with_key<str, BucketState>(key)
     }
 }
@@ -171,9 +174,17 @@ pub fn BucketManager.bucket_count(m: BucketManager) -> u64 { m.buckets.len() }
 
 priv fn BucketManager.key_for(m: BucketManager, route: RouteKey) -> str {
     match m.route_buckets.get_view(route) {
-        .Some(bucket) => scoped_bucket_key(bucket.to_owned(), route.channel_id())
+        .Some(entry) => scoped_bucket_key(entry.0, route.channel_id())
         .None => route_default_key(route)
     }
+}
+
+priv fn BucketManager.update_route_bucket(mut m: BucketManager, route: RouteKey, bucket: str, permit_seq: u64) -> bool {
+    if m.route_buckets.get_view(route) is .Some(entry) && permit_seq < entry.1 {
+        return false
+    }
+    m.route_buckets.insert(route, (bucket.clone(), permit_seq))
+    true
 }
 
 priv fn BucketManager.dec_in_flight(mut m: BucketManager, key: str) -> u32 {
@@ -234,8 +245,10 @@ pub fn BucketManager.acquire(mut m: BucketManager, route: RouteKey, now_ns: u64)
         st.remaining = .Some(rem - 1u32)
         st.in_flight = st.in_flight.saturating_add(1u32)
         let permit_gen = st.gen
+        let permit_seq = m.next_seq
+        m.next_seq = m.next_seq.saturating_add(1u64)
         m.buckets.insert(key.clone(), st)
-        return Permit { route, bucket_key: key, gen: permit_gen }
+        return Permit { route, bucket_key: key, gen: permit_gen, seq: permit_seq, consumed_remaining: true }
     }
 
     let lim = st.limiter ?? ratelimit.Limiter.new(
@@ -246,8 +259,10 @@ pub fn BucketManager.acquire(mut m: BucketManager, route: RouteKey, now_ns: u64)
             st.limiter = .Some(lim)
             st.in_flight = st.in_flight.saturating_add(1u32)
             let permit_gen = st.gen
+            let permit_seq = m.next_seq
+            m.next_seq = m.next_seq.saturating_add(1u64)
             m.buckets.insert(key.clone(), st)
-            Permit { route, bucket_key: key, gen: permit_gen }
+            Permit { route, bucket_key: key, gen: permit_gen, seq: permit_seq, consumed_remaining: false }
         }
         .Denied { retry_after_ns } => {
             m.global_limiter.cancel(now_ns, gres)
@@ -260,16 +275,24 @@ pub fn BucketManager.acquire(mut m: BucketManager, route: RouteKey, now_ns: u64)
     }
 }
 
-/// Cancels an acquired permit without response headers (e.g. transport error, timeout, or shutdown).
+/// Cancels an acquired permit without response headers (e.g. transport error, timeout, or shutdown),
+/// decrementing in-flight count and restoring `remaining` if the bucket generation has not advanced.
 pub fn BucketManager.cancel(mut m: BucketManager, move permit: Permit) {
-    let Permit { bucket_key, .. } = move permit
-    let _ = m.dec_in_flight(bucket_key)
+    let Permit { bucket_key, gen: permit_gen, consumed_remaining, .. } = move permit
+    let .Some(st) = m.buckets.get_cloned_str(bucket_key) else { return }
+    st.in_flight = st.in_flight.saturating_sub(1u32)
+    if consumed_remaining && st.gen == permit_gen {
+        if st.remaining is .Some(rem) {
+            st.remaining = .Some(rem.saturating_add(1u32))
+        }
+    }
+    m.buckets.insert(bucket_key, st)
 }
 
 /// Consumes an acquired permit upon receiving a non-429 response and updates fixed-window state
 /// from Discord's `X-RateLimit-*` headers, subtracting still-outstanding in-flight permits.
 pub fn BucketManager.complete(mut m: BucketManager, move permit: Permit, headers: BucketHeaders, now_ns: u64) {
-    let Permit { route, bucket_key, gen: permit_gen } = move permit
+    let Permit { route, bucket_key, gen: permit_gen, seq: permit_seq, .. } = move permit
     let remaining_in_flight = m.dec_in_flight(bucket_key)
 
     if headers.bucket is .Some(bucket) && !bucket.is_empty() {
@@ -282,7 +305,9 @@ pub fn BucketManager.complete(mut m: BucketManager, move permit: Permit, headers
         } else {
             (0u64, 0u64)
         }
-        m.route_buckets.insert(route, bucket.clone())
+        if !m.update_route_bucket(route, bucket, permit_seq) {
+            return
+        }
         let st = m.buckets.get_cloned_str(target_key) ?? BucketState {}
         let changed = false
         if prev_blocked_until > st.blocked_until_ns {
@@ -317,7 +342,7 @@ pub fn BucketManager.complete(mut m: BucketManager, move permit: Permit, headers
                     || (prev_rem == .Some(0u32) && now_ns < prev_reset)
             }
             let is_stale_higher = is_stale_gen || match prev_rem {
-                .Some(pr) => (now_ns < prev_reset || reset_at_ns <= prev_reset) && effective_rem > pr
+                .Some(pr) => now_ns < prev_reset && reset_at_ns <= prev_reset && effective_rem > pr
                 .None => false
             }
             if !is_stale_higher {
@@ -357,7 +382,7 @@ pub fn BucketManager.rate_limited(
     now_ns: u64,
     bucket: Option<str> = .None,
 ) -> RetryDecision {
-    let Permit { route, bucket_key, .. } = move permit
+    let Permit { route, bucket_key, seq: permit_seq, .. } = move permit
     let remaining_in_flight = m.dec_in_flight(bucket_key)
 
     let wait_ns = clamp_retry_ms_to_ns(retry_after_ms, m.config.min_retry_ns, m.config.max_retry_ns)
@@ -366,9 +391,11 @@ pub fn BucketManager.rate_limited(
         .Global => m.global_blocked_until_ns = std.num.max(m.global_blocked_until_ns, until)
         .User => {
             let target_key = if bucket is .Some(b) && !b.is_empty() {
-                let scoped = scoped_bucket_key(b, route.channel_id())
-                m.route_buckets.insert(route, b.clone())
-                scoped
+                if m.update_route_bucket(route, b, permit_seq) {
+                    scoped_bucket_key(b, route.channel_id())
+                } else {
+                    m.key_for(route)
+                }
             } else {
                 m.key_for(route)
             }
@@ -424,7 +451,7 @@ pub fn BucketManager.prune_idle(mut m: BucketManager, now_ns: u64) -> u64 {
     let stale_routes: Vec<RouteKey> = []
     for r in m.route_buckets.keys_view() {
         let keep = match m.route_buckets.get_view(r) {
-            .Some(bucket) => m.buckets.get_view_str(scoped_bucket_key(bucket.to_owned(), r.channel_id())).is_some()
+            .Some(entry) => m.buckets.get_view_str(scoped_bucket_key(entry.0, r.channel_id())).is_some()
             .None => false
         }
         if !keep { stale_routes.push(r) }

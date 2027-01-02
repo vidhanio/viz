@@ -245,24 +245,6 @@ pub enum TaskSelector {
     ById(TaskId)
 }
 
-pub fn TaskSelector.parse(raw: str) -> TaskSelector fails { std.Malformed } {
-    if raw.starts_with("tool/") {
-        return .Exact { kind: .Tool, id: TaskId.parse(raw[5..raw.len()].clone())? }
-    }
-    if raw.starts_with("terminal/") {
-        return .Exact { kind: .Terminal, id: TaskId.parse(raw[9..raw.len()].clone())? }
-    }
-    .ById(TaskId.parse(raw)?)
-}
-
-impl cli.Value for TaskSelector {
-    fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        parse_cli_value(move texts, "a task selector: ID, tool/ID, or terminal/ID") { t => (try TaskSelector.parse(t.trim())).ok() }?
-    }
-    fn choices() -> Vec<str> { [] }
-}
-
 /// Identifier of a live tool or terminal task reported by an agent worker.
 @sealed
 @derive(Eq, Ord, Hash, Show, std.Json)

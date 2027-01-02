@@ -1442,13 +1442,17 @@ priv fn dst_resync_flaky(
         dst_close_sse(router, DST_FLAKY_CONN, std.sys.Clock.now())
     }
     let cursor = w.c_flaky.snapshot().sync_seq
-    let inc = if force_stale_incarnation {
-        viz.core.EventIncarnation.from_random_u64(w.c_flaky.snapshot().incarnation.value + 999u64)
+    let inc: Option<viz.core.EventIncarnation> = if force_stale_incarnation {
+        let cur_val: u64 = match w.c_flaky.snapshot().incarnation {
+            .Some(existing) => existing.value
+            .None => 0u64
+        }
+        .Some(viz.core.EventIncarnation.from_random_u64(cur_val + 999u64))
     } else {
         w.c_flaky.snapshot().incarnation
     }
     w.next_sse_req_id += 1u64
-    let status = dst_open_sse(router, DST_FLAKY_CONN, .Some(cursor), .Some(inc), w.next_sse_req_id, std.sys.Clock.now())?
+    let status = dst_open_sse(router, DST_FLAKY_CONN, .Some(cursor), inc, w.next_sse_req_id, std.sys.Clock.now())?
     if status != 200u16 {
         return .Err(DstErr { kind: "http_events_status", detail: "GET /v1/events -> $status" })
     }
@@ -3247,10 +3251,10 @@ priv fn dst_run_memory_tape(
             w.c_flaky.observe(init_snap.clone())
 
             // Subscribe both clients through REAL VizExchange.handle + on_send!
-            if dst_open_sse(router, DST_LIVE_CONN, .Some(init_snap.sync_seq), .Some(init_snap.incarnation), 1u64, std.sys.Clock.now()) is .Err(e) {
+            if dst_open_sse(router, DST_LIVE_CONN, .Some(init_snap.sync_seq), init_snap.incarnation, 1u64, std.sys.Clock.now()) is .Err(e) {
                 return dst_fail(mut rt, e.kind, e.detail)
             }
-            if dst_open_sse(router, DST_FLAKY_CONN, .Some(init_snap.sync_seq), .Some(init_snap.incarnation), 2u64, std.sys.Clock.now()) is .Err(e) {
+            if dst_open_sse(router, DST_FLAKY_CONN, .Some(init_snap.sync_seq), init_snap.incarnation, 2u64, std.sys.Clock.now()) is .Err(e) {
                 return dst_fail(mut rt, e.kind, e.detail)
             }
             w.next_sse_req_id = 3u64
@@ -3583,8 +3587,8 @@ priv fn dst_run_simdisk_tape(
                         let w = DstWorld.new(1u64)
                         let .Ok(init_snap) = dst_http_snapshot(srv) else { return dst_fail(mut rt, "sd_init_snap", "init snapshot failed") }
                         w.c_live.observe(init_snap.clone()); w.c_flaky.observe(init_snap.clone())
-                        let _ = dst_open_sse(router, DST_LIVE_CONN, .Some(init_snap.sync_seq), .Some(init_snap.incarnation), 1u64, std.sys.Clock.now())
-                        let _ = dst_open_sse(router, DST_FLAKY_CONN, .Some(init_snap.sync_seq), .Some(init_snap.incarnation), 2u64, std.sys.Clock.now())
+                        let _ = dst_open_sse(router, DST_LIVE_CONN, .Some(init_snap.sync_seq), init_snap.incarnation, 1u64, std.sys.Clock.now())
+                        let _ = dst_open_sse(router, DST_FLAKY_CONN, .Some(init_snap.sync_seq), init_snap.incarnation, 2u64, std.sys.Clock.now())
                         w.next_sse_req_id = 3u64
                         let _ = dst_drain_sse(mut w, srv, false)
 
@@ -3756,8 +3760,8 @@ priv fn dst_run_simdisk_tape(
                     let rev_before_b2 = after_receipt_snap.revision.value
                     w2.c_live.observe(after_receipt_snap.clone())
                     w2.c_flaky.observe(after_receipt_snap.clone())
-                    let _ = dst_open_sse(router2, DST_LIVE_CONN, .Some(after_receipt_snap.sync_seq), .Some(after_receipt_snap.incarnation), 1u64, std.sys.Clock.now())
-                    let _ = dst_open_sse(router2, DST_FLAKY_CONN, .Some(after_receipt_snap.sync_seq), .Some(after_receipt_snap.incarnation), 2u64, std.sys.Clock.now())
+                    let _ = dst_open_sse(router2, DST_LIVE_CONN, .Some(after_receipt_snap.sync_seq), after_receipt_snap.incarnation, 1u64, std.sys.Clock.now())
+                    let _ = dst_open_sse(router2, DST_FLAKY_CONN, .Some(after_receipt_snap.sync_seq), after_receipt_snap.incarnation, 2u64, std.sys.Clock.now())
                     w2.next_sse_req_id = 3u64
                     let _ = dst_drain_sse(mut w2, srv2, false)
                     for conv in after_receipt_snap.catalog.threads { w2.threads.push(conv.target) }
@@ -3844,8 +3848,8 @@ test "DST pinned regressions: delayed steer, premature Ended, complete agent_mes
                 let .Ok(init_snap) = dst_http_snapshot(srv) else { assert false; return }
                 w.c_live.observe(init_snap.clone())
                 w.c_flaky.observe(init_snap.clone())
-                assert dst_open_sse(router, DST_LIVE_CONN, .Some(init_snap.sync_seq), .Some(init_snap.incarnation), 1u64, std.sys.Clock.now()) == .Ok(200u16)
-                assert dst_open_sse(router, DST_FLAKY_CONN, .Some(init_snap.sync_seq), .Some(init_snap.incarnation), 2u64, std.sys.Clock.now()) == .Ok(200u16)
+                assert dst_open_sse(router, DST_LIVE_CONN, .Some(init_snap.sync_seq), init_snap.incarnation, 1u64, std.sys.Clock.now()) == .Ok(200u16)
+                assert dst_open_sse(router, DST_FLAKY_CONN, .Some(init_snap.sync_seq), init_snap.incarnation, 2u64, std.sys.Clock.now()) == .Ok(200u16)
                 w.next_sse_req_id = 3u64
                 assert dst_drain_sse(mut w, srv, false).is_ok()
 

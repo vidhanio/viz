@@ -11,8 +11,23 @@ namespace viz.runtime
 
 pub const UNANSWERED_PROMPT: str = "Your turn ended without calling message_user, so the user saw no reply. Answer their message now with message_user."
 pub const MOVED_PROMPT: str = "The user changed which threads you run."
+pub const CREW_RULES_CLEARED: str = "## Crew Rules\n(cleared — previous crew rules no longer apply)"
 
-priv const MAX_SAID_NOTICES: u64 = 10u64
+/// Exhaustive Layer 1/2 prompt context resolved for a dispatched thread turn.
+@derive(Eq)
+pub enum PromptContext {
+    Plain
+    Captain {
+        brief: str
+        brief_rev: u64
+        brief_file_mtime: u64
+    }
+    Crew {
+        captain_id: viz.core.Thread
+        instructions: str
+        rev: u64
+    }
+}
 
 pub const CAPTAIN_BRIEF: str = """
 # Captain Operating Brief
@@ -83,7 +98,7 @@ pub fn compose_crew_rules(crew_instructions: str) -> Option<str> {
     .Some("## Crew Rules\n$trimmed")
 }
 
-/// Formats pending `captain_notices` (taken, given_back, and latest 10 direct worker chats).
+/// Formats all pending `captain_notices` (taken, given_back, and direct worker chats).
 pub fn format_untold_notices(notices: [CaptainNotice]) -> str {
     if notices.is_empty() { return "" }
     let taken_lines: Vec<str> = []
@@ -104,9 +119,7 @@ pub fn format_untold_notices(notices: [CaptainNotice]) -> str {
         sections.push("The user took these threads back from your management:\n${std.text.join(given_back_lines, "\n")}")
     }
     if !said_all.is_empty() {
-        let start = if said_all.len() > MAX_SAID_NOTICES { said_all.len() - MAX_SAID_NOTICES } else { 0u64 }
-        let recent = said_all.slice(start, said_all.len())
-        sections.push("The user wrote directly to your worker threads:\n${std.text.join(recent, "\n")}")
+        sections.push("The user wrote directly to your worker threads:\n${std.text.join(said_all, "\n")}")
     }
     std.text.join(sections, "\n\n")
 }

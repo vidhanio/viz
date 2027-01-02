@@ -303,7 +303,7 @@ test "R6 AcpPool.sweep_idle respects runner can_evict_idle directly" {
             dispatched_selection: viz.core.AgentSelection {}, session_gen: viz.core.SessionGen { value: 2 }, version: .V2,
         })
         // Mark s1 busy via an in-flight side RPC so can_evict_idle() is false even with an old idle_since_ns.
-        s1.pending_rpcs.insert(acp.RequestId { value: 7 }, .Config)
+        s1.pending_rpcs.insert(acp.RequestId { value: 7 }, .Config { deadline: 1_000_000_000u64 })
         pool.push(AcpRunner {
             core: s1, proc: AcpProcId { value: 1 }, pid: 1u32, idle_since_ns: .Some(10u64),
             frames: FrameQueue.new(), stderr_tail: StderrTail.new(64u64),

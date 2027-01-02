@@ -622,10 +622,9 @@ pub layer LiveDiscordTransport(bus: LiveDiscordBus): DiscordTransport needs { ht
             let .Some(idx) = tbl.find(handle) else { return false }
             match tbl.slots[idx].send_tx.try_send(.Text(frame.clone())) {
                 .Ok(_) => true
-                .Err(_) => {
-                    tbl.remove_at(idx)
-                    false
-                }
+                // Keep the handle slot intact so `ws_poll` can drain any buffered
+                // `.Closed(Some(4004|4014))` frame from `ev_rx` first!
+                .Err(_) => false
             }
         }
         if !ok {

@@ -283,7 +283,7 @@ pub fn SystemdBridge.notify_stopping(mut b: SystemdBridge, status: Option<str> =
     if b.phase == .Stopping { fail .Protocol("invalid stopping transition") }
     b.phase = .Stopping
     if b.notify_socket.is_none() { return .Disabled }
-    PendingNotify { control_arg: "--stopping", status: status.clone(), is_ready: false }.send()
+    PendingNotify { control_arg: "STOPPING=1", status: status.clone(), is_ready: false }.send()
 }
 
 pub fn SystemdBridge.notify_watchdog_if_due(mut b: SystemdBridge, now_usec: u64) -> bool needs { std.sys.Process } {

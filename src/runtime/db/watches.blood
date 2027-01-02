@@ -17,12 +17,6 @@ priv struct WatchTargetRow {
     priv observed: u64
 }
 
-@derive(Copy, sql.Row)
-priv struct ParentInfoRow {
-    priv parent_id: Option<u64>
-    priv project_id: Option<u64>
-}
-
 @derive(sql.Row)
 priv struct ActiveWatchMatchRow {
     priv id: u64
@@ -153,11 +147,9 @@ fn apply_child_events_tx(
             continue
         }
         let src_tid = source.thread.value
-        if tx.query_opt<ParentInfoRow>(sql"SELECT parent_id, project_id FROM threads WHERE id=$src_tid")? is .Some(pinfo) {
-            if pinfo.parent_id is .Some(parent_tid) {
-                let parent_target = target_from_cols(pinfo.project_id, parent_tid)
-                enqueue_wakeup_if_eligible_tx(mut tx, parent_target, source, revision, trigger, summary, at)?
-            }
+        if tx.query_opt<TargetColsRow>(sql"SELECT par.project_id, par.id FROM threads t JOIN threads par ON par.id = t.parent_id WHERE t.id=$src_tid")? is .Some(par) {
+            let parent_target = target_from_cols(par.project_id, par.id)
+            enqueue_wakeup_if_eligible_tx(mut tx, parent_target, source, revision, trigger, summary, at)?
         }
         let matches = tx.query_as<ActiveWatchMatchRow>(sql"SELECT w.id, sub.project_id AS subscriber_project, w.subscriber_thread, w.mode, wt.observed FROM watches w JOIN watch_targets wt ON wt.watch_id = w.id JOIN threads sub ON sub.id = w.subscriber_thread WHERE w.active = 1 AND wt.target_thread = $src_tid ORDER BY w.id ASC")?
         for m in matches {
@@ -261,19 +253,22 @@ priv fn tx_relay_message(
 ) -> TxMutation needs { sql.Db } fails { sql.Error, viz.core.Refusal } {
     let .Some(from_target) = resolve_thread_tx(mut tx, from)? else { fail viz.core.Refusal.UnknownThread }
     check_thread_writable_tx(mut tx, from_target)?
-    let .Some(to_target) = resolve_thread_tx(mut tx, to)? else { fail viz.core.Refusal.UnknownThread }
-    check_thread_writable_tx(mut tx, to_target)?
+    let .Some((to_target, to_flags)) = resolve_thread_flags_tx(mut tx, to)? else { fail viz.core.Refusal.UnknownThread }
+    if to_flags.archived == 1 { fail viz.core.Refusal.Archived }
     if from_target == to_target { fail viz.core.Refusal.Invalid }
     if body.trim().is_empty() || body.contains("\0") { fail viz.core.Refusal.Invalid }
-    let msg = RelayedMessage {
-        from: from_target,
-        to: to_target,
-        revision,
-        body: body.clone(),
-        at: now,
+    if to_flags.paused == 1 {
+        let msg = RelayedMessage {
+            from: from_target,
+            to: to_target,
+            revision,
+            body: body.clone(),
+            at: now,
+        }
+        index_relayed_message(mut tx, op, msg)?
+    } else {
+        enqueue_wakeup_if_eligible_tx(mut tx, to_target, from_target, revision, .DirectMessage, body, now)?
     }
-    index_relayed_message(mut tx, op, msg)?
-    enqueue_wakeup_if_eligible_tx(mut tx, to_target, from_target, revision, .DirectMessage, body, now)?
     TxMutation {
         deltas: [.Revision(revision)],
     }

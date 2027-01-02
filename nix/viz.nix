@@ -19,6 +19,7 @@ buildBloodPackage {
   entry = "viz.main";
 
   nativeBuildInputs = [ makeWrapper ];
+  nativeCheckInputs = [ git ];
 
   src = lib.fileset.toSource {
     root = ../.;

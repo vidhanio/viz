@@ -99,17 +99,22 @@ test "Runtime.tick_timers backs off overdue repeating timer on transient EIO and
             provide { TransientZoneFs(true, dir.path(), zone_file) } {
                 assert(r.tick_timers(due, mono0)?.is_empty())
                 assert(!r.store.missing_zones.contains(tz))
-                assert(r.tz_retry_after.lookup(tz) == .Some(mono0 + TZ_TRANSIENT_RETRY_NS))
+                assert(r.store.tz_retry_after.lookup(tz) == .Some(mono0 + TZ_TRANSIENT_RETRY_NS))
+                // During backoff window, tick_probe MUST report has_due_timer == 0 (no 5ms spin)!
+                assert(r.tick_probe(due, mono0)?.has_due_timer == 0u64)
+                assert(r.tick_probe(due, mono0 + 2_000_000_000u64)?.has_due_timer == 0u64)
 
                 assert(r.tick_timers(due, mono0 + 2_000_000_000u64)?.is_empty())
-                assert(r.tz_retry_after.lookup(tz) == .Some(mono0 + TZ_TRANSIENT_RETRY_NS))
+                assert(r.store.tz_retry_after.lookup(tz) == .Some(mono0 + TZ_TRANSIENT_RETRY_NS))
             }
 
             provide { TransientZoneFs(false, dir.path(), zone_file) } {
+                // Once backoff expires, tick_probe reports has_due_timer == 1 again!
+                assert(r.tick_probe(due, mono0 + TZ_TRANSIENT_RETRY_NS)?.has_due_timer == 1u64)
                 let fired = r.tick_timers(due, mono0 + TZ_TRANSIENT_RETRY_NS)?
                 assert(fired.len() == 1 && fired[0].0 == t1)
                 assert(r.zones.contains(tz))
-                assert(!r.tz_retry_after.contains(tz))
+                assert(!r.store.tz_retry_after.contains(tz))
                 let s_after = r.snapshot()?
                 assert(s_after.turns.len() == 1 && s_after.turns[0].prompt == "Transient ping")
             }

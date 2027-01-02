@@ -163,6 +163,7 @@ pub fn load_turn_digests(
     let cur_rev: u64 = 0
     let cur_prompt = ""
     let cur_reply = ""
+    let has_captain_reply = false
     let cur_status: viz.core.Status = .Accepted
     for row in rows {
         if !has_cur || row.turn != cur_rev {
@@ -171,6 +172,7 @@ pub fn load_turn_digests(
             cur_rev = row.turn
             cur_prompt = ""
             cur_reply = ""
+            has_captain_reply = false
             cur_status = .Accepted
         }
         match EntryKind.from_str(row.kind)? {
@@ -182,8 +184,16 @@ pub fn load_turn_digests(
                     cur_prompt.push(row.body)
                 }
             }
-            .Assistant => if cur_reply.is_empty() { cur_reply = row.body.clone() }
-            .CaptainMessage => cur_reply = row.body.clone()
+            .Assistant => if !has_captain_reply && cur_reply.is_empty() { cur_reply = row.body.clone() }
+            .CaptainMessage => {
+                if !has_captain_reply {
+                    cur_reply = row.body.clone()
+                    has_captain_reply = true
+                } else if !row.body.is_empty() {
+                    cur_reply.push(" | ")
+                    cur_reply.push(row.body)
+                }
+            }
             kind => if EntryKind.to_contract(kind) is .State(st) { cur_status = st }
         }
     }

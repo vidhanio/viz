@@ -620,7 +620,7 @@ pub fn apply_sse_frame(
                 fail .Transport(.Incompatible("server store instance changed during SSE stream"))
             }
             let snap = client.snapshot()
-            if h.incarnation != snap.incarnation || h.machine != snap.machine || h.sync_seq < snap.sync_seq {
+            if snap.incarnation != .Some(h.incarnation) || h.machine != snap.machine || h.sync_seq < snap.sync_seq {
                 client.invalidate_sync()
                 return .NeedsResync
             }
@@ -632,7 +632,7 @@ pub fn apply_sse_frame(
         }
         .Delta { incarnation, seq, delta } => {
             let snap = client.snapshot()
-            if incarnation is .Some(inc) && inc != snap.incarnation {
+            if incarnation.is_some() && snap.incarnation != incarnation {
                 client.invalidate_sync()
                 return .NeedsResync
             }

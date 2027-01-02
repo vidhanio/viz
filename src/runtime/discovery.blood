@@ -187,7 +187,19 @@ pub fn ConfigSyncState.is_waiting(s: ConfigSyncState) -> bool {
     s.phase is .WaitingModel | .WaitingEffort
 }
 
-priv fn merge_discovered_harness(spec: viz.core.HarnessSpec, version: u64, options: [std.json.Value], steering: bool = false) -> Option<viz.core.HarnessSpec> {
+@derive(Copy)
+priv struct DiscoveryAllowlistLocks {
+    priv models: bool = false
+    priv efforts: bool = false
+}
+
+priv fn merge_discovered_harness(
+    spec: viz.core.HarnessSpec,
+    version: u64,
+    options: [std.json.Value],
+    steering: bool = false,
+    locks: DiscoveryAllowlistLocks = DiscoveryAllowlistLocks {},
+) -> Option<viz.core.HarnessSpec> {
     let next = spec.clone()
     let changed = false
     if next.acp_version != .Some(version) {
@@ -200,11 +212,13 @@ priv fn merge_discovered_harness(spec: viz.core.HarnessSpec, version: u64, optio
     }
     for opt in extract_config_options(options) {
         if opt.is_model {
-            for val in opt.values {
-                if (try viz.core.ModelName.parse(val)).ok() is .Some(mn) {
-                    if !next.models.contains(mn) {
-                        next.models.push(mn)
-                        changed = true
+            if !locks.models {
+                for val in opt.values {
+                    if (try viz.core.ModelName.parse(val)).ok() is .Some(mn) {
+                        if !next.models.contains(mn) {
+                            next.models.push(mn)
+                            changed = true
+                        }
                     }
                 }
             }
@@ -217,11 +231,13 @@ priv fn merge_discovered_harness(spec: viz.core.HarnessSpec, version: u64, optio
                 }
             }
         } else {
-            for val in opt.values {
-                if (try viz.core.EffortLevel.parse(val)).ok() is .Some(en) {
-                    if !next.efforts.contains(en) {
-                        next.efforts.push(en)
-                        changed = true
+            if !locks.efforts {
+                for val in opt.values {
+                    if (try viz.core.EffortLevel.parse(val)).ok() is .Some(en) {
+                        if !next.efforts.contains(en) {
+                            next.efforts.push(en)
+                            changed = true
+                        }
                     }
                 }
             }
@@ -244,7 +260,11 @@ pub fn Runtime.record_discovered_version(mut r: Runtime, harness_name: str, vers
         let agents = r.store.agents_view()
         if (try viz.core.HarnessName.parse(harness_name)).ok() is .Some(name) {
             if agents.find_harness(name) is .Some(spec) {
-                merge_discovered_harness(spec, version, options, steering)
+                let locks = DiscoveryAllowlistLocks {
+                    models: r.store.models_locked(name),
+                    efforts: r.store.efforts_locked(name),
+                }
+                merge_discovered_harness(spec, version, options, steering, locks)
             } else {
                 .None
             }

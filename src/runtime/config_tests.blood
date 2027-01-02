@@ -233,6 +233,27 @@ test "merge_discovered_harness extracts flat and grouped ACP configOptions" {
 
     // Re-applying identical options produces no update and does not bump generation.
     assert merge_discovered_harness(merged, 2, arr.view_of()).is_none()
+
+    // Explicitly configured allowlists (lock_models / lock_efforts) are NOT expanded by discovery.
+    let locked_base = viz.core.HarnessSpec {
+        name: viz.core.HarnessName.parse("alpha")?
+        models: [viz.core.ModelName.parse("m1")?]
+        efforts: [viz.core.EffortLevel.parse("high")?]
+    }
+    let .Some(locked_merged) = merge_discovered_harness(
+        locked_base,
+        2,
+        arr.view_of(),
+        true,
+        DiscoveryAllowlistLocks { models: true, efforts: true },
+    ) else {
+        assert false
+        return
+    }
+    assert locked_merged.models == [viz.core.ModelName.parse("m1")?]
+    assert locked_merged.efforts == [viz.core.EffortLevel.parse("high")?]
+    assert locked_merged.default_model.is_none()
+    assert locked_merged.default_effort.is_none()
 }
 
 test "unified single-parse config validates harnesses, sessions, discord, and machines" {

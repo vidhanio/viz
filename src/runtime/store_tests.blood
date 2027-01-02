@@ -8,9 +8,7 @@ priv fn submit_cmd(
     repeating_next_due: Option<viz.core.Timestamp> = .None,
 ) -> viz.core.Reply needs { sql.Db } fails { sql.Error } {
     let raw_hash = cmd.hash()
-    let (canon_cmd, blobs_ok) = canonicalize_command_blobs(cmd)?
-    let blobs: BlobCheck = if blobs_ok { .Available } else { .Missing }
-    s.submit(canon_cmd, now, directory_ok, repeating_next_due, blobs, .Some(raw_hash))?.reply
+    s.submit(cmd, now, directory_ok, repeating_next_due, .Some(raw_hash))?.reply
 }
 
 priv fn send_test_cmd(mut store: Store, machine: viz.core.Machine, seq: u64, intent: viz.core.Intent) -> viz.core.Reply needs { sql.Db } fails { sql.Error } {
