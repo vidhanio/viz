@@ -39,6 +39,12 @@ priv struct TargetColsRow {
     priv id: u64
 }
 
+@derive(Copy, sql.Row)
+priv struct ThreadEdgeRow {
+    priv id: u64
+    priv parent_id: u64
+}
+
 @derive(sql.Row)
 priv struct ThreadFlagsRow {
     priv project_id: Option<u64>
@@ -108,13 +114,18 @@ fn thread_exists(target: viz.core.Target) -> bool needs { sql.Db } fails { sql.E
     }
 }
 
-fn thread_flags_tx(mut tx: sql.Tx, target: viz.core.Target) -> Option<ThreadFlagsRow> needs { sql.Db } fails { sql.Error } {
-    if !valid_sql_id(target.thread.value) { return .None }
-    let tid = target.thread.value
+fn resolve_thread_flags_tx(mut tx: sql.Tx, thread: viz.core.Thread) -> Option<(viz.core.Target, ThreadFlagsRow)> needs { sql.Db } fails { sql.Error } {
+    if !valid_sql_id(thread.value) { return .None }
+    let tid = thread.value
     let .Some(row) = tx.query_opt<ThreadFlagsRow>(sql"SELECT project_id, archived, paused, halted, kind, wipe_gen, context_since FROM threads WHERE id=$tid")? else {
         return .None
     }
-    if target_from_cols(row.project_id, tid) != target { return .None }
+    .Some((target_from_cols(row.project_id, tid), row))
+}
+
+fn thread_flags_tx(mut tx: sql.Tx, target: viz.core.Target) -> Option<ThreadFlagsRow> needs { sql.Db } fails { sql.Error } {
+    let .Some((found, row)) = resolve_thread_flags_tx(mut tx, target.thread)? else { return .None }
+    if found != target { return .None }
     .Some(row)
 }
 
@@ -126,20 +137,6 @@ fn check_thread_writable_tx(mut tx: sql.Tx, target: viz.core.Target) needs { sql
 fn thread_halted_tx(mut tx: sql.Tx, target: viz.core.Target) -> bool needs { sql.Db } fails { sql.Error } {
     match thread_flags_tx(mut tx, target)? {
         .Some(f) => f.halted == 1
-        .None => false
-    }
-}
-
-fn thread_archived_tx(mut tx: sql.Tx, target: viz.core.Target) -> bool needs { sql.Db } fails { sql.Error } {
-    match thread_flags_tx(mut tx, target)? {
-        .Some(f) => f.archived == 1
-        .None => true
-    }
-}
-
-fn thread_paused_tx(mut tx: sql.Tx, target: viz.core.Target) -> bool needs { sql.Db } fails { sql.Error } {
-    match thread_flags_tx(mut tx, target)? {
-        .Some(f) => f.paused == 1
         .None => false
     }
 }
@@ -162,19 +159,36 @@ fn subtree_targets_tx(mut tx: sql.Tx, scope: viz.core.Scope) -> Vec<viz.core.Tar
         }
         .Thread(tid) => {
             let .Some(root) = resolve_thread_tx(mut tx, tid)? else { return [] }
+            let root_id = root.thread.value
+            // bsqlite does not support WITH RECURSIVE: probe immediate children via threads_by_parent
+            // (1 indexed query for leaf threads), then load same-project parent edges in 1 query for subtrees.
+            let direct = tx.query_as<TargetColsRow>(sql"SELECT project_id, id FROM threads WHERE parent_id=$root_id ORDER BY id ASC")?
+            if direct.is_empty() { return [root] }
+            let edges = match root.project {
+                .Some(pid) => {
+                    let p = pid.value
+                    tx.query_as<ThreadEdgeRow>(sql"SELECT id, parent_id FROM threads WHERE project_id=$p AND parent_id IS NOT NULL ORDER BY id ASC")?
+                }
+                .None => tx.query_as<ThreadEdgeRow>(sql"SELECT id, parent_id FROM threads WHERE project_id IS NULL AND parent_id IS NOT NULL ORDER BY id ASC")?
+            }
+            let by_parent = Map.new<u64, Vec<u64>>()
+            for e in edges {
+                let list = by_parent.remove(e.parent_id) ?? []
+                list.push(e.id)
+                by_parent.insert(e.parent_id, move list)
+            }
             let out: Vec<viz.core.Target> = [root]
             let visited = Set.new<u64>()
-            let _ = visited.insert(root.thread.value)
+            let _ = visited.insert(root_id)
             let idx: u64 = 0
             while idx < out.len() {
-                let cur = out[idx]
+                let cur_id = out[idx].thread.value
                 idx += 1
-                let cur_id = cur.thread.value
-                let children = tx.query_as<TargetColsRow>(sql"SELECT project_id, id FROM threads WHERE parent_id=$cur_id ORDER BY id ASC")?
-                for ch in children {
-                    let ch_target = target_from_cols(ch.project_id, ch.id)
-                    if ch_target.project == cur.project && visited.insert(ch.id) {
-                        out.push(ch_target)
+                if by_parent.get_view(cur_id) is .Some(children) {
+                    for ch_id in children {
+                        if visited.insert(ch_id) {
+                            out.push(viz.core.Target { project: root.project, thread: viz.core.Thread { value: ch_id } })
+                        }
                     }
                 }
             }
@@ -186,22 +200,22 @@ fn subtree_targets_tx(mut tx: sql.Tx, scope: viz.core.Scope) -> Vec<viz.core.Tar
 fn check_not_busy_tx(mut tx: sql.Tx, scope: viz.core.Scope) needs { sql.Db } fails { sql.Error, viz.core.Refusal } {
     match scope {
         .All => {
-            if tx.scalar<u64>(sql"SELECT COUNT(*) FROM turns WHERE pending=1")? > 0 { fail viz.core.Refusal.Busy }
-            if tx.scalar<u64>(sql"SELECT COUNT(*) FROM queue WHERE state='steering'")? > 0 { fail viz.core.Refusal.Busy }
+            if tx.scalar_opt<u64>(sql"SELECT 1 FROM turns WHERE pending=1 LIMIT 1")?.is_some() { fail viz.core.Refusal.Busy }
+            if tx.scalar_opt<u64>(sql"SELECT 1 FROM queue WHERE state='steering' LIMIT 1")?.is_some() { fail viz.core.Refusal.Busy }
         }
         .Project(pid) => {
             let p = pid.value
-            if tx.scalar<u64>(sql"SELECT COUNT(*) FROM turns tu JOIN threads t ON t.id = tu.thread_id WHERE t.project_id=$p AND tu.pending=1")? > 0 {
+            if tx.scalar_opt<u64>(sql"SELECT 1 FROM turns tu JOIN threads t ON t.id = tu.thread_id WHERE tu.pending=1 AND t.project_id=$p LIMIT 1")?.is_some() {
                 fail viz.core.Refusal.Busy
             }
-            if tx.scalar<u64>(sql"SELECT COUNT(*) FROM queue q JOIN threads t ON t.id = q.thread_id WHERE t.project_id=$p AND q.state='steering'")? > 0 {
+            if tx.scalar_opt<u64>(sql"SELECT 1 FROM queue q JOIN threads t ON t.id = q.thread_id WHERE q.state='steering' AND t.project_id=$p LIMIT 1")?.is_some() {
                 fail viz.core.Refusal.Busy
             }
         }
         .Thread(tid) => {
             let t = tid.value
-            if tx.scalar<u64>(sql"SELECT COUNT(*) FROM turns WHERE thread_id=$t AND pending=1")? > 0 { fail viz.core.Refusal.Busy }
-            if tx.scalar<u64>(sql"SELECT COUNT(*) FROM queue WHERE thread_id=$t AND state='steering'")? > 0 { fail viz.core.Refusal.Busy }
+            if tx.scalar_opt<u64>(sql"SELECT 1 FROM turns WHERE pending=1 AND thread_id=$t LIMIT 1")?.is_some() { fail viz.core.Refusal.Busy }
+            if tx.scalar_opt<u64>(sql"SELECT 1 FROM queue WHERE state='steering' AND thread_id=$t LIMIT 1")?.is_some() { fail viz.core.Refusal.Busy }
         }
     }
 }
@@ -253,11 +267,11 @@ fn load_thread_tx(
     .Some(build_conversation(row, conns, ephemeral)?)
 }
 
-fn load_catalog_tx(
+fn load_catalog_with_projects_tx(
     mut tx: sql.Tx,
     default_cwd: str,
     ephemeral: view EphemeralActivity,
-) -> viz.core.Catalog needs { sql.Db } fails { sql.Error } {
+) -> (viz.core.Catalog, Map<u64, Option<u64>>) needs { sql.Db } fails { sql.Error } {
     let catalog = viz.core.Catalog { default_cwd: default_cwd.clone() }
     for row in (tx.query_as<ProjectRow>(sql"SELECT id, name, cwd FROM projects ORDER BY id ASC")?) {
         catalog.projects.push(viz.core.Workspace {
@@ -295,7 +309,15 @@ fn load_catalog_tx(
             if parent_proj != conv.target.project_u64() { fail .Decode }
         }
     }
-    catalog
+    (catalog, thread_projects)
+}
+
+fn load_catalog_tx(
+    mut tx: sql.Tx,
+    default_cwd: str,
+    ephemeral: view EphemeralActivity,
+) -> viz.core.Catalog needs { sql.Db } fails { sql.Error } {
+    load_catalog_with_projects_tx(mut tx, default_cwd, ephemeral)?.0
 }
 
 pub fn Store.catalog(s: Store) -> viz.core.Catalog needs { sql.Db } fails { sql.Error } {
@@ -611,11 +633,10 @@ priv fn tx_set_archived(
     revision: viz.core.Revision,
     ephemeral: view EphemeralActivity,
 ) -> TxMutation needs { sql.Db } fails { sql.Error, viz.core.Refusal } {
-    let .Some(target) = resolve_thread_tx(mut tx, thread)? else { fail viz.core.Refusal.UnknownThread }
+    let .Some((target, flags)) = resolve_thread_flags_tx(mut tx, thread)? else { fail viz.core.Refusal.UnknownThread }
     if archived {
         check_not_busy_tx(mut tx, .Thread(target.thread))?
     }
-    let .Some(flags) = thread_flags_tx(mut tx, target)? else { fail viz.core.Refusal.UnknownThread }
     if (flags.archived == 1) == archived { fail viz.core.Refusal.Invalid }
     let tid = target.thread.value
     let flag: u64 = if archived { 1 } else { 0 }
@@ -690,10 +711,9 @@ priv fn tx_update_bot(
     revision: viz.core.Revision,
     ephemeral: view EphemeralActivity,
 ) -> TxMutation needs { sql.Db } fails { sql.Error, viz.core.Refusal } {
-    let .Some(target) = resolve_thread_tx(mut tx, thread)? else { fail viz.core.Refusal.UnknownThread }
-    check_thread_writable_tx(mut tx, target)?
+    let .Some((target, flags)) = resolve_thread_flags_tx(mut tx, thread)? else { fail viz.core.Refusal.UnknownThread }
+    if flags.archived == 1 { fail viz.core.Refusal.Archived }
     if instructions.is_none() && connector == .Unchanged { fail viz.core.Refusal.Invalid }
-    let .Some(flags) = thread_flags_tx(mut tx, target)? else { fail viz.core.Refusal.UnknownThread }
     if !thread_kind_from_str(flags.kind)?.is_persistent() { fail viz.core.Refusal.Invalid }
     if instructions is .Some(text) && text.contains("\0") { fail viz.core.Refusal.Invalid }
     let tid = target.thread.value
@@ -739,9 +759,8 @@ priv fn tx_set_paused(
     revision: viz.core.Revision,
     ephemeral: view EphemeralActivity,
 ) -> TxMutation needs { sql.Db } fails { sql.Error, viz.core.Refusal } {
-    let .Some(target) = resolve_thread_tx(mut tx, thread)? else { fail viz.core.Refusal.UnknownThread }
-    check_thread_writable_tx(mut tx, target)?
-    let .Some(flags) = thread_flags_tx(mut tx, target)? else { fail viz.core.Refusal.UnknownThread }
+    let .Some((target, flags)) = resolve_thread_flags_tx(mut tx, thread)? else { fail viz.core.Refusal.UnknownThread }
+    if flags.archived == 1 { fail viz.core.Refusal.Archived }
     if (flags.paused == 1) == paused { fail viz.core.Refusal.Invalid }
     let tid = target.thread.value
     let flag: u64 = if paused { 1 } else { 0 }
@@ -757,10 +776,9 @@ priv fn tx_wipe(
     revision: viz.core.Revision,
     ephemeral: view EphemeralActivity,
 ) -> TxMutation needs { sql.Db } fails { sql.Error, viz.core.Refusal } {
-    let .Some(target) = resolve_thread_tx(mut tx, thread)? else { fail viz.core.Refusal.UnknownThread }
-    check_thread_writable_tx(mut tx, target)?
+    let .Some((target, flags)) = resolve_thread_flags_tx(mut tx, thread)? else { fail viz.core.Refusal.UnknownThread }
+    if flags.archived == 1 { fail viz.core.Refusal.Archived }
     check_not_busy_tx(mut tx, .Thread(target.thread))?
-    let .Some(flags) = thread_flags_tx(mut tx, target)? else { fail viz.core.Refusal.UnknownThread }
     let tid = target.thread.value
     let max_entry = tx.scalar<u64>(sql"SELECT COALESCE(MAX(entry), 0) FROM entries WHERE thread_id=$tid")?
     let proposed = if max_entry == 0u64 { 0u64 } else { max_entry + 1u64 }

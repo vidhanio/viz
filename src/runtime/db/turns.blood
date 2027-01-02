@@ -3,7 +3,6 @@ namespace viz.runtime
 @derive(sql.Row)
 priv struct TurnRow {
     priv revision: u64
-    priv project_id: Option<u64>
     priv thread_id: u64
     priv session: str
     priv sequence: str
@@ -14,6 +13,17 @@ priv struct TurnRow {
     priv accepted_at: u64
     priv pending: u64
     priv attempted: u64
+    priv output_bytes: u64
+}
+
+@derive(sql.Row)
+priv struct ChunkTurnRow {
+    priv revision: u64
+    priv thread_id: u64
+    priv status: str
+    priv pending: u64
+    priv attempted: u64
+    priv output_bytes: u64
 }
 
 @derive(sql.Row)
@@ -34,10 +44,12 @@ priv struct PendingWorkRow {
 @derive(sql.Row)
 priv struct TurnAdvanceRow {
     priv project_id: Option<u64>
+    priv revision: u64
     priv thread_id: u64
     priv status: str
     priv pending: u64
     priv attempted: u64
+    priv output_bytes: u64
     priv halted: u64
     priv harness: Option<str>
     priv model: Option<str>
@@ -58,6 +70,7 @@ priv struct ThreadUsageRow {
 priv fn load_turn_attachments_tx(mut tx: sql.Tx, revisions: [u64]) -> Map<u64, Vec<viz.core.AttachmentSlot>> needs { sql.Db } fails { sql.Error } {
     let turns = Map.new<u64, Vec<viz.core.AttachmentSlot>>()
     if revisions.is_empty() { return turns }
+    if tx.scalar_opt<u64>(sql"SELECT 1 FROM turn_attachments LIMIT 1")?.is_none() { return turns }
     let off: u64 = 0
     while off < revisions.len {
         let end = std.num.min(off + SQL_IN_CHUNK, revisions.len)
@@ -71,21 +84,31 @@ priv fn load_turn_attachments_tx(mut tx: sql.Tx, revisions: [u64]) -> Map<u64, V
     turns
 }
 
-fn load_snapshot_turns_tx(mut tx: sql.Tx) -> Vec<viz.core.Turn> needs { sql.Db } fails { sql.Error } {
-    let rows = tx.query_as<TurnRow>(sql"SELECT tu.revision, t.project_id, tu.thread_id, tu.session, tu.sequence, tu.status, tu.prompt, COALESCE(e.body, '') AS output, tu.diagnostic, tu.accepted_at, tu.pending, tu.attempted FROM turns tu JOIN threads t ON t.id = tu.thread_id LEFT JOIN entries e ON e.session = tu.session AND e.sequence = tu.sequence AND e.kind = 'assistant' WHERE tu.pending=1 OR tu.revision = (SELECT MAX(t2.revision) FROM turns t2 WHERE t2.thread_id = tu.thread_id) ORDER BY tu.revision ASC")?
+fn load_snapshot_turns_tx(mut tx: sql.Tx, thread_projects: Map<u64, Option<u64>>) -> Vec<viz.core.Turn> needs { sql.Db } fails { sql.Error } {
+    let rows = tx.query_as<TurnRow>(sql"SELECT tu.revision, tu.thread_id, tu.session, tu.sequence, tu.status, tu.prompt, COALESCE(e.body, '') AS output, tu.diagnostic, tu.accepted_at, tu.pending, tu.attempted, tu.output_bytes FROM turns tu LEFT JOIN entries e ON e.session = tu.session AND e.sequence = tu.sequence AND e.kind = 'assistant' WHERE tu.pending=1 OR tu.revision IN (SELECT MAX(revision) FROM turns GROUP BY thread_id) ORDER BY tu.revision ASC")?
     let revs: Vec<u64> = Vec.with_capacity(rows.len())
-    for r in rows { revs.push(r.revision) }
+    let need_chunks = false
+    for r in rows {
+        revs.push(r.revision)
+        if r.pending == 1 && r.output_bytes > 0 { need_chunks = true }
+    }
     let atts = load_turn_attachments_tx(mut tx, revs.view_of())?
+    let chunks = if need_chunks { load_active_chunks_tx(mut tx)? } else { Map.new<u64, str>() }
     let out: Vec<viz.core.Turn> = Vec.with_capacity(rows.len())
     for row in rows {
         let id = viz.core.Operation {
             session: viz.core.SessionId { value: unsigned(row.session)? },
             sequence: unsigned(row.sequence)?,
         }
+        let output = row.output.clone()
+        if row.pending == 1 && row.output_bytes > 0 {
+            if chunks.lookup(row.revision) is .Some(extra) { output.push(extra) }
+        }
+        let .Some(project_id) = thread_projects.lookup(row.thread_id) else { fail .Decode }
         out.push(viz.core.Turn {
-            target: target_from_cols(row.project_id, row.thread_id),
+            target: target_from_cols(project_id, row.thread_id),
             status: status_from_str(row.status)?,
-            output: row.output.clone(),
+            output,
             diagnostic: row.diagnostic.clone(),
             id,
             prompt: row.prompt.clone(),
@@ -162,7 +185,7 @@ pub fn Store.next_work(s: Store, target: viz.core.Target) -> Option<viz.core.Ope
     let _ = s.machine
     if !valid_sql_id(target.thread.value) { return .None }
     let tid = target.thread.value
-    let .Some(row) = sql"SELECT session, sequence FROM turns WHERE thread_id=$tid AND pending=1 AND attempted=0 ORDER BY revision ASC LIMIT 1".query_opt<OpRow>()? else {
+    let .Some(row) = sql"SELECT session, sequence FROM turns WHERE pending=1 AND thread_id=$tid AND attempted=0 ORDER BY revision ASC LIMIT 1".query_opt<OpRow>()? else {
         return .None
     }
     .Some(viz.core.Operation {
@@ -229,14 +252,38 @@ pub fn Store.advance(
     active_selection: Option<viz.core.AgentSelection> = .None,
 ) needs { sql.Db } fails { sql.Error, NotFound } {
     if owner.machine != s.machine { fail NotFound {} }
-    if change is .Chunk(text) && text.is_empty() { fail NotFound {} }
     let session = "${owner.id.session.value}"
     let sequence = "${owner.id.sequence}"
     let token = "${s.instance.value}"
-    let assistant_k = EntryKind.as_str(.Assistant)
+    if change is .Chunk(text) {
+        if text.is_empty() { fail NotFound {} }
+        let tid = owner.target.thread.value
+        let clen = text.len()
+        let chunk_res = sql.tx_write(|mut tx: sql.Tx| -> Option<(viz.core.Revision, u64)> {
+            let .Some(trow) = tx.query_opt<TargetColsRow>(sql"SELECT project_id, id FROM threads WHERE id=$tid")? else {
+                return .None
+            }
+            if target_from_cols(trow.project_id, trow.id) != owner.target { return .None }
+            let .Some(row) = tx.query_opt<ChunkTurnRow>(sql"SELECT revision, thread_id, status, pending, attempted, output_bytes FROM turns WHERE session=$session AND sequence=$sequence")? else {
+                return .None
+            }
+            if row.thread_id != tid || row.pending != 1 || row.attempted != 1 { return .None }
+            if row.status != "running" && row.status != "stopping" { return .None }
+            let turn_rev = row.revision
+            let offset = row.output_bytes
+            let new_bytes = offset + clen
+            let rev = viz.core.Revision { value: tx.scalar<u64>(sql"UPDATE head SET version=version+1, revision=revision+1 WHERE singleton=1 AND instance=$token RETURNING revision")? }
+            let _ = tx.exec(sql"UPDATE turns SET output_bytes=$new_bytes WHERE revision=$turn_rev")?
+            let _ = tx.exec(sql"INSERT INTO turn_chunks(turn_revision, body) VALUES($turn_rev, $text)")?
+            .Some((rev, offset))
+        })?
+        let .Some((rev, offset)) = chunk_res else { fail NotFound {} }
+        let _ = s.events.push(.TurnChunk { revision: rev, id: owner.id, offset, text: text.clone() })
+        return
+    }
 
     let tx_opt = sql.tx_write(|mut tx: sql.Tx| -> Option<AdvanceTxResult> {
-        let .Some(row) = tx.query_opt<TurnAdvanceRow>(sql"SELECT t.project_id, tu.thread_id, tu.status, tu.pending, tu.attempted, t.halted, t.harness, t.model, t.effort FROM turns tu JOIN threads t ON t.id = tu.thread_id WHERE tu.session=$session AND tu.sequence=$sequence")? else {
+        let .Some(row) = tx.query_opt<TurnAdvanceRow>(sql"SELECT t.project_id, tu.revision, tu.thread_id, tu.status, tu.pending, tu.attempted, tu.output_bytes, t.halted, t.harness, t.model, t.effort FROM turns tu JOIN threads t ON t.id = tu.thread_id WHERE tu.session=$session AND tu.sequence=$sequence")? else {
             return .None
         }
         if row.pending != 1 || row.attempted != 1 { return .None }
@@ -247,10 +294,7 @@ pub fn Store.advance(
                 if !(cur_status is .Accepted | .Stopping) { return .None }
                 if cur_status == .Stopping { .Stopping } else { .Running }
             }
-            .Chunk(_) => {
-                if !(cur_status is .Running | .Stopping) { return .None }
-                cur_status
-            }
+            .Chunk(_) => return .None
             .Completed => {
                 if !(cur_status is .Running | .Stopping) { return .None }
                 .Completed
@@ -262,14 +306,15 @@ pub fn Store.advance(
             .Interrupted(_) => .Interrupted
         }
 
-        let _ = tx.exec(sql"UPDATE head SET version=version+1, revision=revision+1 WHERE singleton=1 AND instance=$token")?
-        let new_ver = tx.scalar<u64>(sql"SELECT version FROM head WHERE singleton=1")?
-        let rev = viz.core.Revision { value: tx.scalar<u64>(sql"SELECT revision FROM head WHERE singleton=1")? }
+        let head = bump_head_tx(mut tx, token)?
+        let new_ver = head.version
+        let rev = viz.core.Revision { value: head.revision }
+        let turn_rev = row.revision
 
         let turn_delta: viz.core.Delta = match change {
             .Started => {
                 if resolved_status == .Running {
-                    let n = tx.exec(sql"UPDATE turns SET status='running' WHERE session=$session AND sequence=$sequence AND status='accepted'")?
+                    let n = tx.exec(sql"UPDATE turns SET status='running' WHERE revision=$turn_rev AND status='accepted'")?
                     if n != 1 { fail .Decode }
                 }
                 if binding is .Some(b) {
@@ -278,25 +323,24 @@ pub fn Store.advance(
                 index_progress(mut tx, owner.id, change, resolved_status)?
                 .TurnStatus { revision: rev, id: owner.id, status: resolved_status }
             }
-            .Chunk(text) => {
-                let offset = tx.scalar<u64>(sql"SELECT length(CAST(body AS BLOB)) FROM entries WHERE session=$session AND sequence=$sequence AND kind=$assistant_k")?
-                index_progress(mut tx, owner.id, change, resolved_status)?
-                .TurnChunk { revision: rev, id: owner.id, offset, text: text.clone() }
-            }
+            .Chunk(_) => fail .Internal
             .Completed => {
-                let n = tx.exec(sql"UPDATE turns SET status='completed', pending=0 WHERE session=$session AND sequence=$sequence")?
+                if row.output_bytes > 0 { flush_turn_chunks_tx(mut tx, turn_rev, session, sequence)? }
+                let n = tx.exec(sql"UPDATE turns SET status='completed', pending=0 WHERE revision=$turn_rev")?
                 if n != 1 { fail .Decode }
                 index_progress(mut tx, owner.id, change, resolved_status)?
                 .TurnStatus { revision: rev, id: owner.id, status: .Completed }
             }
             .Cancelled => {
-                let n = tx.exec(sql"UPDATE turns SET status='cancelled', pending=0 WHERE session=$session AND sequence=$sequence")?
+                if row.output_bytes > 0 { flush_turn_chunks_tx(mut tx, turn_rev, session, sequence)? }
+                let n = tx.exec(sql"UPDATE turns SET status='cancelled', pending=0 WHERE revision=$turn_rev")?
                 if n != 1 { fail .Decode }
                 index_progress(mut tx, owner.id, change, resolved_status)?
                 .TurnStatus { revision: rev, id: owner.id, status: .Cancelled }
             }
             .Interrupted(reason) => {
-                let n = tx.exec(sql"UPDATE turns SET status='interrupted', diagnostic=$reason, pending=0 WHERE session=$session AND sequence=$sequence")?
+                if row.output_bytes > 0 { flush_turn_chunks_tx(mut tx, turn_rev, session, sequence)? }
+                let n = tx.exec(sql"UPDATE turns SET status='interrupted', diagnostic=$reason, pending=0 WHERE revision=$turn_rev")?
                 if n != 1 { fail .Decode }
                 index_progress(mut tx, owner.id, change, resolved_status)?
                 .TurnStatus { revision: rev, id: owner.id, status: .Interrupted, diagnostic: reason.clone() }
@@ -322,32 +366,30 @@ pub fn Store.advance(
 
         if change.wakeup_info(owner.target) is .Some((trig, summary)) {
             let tid = owner.target.thread.value
-            let cancelled_q = tx.exec(sql"UPDATE questions SET status='cancelled' WHERE thread_id=$tid AND status='pending'")?
+            let cancelled_q = tx.exec(sql"UPDATE questions SET status='cancelled' WHERE status='pending' AND thread_id=$tid")?
             if cancelled_q > 0 {
                 questions_delta = .Some(.Questions { revision: rev, questions: load_pending_questions_tx(mut tx)? })
             }
 
-            let thread_queue = load_thread_queue_tx(mut tx, owner.target)?
-            let q_changed = false
-            let halted_waiting = false
             let already_halted = row.halted == 1
-            for item in mut thread_queue {
-                if item.state == .Steering {
-                    item.state = .Halted
-                    item.note = if change is .Completed { NOTE_STEER_FINISHED } else { NOTE_STEER_ENDED }
-                    q_changed = true
-                } else if item.state == .Waiting && (change is .Cancelled | .Interrupted(_) || already_halted) {
-                    item.state = .Halted
-                    if already_halted && (item.note.is_empty() || item.note == NOTE_STOPPING) {
-                        item.note = NOTE_TURN_STOPPED
+            let steer_note = if change is .Completed { NOTE_STEER_FINISHED } else { NOTE_STEER_ENDED }
+            let q_changed = tx.exec(sql"UPDATE queue SET state='halted', note=$steer_note WHERE state='steering' AND thread_id=$tid")? > 0
+            let halted_waiting = false
+            if change is .Cancelled | .Interrupted(_) || already_halted {
+                if already_halted {
+                    let n1 = tx.exec(sql"UPDATE queue SET state='halted', note=$NOTE_TURN_STOPPED WHERE state='waiting' AND thread_id=$tid AND (note='' OR note=$NOTE_STOPPING)")?
+                    let n2 = tx.exec(sql"UPDATE queue SET state='halted' WHERE state='waiting' AND thread_id=$tid")?
+                    if n1 > 0 || n2 > 0 {
+                        q_changed = true
+                        halted_waiting = true
                     }
+                } else if tx.exec(sql"UPDATE queue SET state='halted' WHERE state='waiting' AND thread_id=$tid")? > 0 {
                     q_changed = true
                     halted_waiting = true
                 }
             }
             if q_changed {
-                sync_thread_queue_tx(mut tx, owner.target, thread_queue.view_of())?
-                queue_delta = .Some(.QueueSet { revision: rev, target: owner.target, items: move thread_queue })
+                queue_delta = .Some(.QueueSet { revision: rev, target: owner.target, items: load_thread_queue_tx(mut tx, owner.target)? })
             }
             if (change is .Cancelled || halted_waiting) && !already_halted {
                 let _ = tx.exec(sql"UPDATE threads SET halted=1 WHERE id=$tid")?
@@ -439,18 +481,28 @@ WHERE excluded.revision >= thread_usage.revision
 pub fn Store.usage_report(s: Store, scope: viz.core.Scope = .All) -> viz.core.UsageSnapshot needs { sql.Db } fails { sql.Error } {
     let _ = s.machine
     let views = sql.tx(|mut tx: sql.Tx| -> Vec<viz.core.ThreadUsageView> {
-        let allowed: Option<Set<viz.core.Target>> = match scope {
-            .All => .None
-            _ => {
-                let set = Set.new<viz.core.Target>()
-                for t in subtree_targets_tx(mut tx, scope)? {
-                    let _ = set.insert(t)
+        let (allowed, rows): (Option<Set<viz.core.Target>>, Vec<ThreadUsageRow>) = match scope {
+            .All => (.None, tx.query_as<ThreadUsageRow>(sql"SELECT t.project_id, u.thread_id, u.revision, u.input_tokens, u.output_tokens, u.currency, u.amount FROM thread_usage u JOIN threads t ON t.id = u.thread_id")?)
+            .Project(pid) => {
+                if !valid_sql_id(pid.value) { return [] }
+                let p = pid.value
+                (.None, tx.query_as<ThreadUsageRow>(sql"SELECT t.project_id, u.thread_id, u.revision, u.input_tokens, u.output_tokens, u.currency, u.amount FROM thread_usage u JOIN threads t ON t.id = u.thread_id WHERE t.project_id=$p")?)
+            }
+            .Thread(_) => {
+                let targets = subtree_targets_tx(mut tx, scope)?
+                if targets.is_empty() { return [] }
+                if targets.len() == 1 {
+                    let only_tid = targets[0].thread.value
+                    (.None, tx.query_as<ThreadUsageRow>(sql"SELECT t.project_id, u.thread_id, u.revision, u.input_tokens, u.output_tokens, u.currency, u.amount FROM thread_usage u JOIN threads t ON t.id = u.thread_id WHERE u.thread_id=$only_tid")?)
+                } else {
+                    let set = Set.new<viz.core.Target>()
+                    for t in targets { let _ = set.insert(t) }
+                    (.Some(set), tx.query_as<ThreadUsageRow>(sql"SELECT t.project_id, u.thread_id, u.revision, u.input_tokens, u.output_tokens, u.currency, u.amount FROM thread_usage u JOIN threads t ON t.id = u.thread_id")?)
                 }
-                .Some(set)
             }
         }
         let out: Vec<viz.core.ThreadUsageView> = []
-        for row in (tx.query_as<ThreadUsageRow>(sql"SELECT t.project_id, u.thread_id, u.revision, u.input_tokens, u.output_tokens, u.currency, u.amount FROM thread_usage u JOIN threads t ON t.id = u.thread_id")?) {
+        for row in rows {
             let target = target_from_cols(row.project_id, row.thread_id)
             if allowed is .Some(set) && !set.contains(target) { continue }
             let cost: Option<viz.core.CostView> = match (row.currency, row.amount) {

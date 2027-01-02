@@ -1,8 +1,13 @@
 namespace viz.runtime
 
 @derive(sql.Row)
-priv struct EntryBodyRow {
-    priv cursor: u64
+priv struct ChunkBodyRow {
+    priv body: str
+}
+
+@derive(sql.Row)
+priv struct TurnChunkRow {
+    priv turn_revision: u64
     priv body: str
 }
 
@@ -69,10 +74,39 @@ fn set_state_entry(mut tx: sql.Tx, session: str, sequence: str, kind: EntryKind,
     let stage = EntryKind.as_str(kind)
     let prompt_k = EntryKind.as_str(.Prompt)
     let assistant_k = EntryKind.as_str(.Assistant)
-    let .Some(old) = tx.query_opt<EntryBodyRow>(sql"SELECT cursor, body FROM entries WHERE session=$session AND sequence=$sequence AND kind NOT IN ($prompt_k,$assistant_k)")? else { fail .Decode }
-    let cursor = old.cursor
-    let n = tx.exec(sql"UPDATE entries SET kind=$stage, body=$body WHERE cursor=$cursor")?
+    let n = tx.exec(sql"UPDATE entries SET kind=$stage, body=$body WHERE session=$session AND sequence=$sequence AND kind NOT IN ($prompt_k,$assistant_k)")?
     if n != 1 { fail .Decode }
+}
+
+fn flush_turn_chunks_tx(mut tx: sql.Tx, turn_rev: u64, session: str, sequence: str) needs { sql.Db } fails { sql.Error } {
+    let rows = tx.query_as<ChunkBodyRow>(sql"SELECT body FROM turn_chunks WHERE turn_revision=$turn_rev ORDER BY id ASC")?
+    if rows.is_empty() { return }
+    let full = ""
+    for r in rows { full.push(r.body) }
+    let assistant_k = EntryKind.as_str(.Assistant)
+    let n = tx.exec(sql"UPDATE entries SET body = body || $full WHERE session=$session AND sequence=$sequence AND kind=$assistant_k")?
+    if n != 1 { fail .Decode }
+    let _ = tx.exec(sql"DELETE FROM turn_chunks WHERE turn_revision=$turn_rev")?
+}
+
+fn load_active_chunks_tx(mut tx: sql.Tx) -> Map<u64, str> needs { sql.Db } fails { sql.Error } {
+    let by_turn = Map.new<u64, str>()
+    for r in (tx.query_as<TurnChunkRow>(sql"SELECT turn_revision, body FROM turn_chunks ORDER BY turn_revision ASC, id ASC")?) {
+        let cur = by_turn.remove(r.turn_revision) ?? ""
+        cur.push(r.body)
+        by_turn.insert(r.turn_revision, move cur)
+    }
+    by_turn
+}
+
+priv fn load_active_chunks() -> Map<u64, str> needs { sql.Db } fails { sql.Error } {
+    let by_turn = Map.new<u64, str>()
+    for r in (sql"SELECT turn_revision, body FROM turn_chunks ORDER BY turn_revision ASC, id ASC".query_as<TurnChunkRow>()?) {
+        let cur = by_turn.remove(r.turn_revision) ?? ""
+        cur.push(r.body)
+        by_turn.insert(r.turn_revision, move cur)
+    }
+    by_turn
 }
 
 fn index_progress(mut tx: sql.Tx, id: viz.core.Operation, change: view Progress, resolved_status: viz.core.Status) needs { sql.Db } fails { sql.Error } {
@@ -84,11 +118,7 @@ fn index_progress(mut tx: sql.Tx, id: viz.core.Operation, change: view Progress,
                 set_state_entry(mut tx, session, sequence, .Started, "")?
             }
         }
-        .Chunk(text) => {
-            let assistant_k = EntryKind.as_str(.Assistant)
-            let n = tx.exec(sql"UPDATE entries SET body = body || $text WHERE session=$session AND sequence=$sequence AND kind=$assistant_k")?
-            if n != 1 { fail .Decode }
-        }
+        .Chunk(_) => {}
         .Completed => set_state_entry(mut tx, session, sequence, .Done, "")?
         .Cancelled => set_state_entry(mut tx, session, sequence, .Cancelled, "")?
         .Interrupted(reason) => set_state_entry(mut tx, session, sequence, .Interrupted, reason)?
@@ -115,6 +145,7 @@ fn batch_load_entry_attachments(hits: [Hit]) -> Map<u64, Vec<viz.core.Attachment
         }
     }
     if cursors.is_empty() { return by_cursor }
+    if sql"SELECT 1 FROM entry_attachments LIMIT 1".scalar_opt<u64>()?.is_none() { return by_cursor }
     let off: u64 = 0
     while off < cursors.len() {
         let end = std.num.min(off + SQL_IN_CHUNK, cursors.len())
@@ -173,10 +204,43 @@ fn read_history(s: viz.core.Snapshot, q: viz.core.Query) -> viz.core.Page needs 
     }
     let n = q.limit
     let page = viz.core.Page { revision: s.revision }
+    let active_chunks = load_active_chunks()?
     let (hits, reverse) = match q.kind {
         .Search { term, before } => {
             let end: u64 = if before.value == 0 { std.i64.MAX.to_u64() } else { before.value }
             let rows = sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id WHERE ($tid IS NULL OR e.thread_id=$tid) AND ($pid IS NULL OR t.project_id=$pid) AND e.cursor<$end AND instr(lower(e.body), lower($term))>0 ORDER BY e.cursor DESC LIMIT $n".query_as<Hit>()?
+            if !active_chunks.is_empty() {
+                let needle = term.lower()
+                let seen_cursors = Set.new<u64>()
+                for r in mut rows {
+                    let _ = seen_cursors.insert(r.cursor)
+                    if r.kind == "assistant" {
+                        if active_chunks.lookup(r.turn) is .Some(extra) { r.body.push(extra) }
+                    }
+                }
+                let active_revs: Vec<u64> = []
+                for k in active_chunks.keys_view() { active_revs.push(k) }
+                let in_revs = sql.list(active_revs.view_of())
+                let assistant_k = EntryKind.as_str(.Assistant)
+                let cand_rows = sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id WHERE e.turn IN $in_revs AND e.kind=$assistant_k AND ($tid IS NULL OR e.thread_id=$tid) AND ($pid IS NULL OR t.project_id=$pid) AND e.cursor<$end".query_as<Hit>()?
+                let added = false
+                for cr in move cand_rows {
+                    if seen_cursors.contains(cr.cursor) { continue }
+                    if active_chunks.lookup(cr.turn) is .Some(extra) { cr.body.push(extra) }
+                    if cr.body.lower().contains(needle) {
+                        rows.push(move cr)
+                        added = true
+                    }
+                }
+                if added {
+                    rows.sort_by { a, b =>
+                        if a.cursor > b.cursor { .Less } else if a.cursor < b.cursor { .Greater } else { .Equal }
+                    }
+                    if rows.len() > n {
+                        rows = rows.slice(0, n)
+                    }
+                }
+            }
             (rows, false)
         }
         .Page { direction, cursor } => {
@@ -188,6 +252,13 @@ fn read_history(s: viz.core.Snapshot, q: viz.core.Query) -> viz.core.Page needs 
                 .After => sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id WHERE e.thread_id=$page_tid AND e.entry>$pos ORDER BY e.entry LIMIT $n".query_as<Hit>()?
                 .At => sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id WHERE e.thread_id=$page_tid AND e.entry>=$pos ORDER BY e.entry LIMIT $n".query_as<Hit>()?
                 .Turn => sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id WHERE e.thread_id=$page_tid AND e.turn=$pos ORDER BY e.entry LIMIT $n".query_as<Hit>()?
+            }
+            if !active_chunks.is_empty() {
+                for r in mut rows {
+                    if r.kind == "assistant" {
+                        if active_chunks.lookup(r.turn) is .Some(extra) { r.body.push(extra) }
+                    }
+                }
             }
             (rows, direction == .Before)
         }

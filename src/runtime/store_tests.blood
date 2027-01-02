@@ -184,7 +184,8 @@ test "in-memory store persists turns, history, and private session bindings with
 
         store.advance(owner, .Chunk("wor"))?
         store.advance(owner, .Chunk("ld"))?
-        assert(sql"SELECT body FROM entries WHERE turn=2 AND kind='assistant'".scalar<str>()? == "world")
+        assert(sql"SELECT COUNT(*) FROM turn_chunks WHERE turn_revision=2".scalar<u64>()? == 2)
+        assert(store.snapshot()?.turns[0].output == "world")
 
         // Mid-turn reopen restores running turn, output, pending, and attempted directly.
         let mid = Store.open(true, machine, "")?
@@ -196,6 +197,8 @@ test "in-memory store persists turns, history, and private session bindings with
         store.advance(owner, .Completed)?
         assert(sql"SELECT status FROM turns WHERE revision=2".scalar<str>()? == "completed")
         assert(sql"SELECT pending FROM turns WHERE revision=2".scalar<u64>()? == 0)
+        assert(sql"SELECT body FROM entries WHERE turn=2 AND kind='assistant'".scalar<str>()? == "world")
+        assert(sql"SELECT COUNT(*) FROM turn_chunks".scalar<u64>()? == 0)
 
         let loaded = previous(target, "/bin/agent", "/work")?
         assert(loaded.is_some())
@@ -1203,5 +1206,55 @@ test "P0-1: Store rejects out-of-range Wipe as UnknownThread and clamps overflow
         assert(store.record_usage(t1, rep)?)
         assert(sql"SELECT input_tokens FROM thread_usage WHERE thread_id=1".scalar<i64>()? == std.i64.MAX)
         assert(sql"SELECT output_tokens FROM thread_usage WHERE thread_id=1".scalar<i64>()? == std.i64.MAX)
+    }
+}
+
+test "R5a: hot indexes present, mid-turn chunk search/page exact, and tick_probe accurate" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let machine = viz.core.Machine { value: 47 }
+        let store = Store.open(false, machine, "/work")?
+        let ts = viz.core.Timestamp { value: 1000 }
+
+        // Verify non-partial indexes required by bsqlite's automatic index planner exist.
+        for idx in ["turns_by_pending", "queue_by_state", "questions_by_status", "watch_targets_by_target", "by_operation", "threads_by_parent", "threads_by_project", "timers_by_due"] {
+            assert(sql"SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=$idx".scalar<u64>()? == 1)
+        }
+
+        // Empty store idle probe reports all zeros.
+        let p0 = store.tick_probe(ts)?
+        assert(p0.has_due_timer == 0 && p0.has_wakeup == 0 && p0.has_waiting_queue == 0 && p0.has_unattempted_turn == 0)
+
+        // Create thread, start turn, stream chunks across a search-term boundary.
+        let r1 = send_test_cmd(mut store, machine, 1, .StartThread { title: "StreamSearch" })?
+        let .Some(.Thread(t1)) = r1.allocated else { assert(false); return }
+        let send_op = viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 2 }
+        let _ = store.submit(viz.core.Command { machine, id: send_op, intent: .Send { thread: t1.thread, prompt: "hi" } }, ts)?
+        assert(store.tick_probe(ts)?.has_unattempted_turn == 1)
+        let _ = store.attempt(send_op)?
+        assert(store.tick_probe(ts)?.has_unattempted_turn == 0)
+        let owner = Finished { machine, target: t1, id: send_op }
+        store.advance(owner, .Started, ts)?
+        store.advance(owner, .Chunk("hel"), ts)?
+        store.advance(owner, .Chunk("lo_world"), ts)?
+
+        // Mid-turn page & search must see concatenated chunks even before turn_chunks flush.
+        let snap = store.snapshot()?
+        assert(snap.turns[0].output == "hello_world")
+        let page = read_history(snap, viz.core.Query { scope: .Thread(t1.thread), limit: 10, kind: .Page { direction: .Before, cursor: viz.core.Cursor { value: 0 } } })?
+        assert(page.entries.len() == 3 && page.entries[1].text == "hello_world")
+        let hit = read_history(snap, viz.core.Query { scope: .Thread(t1.thread), limit: 10, kind: .Search { term: "lo_wor", before: viz.core.Cursor { value: 0 } } })?
+        assert(hit.entries.len() == 1 && hit.entries[0].text == "hello_world")
+
+        // Queue while running triggers has_waiting_queue; future timer stays 0 until due.
+        let _ = send_test_cmd(mut store, machine, 3, .Queue { thread: t1.thread, prompt: "next" })?
+        let _ = send_test_cmd(mut store, machine, 4, .AddTimerOnce { thread: t1.thread, due_at: viz.core.Timestamp { value: 2000 }, prompt: "ping" })?
+        let p1 = store.tick_probe(ts)?
+        assert(p1.has_due_timer == 0 && p1.has_waiting_queue == 1)
+        assert(store.tick_probe(viz.core.Timestamp { value: 2000 })?.has_due_timer == 1)
+
+        // Turn completion flushes turn_chunks into entries.body and clears turn_chunks.
+        store.advance(owner, .Completed, ts)?
+        assert(sql"SELECT COUNT(*) FROM turn_chunks".scalar<u64>()? == 0)
+        assert(sql"SELECT body FROM entries WHERE turn=2 AND kind='assistant'".scalar<str>()? == "hello_world")
     }
 }

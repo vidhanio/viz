@@ -1150,17 +1150,26 @@ priv layer VizTicker(
                     if !st.connectors.is_empty_linear() {
                         let _ = st.connectors[0].step(mut st.rt, tc.ops, now, wall_now)?
                     }
-                    let fired_timers = st.rt.tick_timers(wall_now, now)?
-                    for (target, timer_id) in fired_timers {
-                        tc.ops.log_timer_fired(target, timer_id)
+                    let probe = st.rt.store.tick_probe(wall_now) catch { _ => fail Error.Storage }
+                    if probe.has_due_timer != 0 {
+                        let fired_timers = st.rt.tick_timers(wall_now, now)?
+                        for (target, timer_id) in fired_timers {
+                            tc.ops.log_timer_fired(target, timer_id)
+                        }
                     }
-                    let wakeup_targets = st.rt.drain_wakeups(wall_now)?
-                    for target in wakeup_targets {
-                        tc.ops.log_wakeup_delivered(target)
+                    if probe.has_wakeup != 0 {
+                        let wakeup_targets = st.rt.drain_wakeups(wall_now)?
+                        for target in wakeup_targets {
+                            tc.ops.log_wakeup_delivered(target)
+                        }
                     }
-                    let _ = st.rt.promote_ready_queued(wall_now)?
-                    if st.rt.pending_count()? > 0 {
-                        let _ = st.rt.dispatch(mut tc.workers, mut tc.pool, wall_now, mut tc.next_session_gen, mut tc.ops)?
+                    if probe.has_waiting_queue != 0 {
+                        let _ = st.rt.promote_ready_queued(wall_now)?
+                    }
+                    if probe.has_unattempted_turn != 0 || probe.has_due_timer != 0 || probe.has_wakeup != 0 || probe.has_waiting_queue != 0 {
+                        if st.rt.pending_count()? > 0 {
+                            let _ = st.rt.dispatch(mut tc.workers, mut tc.pool, wall_now, mut tc.next_session_gen, mut tc.ops)?
+                        }
                     }
                     .Ok(())
                 } catch {

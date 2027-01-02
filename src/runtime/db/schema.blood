@@ -65,11 +65,18 @@ CREATE TABLE turns (
     accepted_at INTEGER NOT NULL,
     pending INTEGER NOT NULL CHECK (pending IN (0, 1)),
     attempted INTEGER NOT NULL CHECK (attempted IN (0, 1)),
+    output_bytes INTEGER NOT NULL DEFAULT 0,
+    CHECK ((status IN ('accepted','running','stopping')) = (pending = 1)),
     UNIQUE(session, sequence)
 ) STRICT;
 CREATE INDEX turns_thread ON turns(thread_id, revision);
-CREATE INDEX turns_pending ON turns(revision) WHERE pending = 1;
+CREATE INDEX turns_by_pending ON turns(pending, thread_id, revision);
 CREATE UNIQUE INDEX turns_one_running ON turns(thread_id) WHERE status IN ('accepted','running','stopping');
+CREATE TABLE turn_chunks (
+    id INTEGER PRIMARY KEY,
+    turn_revision INTEGER NOT NULL REFERENCES turns(revision) ON DELETE CASCADE,
+    body TEXT NOT NULL
+) STRICT;
 CREATE TABLE queue (
     id INTEGER PRIMARY KEY,
     thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
@@ -83,6 +90,7 @@ CREATE TABLE queue (
     position INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX queue_by_thread ON queue(thread_id, position);
+CREATE INDEX queue_by_state ON queue(state, thread_id, position);
 CREATE TABLE questions (
     id INTEGER PRIMARY KEY,
     thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
@@ -93,6 +101,7 @@ CREATE TABLE questions (
     created_at INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX questions_by_thread ON questions(thread_id, id);
+CREATE INDEX questions_by_status ON questions(status, thread_id, id);
 CREATE TABLE question_choices (
     question_id INTEGER NOT NULL REFERENCES questions(id) ON DELETE CASCADE,
     position INTEGER NOT NULL,
@@ -136,6 +145,7 @@ CREATE TABLE watch_targets (
     observed INTEGER NOT NULL CHECK (observed IN (0, 1)),
     PRIMARY KEY (watch_id, target_thread)
 ) STRICT;
+CREATE INDEX watch_targets_by_target ON watch_targets(target_thread, watch_id);
 CREATE TABLE wakeup_deliveries (
     subscriber_thread INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     source_thread INTEGER NOT NULL,
@@ -276,7 +286,7 @@ CREATE TABLE entries (
     sequence TEXT NOT NULL,
     UNIQUE(thread_id, entry)
 ) STRICT;
-CREATE INDEX by_operation ON entries(session, sequence);
+CREATE INDEX by_operation ON entries(session, sequence, kind);
 CREATE INDEX by_thread_turn ON entries(thread_id, turn, entry);
 CREATE INDEX by_thread ON entries(thread_id, cursor);
 CREATE INDEX by_turn ON entries(turn);
@@ -362,6 +372,16 @@ priv const SQL_IN_CHUNK: u64 = 500u64
 
 fn valid_sql_id(val: u64) -> bool {
     val != 0u64 && val <= std.i64.MAX.to_u64()
+}
+
+@derive(Copy, sql.Row)
+struct HeadVerRevRow {
+    version: u64
+    revision: u64
+}
+
+fn bump_head_tx(mut tx: sql.Tx, token: str) -> HeadVerRevRow needs { sql.Db } fails { sql.Error } {
+    tx.returning_one<HeadVerRevRow>(sql"UPDATE head SET version=version+1, revision=revision+1 WHERE singleton=1 AND instance=$token RETURNING version, revision")?
 }
 
 fn unsigned(text: str) -> u64 fails { sql.Error } {

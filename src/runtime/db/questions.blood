@@ -19,14 +19,16 @@ priv struct QuestionChoiceRow {
 }
 
 fn load_pending_questions_tx(mut tx: sql.Tx) -> Vec<viz.core.PendingQuestion> needs { sql.Db } fails { sql.Error } {
+    let rows = tx.query_as<QuestionRow>(sql"SELECT q.id, t.project_id, q.thread_id, q.kind, q.prompt, q.detail, q.created_at FROM questions q JOIN threads t ON t.id = q.thread_id WHERE q.status = 'pending' ORDER BY q.id ASC")?
+    if rows.is_empty() { return [] }
     let choices_by_q = Map.new<u64, Vec<viz.core.PermissionChoice>>()
     for c in (tx.query_as<QuestionChoiceRow>(sql"SELECT qc.question_id, qc.choice_id, qc.label FROM question_choices qc JOIN questions q ON q.id = qc.question_id WHERE q.status = 'pending' ORDER BY qc.question_id ASC, qc.position ASC")?) {
         let list = choices_by_q.remove(c.question_id) ?? []
         list.push(viz.core.PermissionChoice { id: c.choice_id.clone(), label: c.label.clone() })
         choices_by_q.insert(c.question_id, move list)
     }
-    let out: Vec<viz.core.PendingQuestion> = []
-    for row in (tx.query_as<QuestionRow>(sql"SELECT q.id, t.project_id, q.thread_id, q.kind, q.prompt, q.detail, q.created_at FROM questions q JOIN threads t ON t.id = q.thread_id WHERE q.status = 'pending' ORDER BY q.id ASC")?) {
+    let out: Vec<viz.core.PendingQuestion> = Vec.with_capacity(rows.len())
+    for row in rows {
         let qid = row.id
         let kind: viz.core.QuestionKind = match row.kind {
             "permission" => .Permission { title: row.prompt.clone(), options: choices_by_q.remove(qid) ?? [] }
@@ -47,14 +49,14 @@ fn load_pending_questions_tx(mut tx: sql.Tx) -> Vec<viz.core.PendingQuestion> ne
 fn has_pending_question_tx(mut tx: sql.Tx, target: viz.core.Target) -> bool needs { sql.Db } fails { sql.Error } {
     if !valid_sql_id(target.thread.value) { return false }
     let tid = target.thread.value
-    tx.scalar<u64>(sql"SELECT COUNT(*) FROM questions WHERE thread_id=$tid AND status='pending'")? > 0
+    tx.scalar_opt<u64>(sql"SELECT 1 FROM questions WHERE status='pending' AND thread_id=$tid LIMIT 1")?.is_some()
 }
 
 pub fn Store.has_pending_question(s: Store, target: viz.core.Target) -> bool needs { sql.Db } fails { sql.Error } {
     let _ = s.machine
     if !valid_sql_id(target.thread.value) { return false }
     let tid = target.thread.value
-    sql"SELECT COUNT(*) FROM questions WHERE thread_id=$tid AND status='pending'".scalar<u64>()? > 0
+    sql"SELECT 1 FROM questions WHERE status='pending' AND thread_id=$tid LIMIT 1".scalar_opt<u64>()?.is_some()
 }
 
 pub fn Store.next_question_id(s: Store) -> u64 needs { sql.Db } fails { sql.Error } {
@@ -163,11 +165,11 @@ pub fn Store.ask_question(
     let res = sql.tx_write(|mut tx: sql.Tx| -> Option<(viz.core.QuestionId, Vec<viz.core.Delta>)> {
         let .Some(flags) = thread_flags_tx(mut tx, target)? else { return .None }
         if flags.archived == 1 { return .None }
-        let next_q = tx.scalar<u64>(sql"SELECT next_question FROM head WHERE singleton=1")?
-        if next_q >= std.i64.MAX.to_u64() { return .None }
+        let max_id = std.i64.MAX.to_u64()
+        let .Some(next_q) = tx.scalar_opt<u64>(sql"UPDATE head SET version=version+1, revision=revision+1, next_question=next_question+1 WHERE singleton=1 AND instance=$token AND next_question<$max_id RETURNING next_question - 1")? else {
+            return .None
+        }
         let qid = viz.core.QuestionId { value: next_q }
-        let nq1 = next_q + 1
-        let _ = tx.exec(sql"UPDATE head SET version=version+1, revision=revision+1, next_question=$nq1 WHERE singleton=1 AND instance=$token")?
         let rev = viz.core.Revision { value: tx.scalar<u64>(sql"SELECT revision FROM head WHERE singleton=1")? }
         let tid = target.thread.value
         let (kind_name, prompt, detail) = match kind {
@@ -209,8 +211,7 @@ pub fn Store.withdraw_question(
     let delta_opt = sql.tx_write(|mut tx: sql.Tx| -> Option<viz.core.Delta> {
         let changed = tx.exec(sql"UPDATE questions SET status='cancelled' WHERE id=$qid AND thread_id=$tid AND status='pending'")?
         if changed == 0 { return .None }
-        let _ = tx.exec(sql"UPDATE head SET version=version+1, revision=revision+1 WHERE singleton=1 AND instance=$token")?
-        let rev = viz.core.Revision { value: tx.scalar<u64>(sql"SELECT revision FROM head WHERE singleton=1")? }
+        let rev = viz.core.Revision { value: bump_head_tx(mut tx, token)?.revision }
         .Some(.Questions { revision: rev, questions: load_pending_questions_tx(mut tx)? })
     })?
     if delta_opt is .Some(d) {
@@ -225,8 +226,7 @@ pub fn Store.cancel_all_pending_questions(mut s: Store) -> bool needs { sql.Db }
     let delta_opt = sql.tx_write(|mut tx: sql.Tx| -> Option<viz.core.Delta> {
         let changed = tx.exec(sql"UPDATE questions SET status='cancelled' WHERE status='pending'")?
         if changed == 0 { return .None }
-        let _ = tx.exec(sql"UPDATE head SET version=version+1, revision=revision+1 WHERE singleton=1 AND instance=$token")?
-        let rev = viz.core.Revision { value: tx.scalar<u64>(sql"SELECT revision FROM head WHERE singleton=1")? }
+        let rev = viz.core.Revision { value: bump_head_tx(mut tx, token)?.revision }
         .Some(.Questions { revision: rev, questions: [] })
     })?
     if delta_opt is .Some(d) {

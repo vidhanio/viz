@@ -168,6 +168,14 @@ pub fn Store.sync_discovery(mut s: Store, spec: viz.core.HarnessSpec) -> bool {
     true
 }
 
+@derive(Copy, sql.Row)
+pub struct TickProbe {
+    pub has_due_timer: u64
+    pub has_wakeup: u64
+    pub has_waiting_queue: u64
+    pub has_unattempted_turn: u64
+}
+
 pub fn Store.version(s: Store) -> u64 needs { sql.Db } fails { sql.Error } {
     let _ = s.machine
     sql"SELECT version FROM head WHERE singleton=1".scalar<u64>()?
@@ -178,16 +186,30 @@ pub fn Store.revision(s: Store) -> viz.core.Revision needs { sql.Db } fails { sq
     viz.core.Revision { value: sql"SELECT revision FROM head WHERE singleton=1".scalar<u64>()? }
 }
 
+/// Single indexed read-only probe used by `VizTicker.on_tick` so idle ticks avoid write
+/// transactions and redundant per-subsystem scans.
+pub fn Store.tick_probe(s: Store, now: viz.core.Timestamp) -> TickProbe needs { sql.Db } fails { sql.Error } {
+    let _ = s.machine
+    let now_val = now.value
+    sql"""
+SELECT
+    EXISTS(SELECT 1 FROM timers WHERE next_due <= $now_val) AS has_due_timer,
+    EXISTS(SELECT 1 FROM pending_wakeups pw JOIN threads t ON t.id = pw.subscriber_thread WHERE t.archived = 0 AND t.paused = 0 AND t.halted = 0) AS has_wakeup,
+    EXISTS(SELECT 1 FROM queue WHERE state = 'waiting') AS has_waiting_queue,
+    EXISTS(SELECT 1 FROM turns WHERE pending = 1 AND attempted = 0) AS has_unattempted_turn
+""".query_one<TickProbe>()?
+}
+
 /// Projects a consistent `Snapshot` directly from SQLite overlaid with ephemeral RAM activity.
 pub fn Store.snapshot(s: Store) -> viz.core.Snapshot needs { sql.Db } fails { sql.Error } {
     sql.tx(|mut tx: sql.Tx| -> viz.core.Snapshot {
         let rev = viz.core.Revision { value: tx.scalar<u64>(sql"SELECT revision FROM head WHERE singleton=1")? }
-        let catalog = load_catalog_tx(mut tx, s.cwd, s.ephemeral)?
-        let turns = load_snapshot_turns_tx(mut tx)?
-        let queue = load_all_queue_tx(mut tx)?
+        let (catalog, thread_projects) = load_catalog_with_projects_tx(mut tx, s.cwd, s.ephemeral)?
+        let turns = load_snapshot_turns_tx(mut tx, thread_projects)?
+        let queue = load_all_queue_tx(mut tx, thread_projects)?
         let questions = load_pending_questions_tx(mut tx)?
-        let timers = load_all_timers_tx(mut tx)?
-        let watches = load_all_watches_tx(mut tx)?
+        let timers = load_all_timers_tx(mut tx, thread_projects)?
+        let watches = load_all_watches_tx(mut tx, thread_projects)?
         viz.core.Snapshot {
             catalog,
             agents: s.agents.clone(),

@@ -55,9 +55,12 @@ priv fn decode_timer_row(row: TimerRow) -> viz.core.TimerInfo fails { sql.Error 
     }
 }
 
-fn load_all_timers_tx(mut tx: sql.Tx) -> Vec<viz.core.TimerInfo> needs { sql.Db } fails { sql.Error } {
-    let out: Vec<viz.core.TimerInfo> = []
-    for row in (tx.query_as<TimerRow>(sql"SELECT tm.id, t.project_id, tm.thread_id, tm.kind, tm.name, tm.cron, tm.tz, tm.prompt, tm.due_at, tm.next_due, tm.last_fired FROM timers tm JOIN threads t ON t.id = tm.thread_id ORDER BY tm.next_due ASC, tm.id ASC")?) {
+fn load_all_timers_tx(mut tx: sql.Tx, thread_projects: Map<u64, Option<u64>>) -> Vec<viz.core.TimerInfo> needs { sql.Db } fails { sql.Error } {
+    let rows = tx.query_as<TimerRow>(sql"SELECT id, NULL AS project_id, thread_id, kind, name, cron, tz, prompt, due_at, next_due, last_fired FROM timers ORDER BY next_due ASC, id ASC")?
+    let out: Vec<viz.core.TimerInfo> = Vec.with_capacity(rows.len())
+    for row in move rows {
+        let .Some(project_id) = thread_projects.lookup(row.thread_id) else { fail .Decode }
+        row.project_id = project_id
         out.push(decode_timer_row(row)?)
     }
     out
@@ -83,15 +86,15 @@ priv fn tx_add_timer_once(
     prompt: str,
     revision: viz.core.Revision,
 ) -> TxMutation needs { sql.Db } fails { sql.Error, viz.core.Refusal } {
-    let .Some(target) = resolve_thread_tx(mut tx, thread)? else { fail viz.core.Refusal.UnknownThread }
-    check_thread_writable_tx(mut tx, target)?
+    let .Some((target, flags)) = resolve_thread_flags_tx(mut tx, thread)? else { fail viz.core.Refusal.UnknownThread }
+    if flags.archived == 1 { fail viz.core.Refusal.Archived }
     if due_at.value > std.i64.MAX.to_u64() { fail viz.core.Refusal.Invalid }
     if prompt.trim().is_empty() || prompt.contains("\0") { fail viz.core.Refusal.Invalid }
-    let next_t = tx.scalar<u64>(sql"SELECT next_timer FROM head WHERE singleton=1")?
-    if next_t >= std.i64.MAX.to_u64() { fail viz.core.Refusal.Invalid }
+    let max_id = std.i64.MAX.to_u64()
+    let .Some(next_t) = tx.scalar_opt<u64>(sql"UPDATE head SET next_timer=next_timer+1 WHERE singleton=1 AND next_timer<$max_id RETURNING next_timer - 1")? else {
+        fail viz.core.Refusal.Invalid
+    }
     let id = viz.core.TimerId { value: next_t }
-    let nt1 = next_t + 1
-    let _ = tx.exec(sql"UPDATE head SET next_timer=$nt1 WHERE singleton=1")?
     let timer = viz.core.TimerInfo {
         id,
         target,
@@ -206,9 +209,11 @@ pub fn Store.repeating_timer_zones(s: Store) -> Vec<str> needs { sql.Db } fails 
 }
 
 pub fn Store.next_timer_due(s: Store) -> Option<viz.core.Timestamp> needs { sql.Db } fails { sql.Error } {
-    let rows = sql"SELECT tm.kind, tm.tz, tm.next_due, t.halted FROM timers tm JOIN threads t ON t.id = tm.thread_id ORDER BY tm.next_due ASC, tm.id ASC".query_as<TimerWaitRow>()?
-    for row in rows {
-        if row.kind == "once" && row.halted == 1 { continue }
+    if s.missing_zones.is_empty() {
+        return sql"SELECT tm.next_due FROM timers tm JOIN threads t ON t.id = tm.thread_id WHERE NOT (tm.kind = 'once' AND t.halted = 1) ORDER BY tm.next_due ASC, tm.id ASC LIMIT 1".scalar_opt<u64>()?.map { move d => viz.core.Timestamp { value: d } }
+    }
+    let rows = sql"SELECT tm.kind, tm.tz, tm.next_due, t.halted FROM timers tm JOIN threads t ON t.id = tm.thread_id WHERE NOT (tm.kind = 'once' AND t.halted = 1) ORDER BY tm.next_due ASC, tm.id ASC".query_as<TimerWaitRow>()?
+    for row in move rows {
         if row.kind == "repeating" && row.tz is .Some(tz) && s.missing_zones.contains(tz) { continue }
         return .Some(viz.core.Timestamp { value: row.next_due })
     }
@@ -224,7 +229,7 @@ pub fn Store.next_timer_wait_ns(
 ) -> Option<u64> needs { sql.Db } fails { sql.Error } {
     let rows = sql"SELECT tm.kind, tm.tz, tm.next_due, t.halted FROM timers tm JOIN threads t ON t.id = tm.thread_id ORDER BY tm.next_due ASC, tm.id ASC".query_as<TimerWaitRow>()?
     let best: Option<u64> = .None
-    for row in rows {
+    for row in move rows {
         let wait: u64 = if row.kind == "once" {
             if row.halted == 1 { continue }
             if row.next_due <= wall_now.value { 0u64 } else { row.next_due - wall_now.value }
@@ -303,11 +308,13 @@ pub fn Store.fire_timer(
         }
         // Defer one-shot timers on halted (non-archived) threads instead of silently deleting them;
         // paused bots intentionally suppress timers so resumed bots don't flood.
-        if enqueue && existing.kind is .Once { .. } && !thread_archived_tx(mut tx, existing.target)? && thread_halted_tx(mut tx, existing.target)? {
-            return .None
+        if enqueue && existing.kind is .Once { .. } {
+            if thread_flags_tx(mut tx, existing.target)? is .Some(flags) && flags.archived == 0 && flags.halted == 1 {
+                return .None
+            }
         }
 
-        let already_fired = tx.scalar<u64>(sql"SELECT COUNT(*) FROM timer_firings WHERE timer_id=$tid_val AND scheduled_at=$sched")? > 0
+        let already_fired = tx.scalar_opt<u64>(sql"SELECT 1 FROM timer_firings WHERE timer_id=$tid_val AND scheduled_at=$sched LIMIT 1")?.is_some()
         let should_fire = enqueue && !already_fired
         if should_fire {
             let inserted = tx.exec(sql"INSERT OR IGNORE INTO timer_firings(timer_id, scheduled_at) VALUES($tid_val, $sched)")?
@@ -315,8 +322,7 @@ pub fn Store.fire_timer(
             let _ = tx.exec(sql"DELETE FROM timer_firings WHERE timer_id=$tid_val AND scheduled_at < $sched")?
         }
 
-        let _ = tx.exec(sql"UPDATE head SET version=version+1, revision=revision+1 WHERE singleton=1 AND instance=$token")?
-        let rev = viz.core.Revision { value: tx.scalar<u64>(sql"SELECT revision FROM head WHERE singleton=1")? }
+        let rev = viz.core.Revision { value: bump_head_tx(mut tx, token)?.revision }
 
         let deltas: Vec<viz.core.Delta> = []
         match next_entry {
