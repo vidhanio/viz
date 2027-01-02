@@ -168,48 +168,59 @@ test "WriteProgress enforces write-stall timeout, resets deadline on progress, a
     assert wp.deadline == 0u64
 }
 
-@tag("host")
-test "Worker.begin_stopping arms 5s kill deadline immediately regardless of buffered output" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
-        let dir = std.r#test.TempDir.with_prefix("viz-begin-stop-")?
-        defer std.r#test.TempDir.close(move dir)?
-        let w = launch_dummy_usage_worker(dir.path())?
-        defer Worker.close(move w)
-        let t0: u64 = 10_000_000_000u64
-        assert w.begin_stopping(t0)
-        assert w.stopping
-        assert w.deadline == t0 + 5_000_000_000u64
-        // Subsequent polls do not push out the kill deadline.
-        assert !w.begin_stopping(t0 + 3_000_000_000u64)
-        assert w.deadline == t0 + 5_000_000_000u64
-    }
+test "WorkerSession.begin_stopping arms 5s kill deadline immediately regardless of buffered output" {
+    let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
+    let s = WorkerSession.new(WorkerSessionConfig {
+        target: t1,
+        cwd: "/work",
+        program: "sh",
+        harness_name: "alpha",
+        dispatched_selection: viz.core.AgentSelection { harness: (try viz.core.HarnessName.parse("alpha")).ok() },
+        session_gen: viz.core.SessionGen { value: 1 },
+        version: acp.Version.V2,
+    })
+    let t0: u64 = 10_000_000_000u64
+    assert s.begin_stopping(t0)
+    assert s.stopping
+    assert s.deadline == t0 + 5_000_000_000u64
+    // Subsequent polls do not push out the kill deadline.
+    assert !s.begin_stopping(t0 + 3_000_000_000u64)
+    assert s.deadline == t0 + 5_000_000_000u64
 }
 
-test "respond_ticket_into_buffer removes active_tickets only after protocol.respond and queue succeed" {
-    let client = acp.Client.new()
-    let _ = client.initialize(.V2)?
-    let _ = client.receive("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":2,\"info\":{\"name\":\"t\",\"version\":\"1\"},\"capabilities\":{\"session\":{\"prompt\":{}}}}}")?
-    let _ = client.open("/work", .None)?
-    let _ = client.receive("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\"}}")?
-    let _ = client.prompt("hi")?
-    let asked = client.receive("{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s1\",\"title\":\"Run tests?\",\"options\":[{\"optionId\":\"yes\",\"name\":\"Allow\",\"kind\":\"allow_once\"}]}}")?
+test "WorkerSession.respond_question removes active_tickets only after protocol.respond succeeds" {
+    let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
+    let s = WorkerSession.new(WorkerSessionConfig {
+        target: t1,
+        cwd: "/work",
+        program: "sh",
+        harness_name: "alpha",
+        dispatched_selection: viz.core.AgentSelection { harness: (try viz.core.HarnessName.parse("alpha")).ok() },
+        session_gen: viz.core.SessionGen { value: 1 },
+        version: acp.Version.V2,
+    })
+    let _ = s.protocol.initialize(.V2)?
+    let _ = s.protocol.receive("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":2,\"info\":{\"name\":\"t\",\"version\":\"1\"},\"capabilities\":{\"session\":{\"prompt\":{}}}}}")?
+    let _ = s.protocol.open("/work", .None)?
+    let _ = s.protocol.receive("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\"}}")?
+    let _ = s.protocol.prompt("hi")?
+    let asked = s.protocol.receive("{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s1\",\"title\":\"Run tests?\",\"options\":[{\"optionId\":\"yes\",\"name\":\"Allow\",\"kind\":\"allow_once\"}]}}")?
     let .Asked(inq) = asked else {
         assert false
         return
     }
     let qid = viz.core.QuestionId { value: 1 }
-    let tickets: Vec<(viz.core.QuestionId, acp.Ticket)> = [(qid, inq.ticket)]
-    let out = WriteProgress {}
+    s.register_ticket(qid, inq.ticket)
 
-    // Invalid option fails protocol.respond -> ticket MUST remain in active_tickets!
-    assert (try respond_ticket_into_buffer(mut client, mut tickets, mut out, qid, .AllowOption("nope"))).is_err()
-    assert tickets.len() == 1
-    assert out.offset == out.output.len()
+    // Invalid option fails protocol.respond -> ticket MUST remain in active_tickets and outbox empty!
+    assert (try s.respond_question(qid, .AllowOption("nope"))).is_err()
+    assert s.active_tickets.len() == 1
+    assert s.take_outbox().is_empty()
 
     // Valid option succeeds -> frame queued AND ticket removed from active_tickets!
-    assert respond_ticket_into_buffer(mut client, mut tickets, mut out, qid, .AllowOption("yes"))?
-    assert tickets.is_empty()
-    assert out.offset < out.output.len()
+    assert s.respond_question(qid, .AllowOption("yes"))?
+    assert s.active_tickets.is_empty()
+    assert s.take_outbox().len() == 1
 }
 
 priv fn launch_dummy_usage_worker(cwd: str) -> Worker needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
@@ -252,8 +263,8 @@ test "usage fragmentation invariance: cost and token updates produce identical u
         // Scenario A: cost + tokens in a single drain.
         let w_single = launch_dummy_usage_worker(dir.path())?
         defer Worker.close(move w_single)
-        w_single.record_usage(u_cost)
-        w_single.record_tokens(u_tok)
+        w_single.core.record_usage(u_cost)
+        w_single.core.record_tokens(u_tok)
         let (evs_a, _, fail_a) = Worker.drain_events(mut w_single, .None, 0u64)
         assert fail_a.is_empty() && evs_a.len() == 1
         let .Usage(final_a) = evs_a[0] else { assert false; return }
@@ -261,10 +272,10 @@ test "usage fragmentation invariance: cost and token updates produce identical u
         // Scenario B: cost in drain 1, tokens in drain 2 -> MUST preserve cost AND tokens!
         let w_ct = launch_dummy_usage_worker(dir.path())?
         defer Worker.close(move w_ct)
-        w_ct.record_usage(u_cost)
+        w_ct.core.record_usage(u_cost)
         let (evs_b1, _, _) = Worker.drain_events(mut w_ct, .None, 0u64)
         assert evs_b1.len() == 1
-        w_ct.record_tokens(u_tok)
+        w_ct.core.record_tokens(u_tok)
         let (evs_b2, _, _) = Worker.drain_events(mut w_ct, .None, 0u64)
         assert evs_b2.len() == 1
         let .Usage(final_b) = evs_b2[0] else { assert false; return }
@@ -272,10 +283,10 @@ test "usage fragmentation invariance: cost and token updates produce identical u
         // Scenario C: tokens in drain 1, cost in drain 2 -> MUST preserve tokens AND cost!
         let w_tc = launch_dummy_usage_worker(dir.path())?
         defer Worker.close(move w_tc)
-        w_tc.record_tokens(u_tok)
+        w_tc.core.record_tokens(u_tok)
         let (evs_c1, _, _) = Worker.drain_events(mut w_tc, .None, 0u64)
         assert evs_c1.len() == 1
-        w_tc.record_usage(u_cost)
+        w_tc.core.record_usage(u_cost)
         let (evs_c2, _, _) = Worker.drain_events(mut w_tc, .None, 0u64)
         assert evs_c2.len() == 1
         let .Usage(final_c) = evs_c2[0] else { assert false; return }
@@ -287,20 +298,20 @@ test "usage fragmentation invariance: cost and token updates produce identical u
 }
 
 priv fn feed_v2_ready_worker(mut w: Worker) fails { acp.Error } {
-    let _ = w.protocol.initialize(.V2)?
-    let _ = w.protocol.receive("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":2,\"info\":{\"name\":\"t\",\"version\":\"2\"},\"capabilities\":{\"session\":{}}}}")?
-    let _ = w.protocol.open("/work", .None)?
-    let _ = w.protocol.receive("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\"}}")?
-    w.ready = true
+    let _ = w.core.protocol.initialize(.V2)?
+    let _ = w.core.protocol.receive("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":2,\"info\":{\"name\":\"t\",\"version\":\"2\"},\"capabilities\":{\"session\":{}}}}")?
+    let _ = w.core.protocol.open("/work", .None)?
+    let _ = w.core.protocol.receive("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\"}}")?
+    w.core.ready = true
 }
 
 priv fn feed_v1_steer_ready_worker(mut w: Worker) fails { acp.Error } {
-    let _ = w.protocol.initialize(.V1)?
-    let _ = w.protocol.receive("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"_meta\":{\"steering\":{\"supported\":true}},\"agentCapabilities\":{\"sessionCapabilities\":{}}}}")?
-    let _ = w.protocol.open("/work", .None)?
-    let _ = w.protocol.receive("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\"}}")?
-    w.ready = true
-    w.caps_steering = true
+    let _ = w.core.protocol.initialize(.V1)?
+    let _ = w.core.protocol.receive("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"_meta\":{\"steering\":{\"supported\":true}},\"agentCapabilities\":{\"sessionCapabilities\":{}}}}")?
+    let _ = w.core.protocol.open("/work", .None)?
+    let _ = w.core.protocol.receive("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\"}}")?
+    w.core.ready = true
+    w.core.caps_steering = true
 }
 
 @tag("host")
@@ -313,29 +324,30 @@ test "ControlFailed keeps ACP v2 Inserted/Idle task cancels and v1 steering aliv
         let w2 = launch_dummy_usage_worker(dir.path())?
         defer Worker.close(move w2)
         feed_v2_ready_worker(mut w2)?
-        w2.prompt("build")?
+        w2.core.prompt("build")?
+        w2.flush_outbox()
         w2.frames.feed("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"messageId\":\"u1\"}}\n")?
         let (_, _, f_ins) = Worker.drain_events(mut w2, .Some(.Running), 0u64)
-        assert f_ins.is_empty() && w2.protocol.outstanding().is_none()
+        assert f_ins.is_empty() && w2.core.protocol.outstanding().is_none()
 
-        w2.cancel_task(viz.core.TaskId.parse("tc-1")?, .Tool)?
+        w2.cancel_task(viz.core.TaskId.parse("tc-1")?, .Tool, 0u64)?
         w2.frames.feed("{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-32800,\"message\":\"cancelled\"}}\n")?
         w2.frames.feed("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"m1\",\"content\":{\"type\":\"text\",\"text\":\"part1 \"}}}}\n")?
         let (evs_c, chunk_c, fail_c) = Worker.drain_events(mut w2, .Some(.Running), 0u64)
         assert fail_c.is_empty()
-        assert w2.cancelling_task.is_none() && w2.request.is_some()
+        assert !w2.core.side.is_active() && w2.core.request.is_some()
         assert chunk_c == "part1 "
         assert evs_c.len() == 1
         let .TaskCancelResult { kind: k_c, id: id_c, succeeded: ok_c } = evs_c[0] else { assert false; return }
         assert id_c.value == "tc-1" && k_c == .Tool && !ok_c
 
-        w2.cancel_task(viz.core.TaskId.parse("term-1")?, .Terminal)?
+        w2.cancel_task(viz.core.TaskId.parse("term-1")?, .Terminal, 0u64)?
         w2.frames.feed("{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32000,\"message\":\"refused\"}}\n")?
         w2.frames.feed("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"m2\",\"content\":{\"type\":\"text\",\"text\":\"part2\"}}}}\n")?
         w2.frames.feed("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"stopReason\":\"end_turn\"}}}\n")?
         let (evs_r, chunk_r, fail_r) = Worker.drain_events(mut w2, .Some(.Running), 0u64)
         assert fail_r.is_empty()
-        assert w2.cancelling_task.is_none() && w2.request.is_none()
+        assert !w2.core.side.is_active() && w2.core.request.is_none()
         assert chunk_r == "part2"
         assert evs_r.len() == 2
         let .TaskCancelResult { kind: k_r, id: id_r, succeeded: ok_r } = evs_r[0] else { assert false; return }
@@ -343,30 +355,32 @@ test "ControlFailed keeps ACP v2 Inserted/Idle task cancels and v1 steering aliv
         let .Progress(.Completed) = evs_r[1] else { assert false; return }
 
         // 2. ACP v2 .Idle background task cancel returning -32000 keeps worker alive and idle.
-        assert w2.protocol.is_idle()
-        w2.cancel_task(viz.core.TaskId.parse("bg-tc")?, .Tool)?
+        assert w2.core.protocol.is_idle()
+        w2.cancel_task(viz.core.TaskId.parse("bg-tc")?, .Tool, 0u64)?
         w2.frames.feed("{\"jsonrpc\":\"2.0\",\"id\":6,\"error\":{\"code\":-32000,\"message\":\"refused\"}}\n")?
         let (evs_idle, _, fail_idle) = Worker.drain_events(mut w2, .None, 0u64)
-        assert fail_idle.is_empty() && w2.protocol.is_idle() && w2.cancelling_task.is_none()
+        assert fail_idle.is_empty() && w2.core.protocol.is_idle() && !w2.core.side.is_active()
         assert evs_idle.len() == 1
         let .TaskCancelResult { kind: k_bg, id: id_bg, succeeded: ok_bg } = evs_idle[0] else { assert false; return }
         assert id_bg.value == "bg-tc" && k_bg == .Tool && !ok_bg
 
         // 3. ACP v2 config sync side-RPC failure still fails the turn setup.
-        w2.execute_config_action(.SetModel { config_id: "model", value: "missing-model" })?
+        w2.core.execute_config_action(.SetModel { config_id: "model", value: "missing-model" })?
+        w2.flush_outbox()
         w2.frames.feed("{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32000,\"message\":\"bad model\"}}\n")?
         let (_, _, fail_cfg) = Worker.drain_events(mut w2, .Some(.Accepted), 0u64)
-        assert fail_cfg == "ACP Error.Refused" && w2.config_req.is_none()
+        assert fail_cfg == "ACP Error.Refused" && !w2.core.side.is_active()
 
         // 4. ACP v1 active .Working turn: steering -32800 and -32000 resolve to .Halted and turn finishes .Completed.
         let w1 = launch_dummy_usage_worker(dir.path())?
         defer Worker.close(move w1)
         feed_v1_steer_ready_worker(mut w1)?
-        w1.prompt("work")?
+        w1.core.prompt("work")?
+        w1.flush_outbox()
         w1.steer(viz.core.QueueId { value: 10 }, "nudge-1", 0u64)?
         w1.frames.feed("{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-32800,\"message\":\"cancelled\"}}\n")?
         let (evs_s1, _, fail_s1) = Worker.drain_events(mut w1, .Some(.Running), 0u64)
-        assert fail_s1.is_empty() && w1.steering.is_none() && w1.request.is_some()
+        assert fail_s1.is_empty() && !w1.core.side.is_active() && w1.core.request.is_some()
         assert evs_s1.len() == 1
         let .SteerResult { id: sid1, outcome: out1, note: note1 } = evs_s1[0] else { assert false; return }
         assert sid1.value == 10 && out1 == .Halted && note1 == "steering call cancelled; outcome unknown"
@@ -376,7 +390,7 @@ test "ControlFailed keeps ACP v2 Inserted/Idle task cancels and v1 steering aliv
         w1.frames.feed("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"m1\",\"content\":{\"type\":\"text\",\"text\":\"done\"}}}}\n")?
         w1.frames.feed("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}\n")?
         let (evs_s2, chunk_s2, fail_s2) = Worker.drain_events(mut w1, .Some(.Running), 0u64)
-        assert fail_s2.is_empty() && w1.steering.is_none() && w1.request.is_none()
+        assert fail_s2.is_empty() && !w1.core.side.is_active() && w1.core.request.is_none()
         assert chunk_s2 == "done"
         assert evs_s2.len() == 2
         let .SteerResult { id: sid2, outcome: out2, note: note2 } = evs_s2[0] else { assert false; return }

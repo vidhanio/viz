@@ -265,7 +265,7 @@ priv fn shutdown_workers_and_children(
 ) needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let active_targets: Vec<viz.core.Target> = []
     for i in 0..workers.len_linear() {
-        active_targets.push(workers[i].target)
+        active_targets.push(workers[i].core.target)
     }
     std.Vec.drain_with(move workers) { move worker => Worker.close(move worker) }
     for target in active_targets {
@@ -387,9 +387,8 @@ fn Runtime.evict_worker(
     wall_now: viz.core.Timestamp,
 ) needs { sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
     if index >= workers.len_linear() { fail .Unavailable }
-    let target = workers[index].target
-    let ticket_qids: Vec<viz.core.QuestionId> = [pair.0 for pair in workers[index].active_tickets]
-    workers[index].active_tickets.clear()
+    let target = workers[index].core.target
+    let ticket_qids = workers[index].core.drain_ticket_ids()
     retire_all_target_tasks(mut r, target, wall_now)
     r.store.state.clear_commands(target)
     r.drop_pending_controls_for(target)
@@ -413,7 +412,7 @@ priv fn Runtime.evict_worker_for_target(
     wall_now: viz.core.Timestamp,
 ) needs { sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
     for i in 0..workers.len_linear() {
-        if workers[i].target == target {
+        if workers[i].core.target == target {
             r.evict_worker(mut workers, mut pool, mut ops, i, retire_reason, reason_label, wall_now)?
             return
         }
@@ -433,43 +432,6 @@ priv fn Runtime.close_retired(
 ) needs { sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
     for ret in retired {
         r.evict_worker_for_target(mut workers, mut pool, mut ops, ret.target, ret.reason, std.text.show(ret.reason), wall_now)?
-    }
-}
-
-priv enum WorkerCompat {
-    Reuse { model_changed: bool, effort_changed: bool }
-    Evict(str)
-}
-
-priv fn Worker.compatibility(
-    w: Worker,
-    cwd: str,
-    harness_name: str,
-    program: str,
-    pinned: Option<acp.Version>,
-    instructions: str,
-    model_name: Option<str>,
-    effort_name: Option<str>,
-) -> WorkerCompat {
-    if w.cwd != cwd {
-        return .Evict("moved")
-    }
-    let version_mismatch = if pinned is .Some(pv) { w.version != pv } else { false }
-    let instructions_changed = w.instructions != instructions
-    let model_cleared = w.model_name.is_some() && model_name.is_none()
-    let effort_cleared = w.effort_name.is_some() && effort_name.is_none()
-    if w.harness_name != harness_name
-        || w.program != program
-        || version_mismatch
-        || instructions_changed
-        || model_cleared
-        || effort_cleared
-    {
-        return .Evict(if instructions_changed { "instructions_changed" } else { "switched" })
-    }
-    .Reuse {
-        model_changed: w.model_name != model_name,
-        effort_changed: w.effort_name != effort_name,
     }
 }
 
@@ -584,14 +546,14 @@ fn Runtime.dispatch(
         }
         let index = workers.len_linear()
         for i in 0..workers.len_linear() {
-            if workers[i].target == item.target { index = i }
+            if workers[i].core.target == item.target { index = i }
         }
         if index < workers.len_linear() {
-            if Worker.compatibility(
-                workers[index], item.cwd, item.harness_name, item.program, item.pinned,
+            if workers[index].core.compatibility(
+                item.harness_name, item.program, item.cwd, item.pinned,
                 item.instructions, item.model_name, item.effort_name,
             ) is .Reuse { .. } {
-                if workers[index].cancelling_task.is_some() || workers[index].protocol.has_side_pending() {
+                if workers[index].core.should_defer_dispatch() {
                     continue
                 }
             }
@@ -610,8 +572,8 @@ fn Runtime.dispatch(
         }
         let session_switched = false
         if index < workers.len_linear() {
-            match Worker.compatibility(
-                workers[index], item.cwd, item.harness_name, item.program, item.pinned,
+            match workers[index].core.compatibility(
+                item.harness_name, item.program, item.cwd, item.pinned,
                 item.instructions, item.model_name, item.effort_name,
             ) {
                 .Evict(reason) => {
@@ -621,16 +583,16 @@ fn Runtime.dispatch(
                 }
                 .Reuse { model_changed, effort_changed } => {
                     if model_changed {
-                        let old_gen = workers[index].session_gen
+                        let old_gen = workers[index].core.session_gen
                         r.store.state.retire_session_tasks(item.target, old_gen, wall_now)
-                        workers[index].session_gen = viz.core.SessionGen { value: next_session_gen }
+                        workers[index].core.session_gen = viz.core.SessionGen { value: next_session_gen }
                         next_session_gen += 1
                     }
                     if model_changed || effort_changed {
-                        workers[index].model_name = item.model_name.clone()
-                        workers[index].effort_name = item.effort_name.clone()
+                        workers[index].core.model_name = item.model_name.clone()
+                        workers[index].core.effort_name = item.effort_name.clone()
                     }
-                    workers[index].dispatched_selection = item.effective_selection.clone()
+                    workers[index].core.dispatched_selection = item.effective_selection.clone()
                 }
             }
         }
@@ -773,8 +735,8 @@ priv fn Runtime.drive_worker_controls(
     wall_now: viz.core.Timestamp,
 ) -> bool needs { sql.Db, std.sys.Fs } fails { Error } {
     let did_work = false
-    let harness_opt = worker.dispatched_selection.harness.clone()
-    let model_opt = worker.dispatched_selection.model.clone()
+    let harness_opt = worker.core.dispatched_selection.harness.clone()
+    let model_opt = worker.core.dispatched_selection.model.clone()
     if !worker.has_pending_write() {
         if r.take_pending_answer_for(dest) is .Some((qid, val)) {
             did_work = true
@@ -787,7 +749,7 @@ priv fn Runtime.drive_worker_controls(
                         title: "answer for question #${qid.value} could not be delivered: agent inquiry ticket is no longer active",
                         harness: harness_opt.clone(),
                         model: model_opt.clone(),
-                        session_gen: worker.session_gen,
+                        session_gen: worker.core.session_gen,
                         background: false,
                         created_at: wall_now,
                     })
@@ -799,7 +761,7 @@ priv fn Runtime.drive_worker_controls(
                         title: "failed to deliver answer for question #${qid.value} (${std.text.show(err)})",
                         harness: harness_opt.clone(),
                         model: model_opt.clone(),
-                        session_gen: worker.session_gen,
+                        session_gen: worker.core.session_gen,
                         background: false,
                         created_at: wall_now,
                     })
@@ -807,19 +769,19 @@ priv fn Runtime.drive_worker_controls(
             }
         }
     }
-    if !worker.has_pending_write() && worker.cancelling_task.is_none() && worker.steering.is_none() && !worker.protocol.has_side_pending() && worker.ready {
+    if !worker.has_pending_write() && worker.core.can_send_side_control() {
         if r.take_pending_cancel_for(dest) is .Some((task_id, kind, cancel_gen)) {
             did_work = true
-            if worker.session_gen == cancel_gen {
+            if worker.core.session_gen == cancel_gen {
                 if (try Worker.cancel_task(mut worker, task_id, kind, now)).is_err() {
-                    r.store.state.resolve_task_cancel(dest, kind, task_id, cancel_gen, .Reverted { cancellable: worker.version == .V2 }, wall_now)
+                    r.store.state.resolve_task_cancel(dest, kind, task_id, cancel_gen, .Reverted { cancellable: worker.core.version == .V2 }, wall_now)
                     r.store.state.record_notice(viz.core.NoticeEntry {
                         target: dest,
                         severity: .Warning,
                         title: "failed to cancel task ${task_id.value}",
                         harness: harness_opt.clone(),
                         model: model_opt.clone(),
-                        session_gen: worker.session_gen,
+                        session_gen: worker.core.session_gen,
                         background: false,
                         created_at: wall_now,
                     })
@@ -832,17 +794,17 @@ priv fn Runtime.drive_worker_controls(
                     title: "task ${task_id.value} belongs to superseded session ${cancel_gen.value}; cancel aborted",
                     harness: harness_opt.clone(),
                     model: model_opt.clone(),
-                    session_gen: worker.session_gen,
+                    session_gen: worker.core.session_gen,
                     background: false,
                     created_at: wall_now,
                 })
             }
         }
     }
-    if active.is_some() && !worker.stopping && worker.steering.is_none() && !worker.protocol.has_side_pending() && !worker.has_pending_write() && worker.ready {
+    if active.is_some() && !worker.core.stopping && !worker.has_pending_write() && worker.core.can_send_side_control() {
         if r.store.state.next_steering_work(dest) is .Some(item) {
             did_work = true
-            if worker.caps_steering {
+            if worker.core.caps_steering {
                 let steer_text = if item.attachments.is_empty() {
                     item.prompt.clone()
                 } else {
@@ -855,7 +817,7 @@ priv fn Runtime.drive_worker_controls(
                             title: notice.clone(),
                             harness: harness_opt.clone(),
                             model: model_opt.clone(),
-                            session_gen: worker.session_gen,
+                            session_gen: worker.core.session_gen,
                             background: false,
                             created_at: wall_now,
                         })
@@ -886,8 +848,8 @@ fn Runtime.drive(
     let count = workers.len_linear()
     for n in 0..count {
         let index = count - 1 - n
-        let active = workers[index].active
-        let dest = workers[index].target
+        let active = workers[index].core.active
+        let dest = workers[index].core.target
         let retire_reason: Option<RetireReason> = .None
         let turn_status: Option<viz.core.Status> = .None
         let turn_revision: Option<viz.core.Revision> = .None
@@ -896,7 +858,7 @@ fn Runtime.drive(
             if active.is_none() {
                 if !s.catalog.has_thread(dest) {
                     retire_reason = .Some(.Deleted)
-                } else if r.store.thread_directory(dest) != workers[index].cwd {
+                } else if r.store.thread_directory(dest) != workers[index].core.cwd {
                     retire_reason = .Some(.Moved)
                 } else {
                     let (sel, expected_instructions) = for t in s.catalog.threads {
@@ -916,8 +878,8 @@ fn Runtime.drive(
                             }
                             let expected_model: Option<str> = eff.model.clone().map { move m => m.value }
                             let expected_effort: Option<str> = eff.effort.clone().map { move e => e.value }
-                            if Worker.compatibility(
-                                workers[index], r.store.thread_directory(dest), expected_harness, ep.program, ep.version,
+                            if workers[index].core.compatibility(
+                                expected_harness, ep.program, r.store.thread_directory(dest), ep.version,
                                 expected_instructions, expected_model, expected_effort,
                             ) is .Evict(_) {
                                 retire_reason = .Some(.Stopped)
@@ -950,11 +912,11 @@ fn Runtime.drive(
         }
         let failed = !failure.is_empty()
 
-        let harness_tag = workers[index].harness_name.clone()
-        let harness_opt = workers[index].dispatched_selection.harness.clone()
-        let model_opt = workers[index].dispatched_selection.model.clone()
-        let session_gen = workers[index].session_gen
-        let is_v2 = workers[index].version == .V2
+        let harness_tag = workers[index].core.harness_name.clone()
+        let harness_opt = workers[index].core.dispatched_selection.harness.clone()
+        let model_opt = workers[index].core.dispatched_selection.model.clone()
+        let session_gen = workers[index].core.session_gen
+        let is_v2 = workers[index].core.version == .V2
         let session_lost = false
         let final_event: Option<viz.core.server.Progress> = .None
         let bg_text = ""
@@ -965,23 +927,14 @@ fn Runtime.drive(
             match move ev {
                 .SessionOpened => {
                     r.store.state.clear_commands(dest)
-                    if workers[index].needs_binding_save {
-                        if workers[index].binding is .Some(binding) {
-                            let current_instr = for conv in r.snapshot_view().catalog.threads {
-                                if conv.target == dest { break if conv.kind is .Bot | .Lead { conv.instructions.trim().clone() } else { "" } }
-                            } else {
-                                ""
-                            }
-                            if current_instr == workers[index].instructions {
-                                let save_binding = Binding {
-                                    program: binding.program.clone(),
-                                    cwd: binding.cwd.clone(),
-                                    version: binding.version,
-                                    session: binding.session.clone(),
-                                    harness: binding.harness.clone(),
-                                    last_turn: workers[index].session_last_turn,
-                                    instructions_delivered: workers[index].instructions_delivered,
-                                }
+                    if workers[index].core.needs_binding_save {
+                        let current_instr = for conv in r.snapshot_view().catalog.threads {
+                            if conv.target == dest { break if conv.kind is .Bot | .Lead { conv.instructions.trim().clone() } else { "" } }
+                        } else {
+                            ""
+                        }
+                        if current_instr == workers[index].core.instructions {
+                            if workers[index].core.current_binding() is .Some(save_binding) {
                                 let ver = r.store.state.version()
                                 let saved: Result<(), sql.Error> = try {
                                     sql.tx_write(|mut tx: sql.Tx| {
@@ -989,7 +942,7 @@ fn Runtime.drive(
                                     })?
                                 }
                                 if saved.is_err() { fail .Storage }
-                                workers[index].needs_binding_save = false
+                                workers[index].core.needs_binding_save = false
                             }
                         }
                     }
@@ -998,7 +951,7 @@ fn Runtime.drive(
                     r.record_discovered_version(harness_tag, protocol_number(version), steering, [])
                 }
                 .ConfigOptions(opts) => {
-                    r.record_discovered_version(harness_tag, protocol_number(workers[index].version), workers[index].caps_steering, opts.view_of())
+                    r.record_discovered_version(harness_tag, protocol_number(workers[index].core.version), workers[index].core.caps_steering, opts.view_of())
                 }
                 .Commands(cmds) => {
                     r.store.state.set_commands(dest, harness_opt, session_gen, cmds.view_of())
@@ -1039,7 +992,7 @@ fn Runtime.drive(
                     })
                 }
                 .Withdrawal(ticket) => {
-                    if Worker.take_question_for_ticket(mut workers[index], ticket) is .Some(qid) {
+                    if workers[index].core.take_question_for_ticket(ticket) is .Some(qid) {
                         r.withdraw_question(dest, qid)?
                     }
                 }
@@ -1047,7 +1000,7 @@ fn Runtime.drive(
                     if failed { continue }
                     match convert_inquiry(inq.question) {
                         .Some(kind) => match try r.ask_question(dest, kind, wall_now) {
-                            .Ok(qid) => Worker.register_ticket(mut workers[index], qid, inq.ticket)
+                            .Ok(qid) => workers[index].core.register_ticket(qid, inq.ticket)
                             .Err(Error.Unavailable) => {
                                 let declined = (try Worker.decline_ticket(mut workers[index], inq.ticket)).is_ok()
                                 r.store.state.record_notice(viz.core.NoticeEntry {
@@ -1170,8 +1123,8 @@ fn Runtime.drive(
             if !coalesced_chunk.is_empty() {
                 r.progress(job, .Chunk(coalesced_chunk), wall_now)?
             }
-            let .Ok(_) = try delete_session(dest, workers[index].harness_name) else { fail .Storage }
-            let to_harness = workers[index].harness_name.clone()
+            let .Ok(_) = try delete_session(dest, workers[index].core.harness_name) else { fail .Storage }
+            let to_harness = workers[index].core.harness_name.clone()
             let (ctx_since, conv_instr) = for conv in r.snapshot_view().catalog.threads {
                 if conv.target == dest {
                     let instr = if conv.kind is .Bot | .Lead { conv.instructions.trim().clone() } else { "" }
@@ -1180,7 +1133,7 @@ fn Runtime.drive(
             } else {
                 (viz.core.EntryPos { value: 0 }, "")
             }
-            workers[index].instructions = conv_instr
+            workers[index].core.instructions = conv_instr
             let pending_handoff = build_pending_handoff(
                 dest, rev, ctx_since, 0u64, false, .SessionLost, .Some(to_harness.clone()), to_harness,
             )
@@ -1203,30 +1156,22 @@ fn Runtime.drive(
         if final_event is .Some(change) {
             let .Some(job) = active else { fail .Unavailable }
             if change is .Started {
-                let .Some(binding) = workers[index].binding else { fail .Unavailable }
-                let discovered_ver = protocol_number(workers[index].version)
-                let dispatched_sel = workers[index].dispatched_selection.clone()
+                let .Some(current_b) = workers[index].core.current_binding() else { fail .Unavailable }
+                let discovered_ver = protocol_number(workers[index].core.version)
+                let dispatched_sel = workers[index].core.dispatched_selection.clone()
                 let current_instr = for conv in r.snapshot_view().catalog.threads {
                     if conv.target == dest { break if conv.kind is .Bot | .Lead { conv.instructions.trim().clone() } else { "" } }
                 } else {
                     ""
                 }
-                let save_binding: Option<Binding> = if current_instr == workers[index].instructions {
-                    .Some(Binding {
-                        program: binding.program.clone(),
-                        cwd: binding.cwd.clone(),
-                        version: binding.version,
-                        session: binding.session.clone(),
-                        harness: binding.harness.clone(),
-                        last_turn: workers[index].session_last_turn,
-                        instructions_delivered: workers[index].instructions_delivered,
-                    })
+                let save_binding: Option<Binding> = if current_instr == workers[index].core.instructions {
+                    .Some(current_b)
                 } else {
                     .None
                 }
                 r.progress(job, change, wall_now, save_binding, .Some(dispatched_sel))?
-                if save_binding.is_some() { workers[index].needs_binding_save = false }
-                r.record_discovered_version(workers[index].harness_name, discovered_ver, workers[index].caps_steering, [])
+                if save_binding.is_some() { workers[index].core.needs_binding_save = false }
+                r.record_discovered_version(workers[index].core.harness_name, discovered_ver, workers[index].core.caps_steering, [])
                 ops.log_turn_started(dest, job.id, harness_tag)
             } else {
                 r.progress(job, change, wall_now)?
@@ -1238,30 +1183,15 @@ fn Runtime.drive(
                 }
             }
             if change is .Completed | .Cancelled {
-                workers[index].active = .None
+                workers[index].core.active = .None
                 let current_instr = for conv in r.snapshot_view().catalog.threads {
                     if conv.target == dest { break if conv.kind is .Bot | .Lead { conv.instructions.trim().clone() } else { "" } }
                 } else {
                     ""
                 }
-                let instructions_stale = current_instr != workers[index].instructions
-                let cwd_changed = r.store.thread_directory(dest) != workers[index].cwd
-                let has_unresolved_side = workers[index].steering.is_some()
-                    || workers[index].cancelling_task.is_some()
-                    || workers[index].protocol.has_side_pending()
-                    || workers[index].config_sync.is_waiting()
-                    || workers[index].config_req.is_some()
-                if !workers[index].ready || has_unresolved_side || instructions_stale || cwd_changed || workers[index].evict_after_turn {
-                    let evict_retire: RetireReason = if cwd_changed { .Moved } else { .Stopped }
-                    let evict_reason = if !workers[index].ready {
-                        "cancelled_unready"
-                    } else if cwd_changed {
-                        "moved"
-                    } else if instructions_stale {
-                        "instructions_changed"
-                    } else {
-                        "unresolved_side_rpc"
-                    }
+                let current_cwd = r.store.thread_directory(dest)
+                if workers[index].core.post_turn_evict_reason(current_instr, current_cwd) is .Some(evict_reason) {
+                    let evict_retire: RetireReason = if evict_reason == "moved" { .Moved } else { .Stopped }
                     r.evict_worker(mut workers, mut pool, mut ops, index, evict_retire, evict_reason, wall_now)?
                 } else {
                     for retired in pool.mark_idle(dest, now) { to_close.push(retired) }
@@ -1504,13 +1434,7 @@ priv fn compute_poll_wait_ns(
         for i in 0..workers.len_linear() {
             if workers[i].has_buffered_frames() { has_buffered = true }
             if workers[i].has_pending_write() { has_flush = true }
-            if workers[i].active.is_some()
-                || !workers[i].ready
-                || workers[i].config_req.is_some()
-                || workers[i].steering.is_some()
-                || workers[i].cancelling_task.is_some()
-                || workers[i].protocol.has_side_pending()
-            {
+            if workers[i].core.is_busy() {
                 has_busy = true
             }
         }
@@ -1663,11 +1587,8 @@ priv fn run_serve_loop(
         }
         let busy_idle_targets: Vec<viz.core.Target> = []
         for i in 0..workers.len_linear() {
-            if !workers[i].active_tickets.is_empty()
-                || workers[i].cancelling_task.is_some()
-                || workers[i].protocol.has_side_pending()
-            {
-                busy_idle_targets.push(workers[i].target)
+            if !workers[i].core.can_evict_idle() {
+                busy_idle_targets.push(workers[i].core.target)
             }
         }
         let swept = pool.sweep(now, busy_idle_targets.view_of())

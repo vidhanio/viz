@@ -492,7 +492,7 @@ test "evict_worker funnel clears pending answers, pending cancels, advertised co
                 return
             }
             let worker = Worker.launch(job, gen1, acp.Version.V2, .None, WorkerRoutingEnv {})?
-            Worker.register_ticket(mut worker, q1, inq.ticket)
+            worker.core.register_ticket(q1, inq.ticket)
 
             let workers = Vec.new_linear<Worker>()
             defer std.Vec.drain_with(move workers) { move worker => Worker.close(move worker) }
@@ -607,7 +607,7 @@ test "Runtime.drive isolates worker usage persistence failures without aborting 
             workers.push_linear(move w1)
             let w2 = Worker.launch(job2, viz.core.SessionGen { value: 2 }, acp.Version.V2, .None, WorkerRoutingEnv {})?
             workers.push_linear(move w2)
-            workers[0].record_tokens(acp.Tokens {
+            workers[0].core.record_tokens(acp.Tokens {
                 total_tokens: 15,
                 input_tokens: .Some(10),
                 output_tokens: .Some(5),
@@ -683,12 +683,12 @@ test "Runtime.dispatch defers new prompt during idle task cancel until side RPC 
             defer std.Vec.drain_with(move workers) { move worker => Worker.close(move worker) }
             let w = Worker.launch(job, viz.core.SessionGen { value: 1 }, acp.Version.V2, .None, WorkerRoutingEnv {})?
             workers.push_linear(move w)
-            let _ = workers[0].protocol.initialize(.V2)?
-            let _ = workers[0].protocol.receive("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":2,\"info\":{\"name\":\"t\",\"version\":\"2\"},\"capabilities\":{\"session\":{}}}}")?
-            let _ = workers[0].protocol.open(thread_cwd, .None)?
-            let _ = workers[0].protocol.receive("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\"}}")?
-            workers[0].ready = true
-            workers[0].binding = .Some(Binding {
+            let _ = workers[0].core.protocol.initialize(.V2)?
+            let _ = workers[0].core.protocol.receive("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":2,\"info\":{\"name\":\"t\",\"version\":\"2\"},\"capabilities\":{\"session\":{}}}}")?
+            let _ = workers[0].core.protocol.open(thread_cwd, .None)?
+            let _ = workers[0].core.protocol.receive("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\"}}")?
+            workers[0].core.ready = true
+            workers[0].core.binding = .Some(Binding {
                 program: "sh",
                 cwd: thread_cwd,
                 version: 2u64,
@@ -696,8 +696,8 @@ test "Runtime.dispatch defers new prompt during idle task cancel until side RPC 
                 harness: "alpha",
             })
             // Start an idle background task cancellation side RPC (delayed response).
-            workers[0].cancel_task(viz.core.TaskId.parse("bg-1")?, .Tool)?
-            assert(workers[0].cancelling_task.is_some() && workers[0].protocol.has_side_pending())
+            workers[0].cancel_task(viz.core.TaskId.parse("bg-1")?, .Tool, 0u64)?
+            assert(workers[0].core.side is .CancelTask { .. } && workers[0].core.protocol.has_side_pending())
             let pool = WarmPool.new(60_000_000_000u64)
 
             // Submit a new prompt while the idle task cancel RPC is still in flight.
@@ -718,12 +718,12 @@ test "Runtime.dispatch defers new prompt during idle task cancel until side RPC 
             // Delayed cancel response arrives -> side RPC clears cleanly.
             workers[0].frames.feed("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}\n")?
             let _ = r.drive(mut workers, mut pool, 4_000u64, viz.core.Timestamp { value: 4 }, mut ops)?
-            assert(workers[0].cancelling_task.is_none() && !(workers[0].protocol.has_side_pending()))
+            assert(!workers[0].core.side.is_active() && !(workers[0].core.protocol.has_side_pending()))
 
             // Now dispatch proceeds on the same warm worker and completes cleanly!
             assert(r.dispatch(mut workers, mut pool, viz.core.Timestamp { value: 5 }, mut next_gen, mut ops)?)
             assert(r.attempted(send_op))
-            assert(workers.len_linear() == 1u64 && workers[0].active.is_some())
+            assert(workers.len_linear() == 1u64 && workers[0].core.active.is_some())
 
             workers[0].frames.feed("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"messageId\":\"u1\"}}\n")?
             workers[0].frames.feed("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"running\"}}}\n")?
@@ -865,12 +865,12 @@ test "unanswered idle tool_call/cancel times out, retires wedged worker and task
             defer std.Vec.drain_with(move workers) { move worker => Worker.close(move worker) }
             let w = Worker.launch(job, gen1, acp.Version.V2, .None, WorkerRoutingEnv {})?
             workers.push_linear(move w)
-            let _ = workers[0].protocol.initialize(.V2)?
-            let _ = workers[0].protocol.receive("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":2,\"info\":{\"name\":\"t\",\"version\":\"2\"},\"capabilities\":{\"session\":{}}}}")?
-            let _ = workers[0].protocol.open(thread_cwd, .None)?
-            let _ = workers[0].protocol.receive("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\"}}")?
-            workers[0].ready = true
-            workers[0].binding = .Some(Binding {
+            let _ = workers[0].core.protocol.initialize(.V2)?
+            let _ = workers[0].core.protocol.receive("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":2,\"info\":{\"name\":\"t\",\"version\":\"2\"},\"capabilities\":{\"session\":{}}}}")?
+            let _ = workers[0].core.protocol.open(thread_cwd, .None)?
+            let _ = workers[0].core.protocol.receive("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\"}}")?
+            workers[0].core.ready = true
+            workers[0].core.binding = .Some(Binding {
                 program: "sh",
                 cwd: thread_cwd,
                 version: 2u64,
@@ -920,7 +920,7 @@ test "unanswered idle tool_call/cancel times out, retires wedged worker and task
             // Newly submitted prompt now dispatches cleanly on a fresh worker!
             assert(r.dispatch(mut workers, mut pool, viz.core.Timestamp { value: 7 }, mut next_gen, mut ops)?)
             assert(r.attempted(send_op))
-            assert(workers.len_linear() == 1u64 && workers[0].session_gen.value == 2u64 && workers[0].active.is_some())
+            assert(workers.len_linear() == 1u64 && workers[0].core.session_gen.value == 2u64 && workers[0].core.active.is_some())
         }
     }
 }

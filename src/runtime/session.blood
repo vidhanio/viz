@@ -4,14 +4,14 @@ namespace viz.runtime
 // Keyed by `(thread_id, harness)` so harnesses sharing a runner
 // binary (`npx`, `uvx`, `node`) never hijack each other's persisted sessions.
 // Never copy it into the transcript index, turns, snapshots, or diagnostics.
-priv struct Binding {
-    priv program: str
-    priv cwd: str
-    priv version: u64
-    priv session: acp.SessionId
-    priv harness: str
-    priv last_turn: u64 = 0
-    priv instructions_delivered: bool = false
+pub struct Binding {
+    pub program: str
+    pub cwd: str
+    pub version: u64
+    pub session: acp.SessionId
+    pub harness: str
+    pub last_turn: u64 = 0
+    pub instructions_delivered: bool = false
 }
 
 @derive(sql.Row)
