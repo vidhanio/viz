@@ -38,8 +38,8 @@ priv fn send_test_cmd(mut store: Store, machine: viz.core.Machine, seq: u64, int
     submit_cmd(mut store, cmd, viz.core.Timestamp { value: seq })?
 }
 
-priv fn find_test_entries(store: Store, scope: viz.core.Scope, term: str) -> Vec<viz.core.Entry> needs { sql.Db } fails { sql.Error } {
-    read_history(store.snapshot()?, viz.core.Query { scope, kind: .Search { term: term.clone() }, limit: 10 })?.entries
+priv fn find_test_entries(_store: Store, scope: viz.core.Scope, term: str) -> Vec<viz.core.Entry> needs { sql.Db } fails { sql.Error } {
+    read_history(viz.core.Query { scope, kind: .Search { term: term.clone() }, limit: 10 })?.entries
 }
 
 @tag("host")
@@ -242,10 +242,12 @@ test "batch_load_entry_attachments loads exact sparse search hit cursors without
 
         // Direct exact-cursor assertion: would FAIL under a BETWEEN min..max query!
         let sparse_hits: Vec<Hit> = [
-            Hit { project_id: .None, thread_id: t1.thread.value, turn: hits[1].turn.value, entry: hits[1].entry.value, cursor: hits[1].cursor.value, kind: "prompt", body: hits[1].text.clone() },
-            Hit { project_id: .None, thread_id: t1.thread.value, turn: hits[0].turn.value, entry: hits[0].entry.value, cursor: hits[0].cursor.value, kind: "prompt", body: hits[0].text.clone() },
+            Hit { project_id: .None, project_name: "", thread_id: t1.thread.value, title: "Atts", turn: hits[1].turn.value, entry: hits[1].entry.value, cursor: hits[1].cursor.value, kind: "prompt", body: hits[1].text.clone() },
+            Hit { project_id: .None, project_name: "", thread_id: t1.thread.value, title: "Atts", turn: hits[0].turn.value, entry: hits[0].entry.value, cursor: hits[0].cursor.value, kind: "prompt", body: hits[0].text.clone() },
         ]
-        let loaded = batch_load_entry_attachments(sparse_hits.view_of())?
+        let loaded = sql.tx(|mut tx: sql.Tx| -> Map<u64, Vec<viz.core.AttachmentSlot>> {
+            batch_load_entry_attachments_tx(mut tx, sparse_hits.view_of())?
+        })?
         assert(loaded.len() == 2 && !loaded.contains(mid_cursor))
     }
 }
@@ -256,7 +258,7 @@ test "R5a: hot indexes present, mid-turn chunk search/page exact, and tick_probe
         let store = Store.open(false, machine, "/work")?
         let ts = viz.core.Timestamp { value: 1000 }
 
-        for idx in ["turns_by_pending", "queue_by_state", "questions_by_status", "watch_targets_by_target", "by_operation", "threads_by_parent", "threads_by_project", "timers_by_due"] {
+        for idx in ["turns_by_pending", "queue_by_state", "queue_one_steering", "questions_by_status", "watches_by_subscriber", "watch_targets_by_target", "by_operation", "threads_by_parent", "threads_by_project", "timers_by_due"] {
             assert(sql"SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=$idx".scalar<u64>()? == 1)
         }
 
@@ -277,19 +279,158 @@ test "R5a: hot indexes present, mid-turn chunk search/page exact, and tick_probe
 
         let snap = store.snapshot()?
         assert(snap.turns[0].output == "hello_world")
-        let page = read_history(snap, viz.core.Query { scope: .Thread(t1.thread), limit: 10, kind: .Page { direction: .Before, cursor: viz.core.Cursor { value: 0 } } })?
+        let page = read_history(viz.core.Query { scope: .Thread(t1.thread), limit: 10, kind: .Page { direction: .Before, cursor: viz.core.Cursor { value: 0 } } })?
         assert(page.entries.len() == 3 && page.entries[1].text == "hello_world")
-        let hit = read_history(snap, viz.core.Query { scope: .Thread(t1.thread), limit: 10, kind: .Search { term: "lo_wor", before: viz.core.Cursor { value: 0 } } })?
+        let hit = read_history(viz.core.Query { scope: .Thread(t1.thread), limit: 10, kind: .Search { term: "lo_wor", before: viz.core.Cursor { value: 0 } } })?
         assert(hit.entries.len() == 1 && hit.entries[0].text == "hello_world")
 
         let _ = send_test_cmd(mut store, machine, 3, .Queue { thread: t1.thread, prompt: "next" })?
         let _ = send_test_cmd(mut store, machine, 4, .AddTimerOnce { thread: t1.thread, due_at: viz.core.Timestamp { value: 2000 }, prompt: "ping" })?
+        // While turn 2 is still running, waiting queue item is NOT eligible so tick_probe stays quiet (no 200 Hz poll storm).
         let p1 = store.tick_probe(ts)?
-        assert(p1.has_due_timer == 0 && p1.has_waiting_queue == 1)
+        assert(p1.has_due_timer == 0 && p1.has_waiting_queue == 0)
         assert(store.tick_probe(viz.core.Timestamp { value: 2000 })?.has_due_timer == 1)
 
         store.advance(owner, .Completed, ts)?
+        assert(store.tick_probe(ts)?.has_waiting_queue == 1)
         assert(sql"SELECT COUNT(*) FROM turn_chunks".scalar<u64>()? == 0)
         assert(sql"SELECT body FROM entries WHERE turn=2 AND kind='assistant'".scalar<str>()? == "hello_world")
+    }
+}
+
+test "R6-2a: SSE frame state machine, narrow SQL helpers, stop queue_id, steering NotFound, and wakeup sender/delete" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let machine = viz.core.Machine { value: 48 }
+        let store = Store.open(false, machine, "/work")?
+        let ts = viz.core.Timestamp { value: 1000 }
+        let inc = store.incarnation()
+        assert(inc.value != 0u64)
+
+        // 1. Narrow indexed SQL helpers + Stop targeting specific QueueId without cancelling active turn.
+        let r1 = send_test_cmd(mut store, machine, 1, .StartThread { title: "Alpha" })?
+        let .Some(.Thread(t1)) = r1.allocated else { assert(false); return }
+        let r2 = send_test_cmd(mut store, machine, 2, .StartThread { title: "Beta" })?
+        let .Some(.Thread(t2)) = r2.allocated else { assert(false); return }
+
+        let meta1 = store.thread_runtime_meta(t1)?
+        assert(meta1 is .Some(m) && m.cwd == "/work" && !m.archived)
+
+        let op_run = viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 3 }
+        let _ = store.submit(viz.core.Command { machine, id: op_run, intent: .Send { thread: t1.thread, prompt: "active" } }, ts)?
+        let ready = store.ready_unattempted_turns()?
+        assert(ready.len() == 1u64 && ready[0].id == op_run && ready[0].cwd == "/work")
+        assert(store.active_turn_status(op_run)? == .Some(.Accepted))
+        let _ = store.attempt(op_run)?
+        assert(store.ready_unattempted_turns()?.is_empty())
+        store.advance(Finished { machine, target: t1, id: op_run }, .Started, ts)?
+        assert(store.active_turn_status(op_run)? == .Some(.Running))
+
+        let q_rep = send_test_cmd(mut store, machine, 4, .Queue { thread: t1.thread, prompt: "queued-1" })?
+        let .Some(.Queued(qid)) = q_rep.disposition else { assert(false); return }
+
+        // Stop pinned to qid halts waiting queue work and leaves concurrently running turn op_run untouched!
+        let _ = send_test_cmd(mut store, machine, 5, .Stop { thread: t1.thread, queue_id: .Some(qid) })?
+        assert(store.active_turn_status(op_run)? == .Some(.Running))
+        let q_after = store.snapshot()?.queue
+        assert(q_after.len() == 1u64 && q_after[0].id == qid && q_after[0].state == .Halted)
+
+        // 2. Store.resolve_steering(.Confirmed) fails NotFound without bumping head when no pending turn exists!
+        let rev_before = store.revision()?
+        let got_not_found = try {
+            store.resolve_steering(t2, viz.core.QueueId { value: 999u64 }, .Confirmed)?
+            false
+        } catch {
+            NotFound {} => true
+            _ => ?
+        }
+        assert(got_not_found)
+        assert(store.revision()? == rev_before)
+
+        // 3. Direct-message wakeup preserves sender identity `[Wakeup from thread N]` and WatchMode.All wakes on target deletion.
+        let r3 = send_test_cmd(mut store, machine, 6, .StartThread { title: "Watcher" })?
+        let .Some(.Thread(t3)) = r3.allocated else { assert(false); return }
+        let _ = send_test_cmd(mut store, machine, 7, .RelayMessage { from: t1.thread, to: t2.thread, body: "ping from alpha" })?
+        let drained_dm = store.drain_wakeups(ts)?
+        assert(drained_dm.len() == 1u64 && drained_dm[0] == t2)
+        let dm_hist = read_history(viz.core.Query { scope: .Thread(t2.thread), limit: 10, kind: .Page { direction: .Before, cursor: viz.core.Cursor { value: 0 } } })?
+        let saw_wakeup_from = false
+        for e in dm_hist.entries {
+            if e.text.contains("[Wakeup from thread 1]") { saw_wakeup_from = true }
+        }
+        assert(saw_wakeup_from)
+
+        // Watch [t1, t4] with WatchMode.All: t1 completes (observed=1), then idle t4 is deleted -> subscriber t3 wakes!
+        let r4 = send_test_cmd(mut store, machine, 8, .StartThread { title: "Ephemeral" })?
+        let .Some(.Thread(t4)) = r4.allocated else { assert(false); return }
+        assert(send_test_cmd(mut store, machine, 9, .AddWatch { subscriber: t3.thread, mode: .All, targets: [t1.thread, t4.thread] })?.result is .Accepted(_))
+        store.advance(Finished { machine, target: t1, id: op_run }, .Completed, ts)?
+        assert(store.drain_wakeups(ts)?.is_empty())
+        let del_seen = store.snapshot()?.revision
+        assert(send_test_cmd(mut store, machine, 10, .Delete { target: .Thread(t4.thread), seen: del_seen })?.result is .Accepted(_))
+        let drained_del = store.drain_wakeups(ts)?
+        assert(drained_del.len() == 1u64 && drained_del[0] == t3)
+
+        // 4. apply_sse_frame state machine: incarnation mismatch, hello rollback, resync, duplicate ignore, gap resync, contiguous apply.
+        let snap = store.snapshot()?
+        let client = viz.core.client.Client.new(viz.core.SessionId { value: 9 }, machine)
+        client.observe(snap.clone())
+        let cur_seq = client.snapshot().sync_seq
+
+        let hello_ok = http.SseEvent {
+            event: "hello",
+            id: "",
+            data: std.json.encode(SseHello {
+                machine,
+                instance: store.instance(),
+                incarnation: inc,
+                sync_seq: cur_seq,
+            }),
+        }
+        assert(apply_sse_frame(mut client, hello_ok)? == .Applied)
+        assert(!client.needs_snapshot())
+
+        let hello_new_inc = http.SseEvent {
+            event: "hello",
+            id: "",
+            data: std.json.encode(SseHello {
+                machine,
+                instance: store.instance(),
+                incarnation: viz.core.EventIncarnation.from_random_u64(inc.value + 1u64),
+                sync_seq: cur_seq,
+            }),
+        }
+        assert(apply_sse_frame(mut client, hello_new_inc)? == .NeedsResync)
+        assert(client.needs_snapshot())
+
+        // Reset client cleanly and verify duplicate delta ignored + gap delta triggers resync.
+        client.observe(snap.clone())
+        let dup_ev = http.SseEvent {
+            event: "delta",
+            id: "${inc.value}:${cur_seq.value}",
+            data: std.json.encode(viz.core.Delta.Revision(snap.revision)),
+        }
+        assert(apply_sse_frame(mut client, dup_ev)? == .Ignored)
+        assert(!client.needs_snapshot())
+
+        let next_ev = http.SseEvent {
+            event: "delta",
+            id: "${inc.value}:${cur_seq.value + 1u64}",
+            data: std.json.encode(viz.core.Delta.Revision(viz.core.Revision { value: snap.revision.value + 1u64 })),
+        }
+        assert(apply_sse_frame(mut client, next_ev)? == .Applied)
+        assert(client.snapshot().sync_seq.value == cur_seq.value + 1u64)
+
+        let gap_ev = http.SseEvent {
+            event: "delta",
+            id: "${inc.value}:${cur_seq.value + 5u64}",
+            data: std.json.encode(viz.core.Delta.Revision(viz.core.Revision { value: snap.revision.value + 2u64 })),
+        }
+        assert(apply_sse_frame(mut client, gap_ev)? == .NeedsResync)
+        assert(client.needs_snapshot())
+
+        client.observe(snap)
+        let resync_ev = http.SseEvent { event: "resync", id: "", data: "{}" }
+        assert(apply_sse_frame(mut client, resync_ev)? == .NeedsResync)
+        assert(client.needs_snapshot())
     }
 }

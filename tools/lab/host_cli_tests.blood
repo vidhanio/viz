@@ -63,6 +63,10 @@ test "CLI help, completions, unavailable commands, and no state side effects" {
         cli_proc_assert_unavailable(cfg, ["server", "logs", "0"])?
         cli_proc_assert_unavailable(cfg, ["server", "logs", "--limit", "0"])?
         cli_proc_assert_unavailable(cfg, ["server", "validate", "--config", ""])?
+        cli_proc_assert_unavailable(cfg, ["completions", "bash", "--json"])?
+        cli_proc_assert_unavailable(cfg, ["server", "run", "--json"])?
+        cli_proc_assert_unavailable(cfg, ["show", "9223372036854775808"])?
+        cli_proc_assert_unavailable(cfg, ["search", "foo", "--before", "9223372036854775808"])?
 
         // [P1-11] Invalid VIZ_THREAD does not break non-caller commands and fails exit 2 when consulted.
         let bad_env: Vec<(str, str)> = [("VIZ_THREAD", "invalid")]
@@ -214,7 +218,18 @@ test "CLI P0/P1 end-to-end: delete --json, pre-validation no leaks, literal slas
             let p_del_cur = std.json.Cursor.new(p_del)
             assert(p_del_cur.field("deleted")?.as_bool()?)
             assert(p_del_cur.field("project")?.as_u64()? == pid)
-            assert(p_del_cur.field("thread")?.as_u64()? == 0)
+            assert(p_del.contains("\"thread\":null"))
+
+            // `viz run -` with literal "-" stdin sends "-" directly without double-resolving stdin.
+            let dash_out = proc_cli_stdin(cfg, ["run", "-"], "-")?
+            assert(dash_out == "started -\n")
+
+            // `viz wait --timeout 1ms` succeeds immediately on already-idle thread and exits 124 with populated threads on busy thread.
+            let idle_create = proc_cli(cfg, ["thread", "create", "WaitIdle", "--json"])?
+            let idle_tid = std.json.Cursor.new(idle_create).field("thread")?.as_u64()?
+            let idle_wait = proc_cli_raw(cfg, ["wait", "$idle_tid", "--timeout", "1ms", "--json"])?
+            assert(!idle_wait.timed_out && idle_wait.status == .Code { code: 0 })
+            assert(std.json.Cursor.new(idle_wait.stdout).field("threads")?.index(0)?.field("status")?.as_str()? == "idle")
 
             // [P1-12] viz wait reports deleted thread mid-wait with non-zero exit instead of idle/exit 0.
             // Watch [busy_tid, victim_tid] with --all so wait stays blocked while victim_tid is deleted cleanly.
@@ -223,6 +238,12 @@ test "CLI P0/P1 end-to-end: delete --json, pre-validation no leaks, literal slas
             let victim_create = proc_cli(cfg, ["thread", "create", "WaitVictim", "--json"])?
             let victim_tid = std.json.Cursor.new(victim_create).field("thread")?.as_u64()?
             let _ = proc_cli(cfg, ["send", "$busy_tid", "hold", "--detach"])?
+
+            let busy_to = proc_cli_raw(cfg, ["wait", "$busy_tid", "--timeout", "10ms", "--json"])?
+            assert(!busy_to.timed_out && busy_to.status == .Code { code: 124 })
+            let busy_to_cur = std.json.Cursor.new(busy_to.stdout)
+            assert(busy_to_cur.field("timed_out")?.as_bool()?)
+            assert(busy_to_cur.field("threads")?.index(0)?.field("thread")?.as_u64()? == busy_tid)
 
             let wait_cmd = proc_build_cmd(cfg, ["wait", "$busy_tid", "$victim_tid", "--all", "--json", "--timeout", "5s"])
             wait_cmd.timeout_ns = std.time.seconds(6).ns.to_u64()

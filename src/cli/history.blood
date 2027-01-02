@@ -43,7 +43,7 @@ priv fn write_transcript(page: view viz.core.Page, mut out: std.io.StdoutWriter)
     last
 }
 
-fn show_command(thread: TargetRef, mode: Option<ShowPage>, limit_opt: Option<PageLimit>, json: bool, mut link: viz.runtime.HttpClient, mut c: viz.core.client.Client) needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
+fn show_command(thread: TargetRef, mode: Option<ShowPage>, limit_opt: Option<PageLimit>, json: bool, mut link: viz.runtime.HttpClient, mut c: viz.core.client.Client) needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
     let key = thread.as_key()
     if mode.is_none() && limit_opt.is_none() {
         history(key, json, mut link, mut c)?
@@ -71,18 +71,18 @@ fn show_command(thread: TargetRef, mode: Option<ShowPage>, limit_opt: Option<Pag
 fn search_command(
     term: str,
     scope: TargetScope,
-    before: Option<u64>,
+    before: Option<CursorArg>,
     limit_opt: Option<PageLimit>,
     json: bool,
     mut link: viz.runtime.HttpClient,
     mut c: viz.core.client.Client,
-) needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
+) needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
     let wire_scope: viz.core.Scope = match scope {
         .All => .All
         .Thread(key) => .Thread(c.locate(key.as_key())?.thread)
         .Project(key) => .Project(c.locate_project(key.as_key())?)
     }
-    let cursor: u64 = before ?? 0u64
+    let cursor: u64 = if before is .Some(b) { b.value } else { 0u64 }
     let limit: u64 = if limit_opt is .Some(parsed) { parsed.value } else { 24 }
     let query = viz.core.client.search(wire_scope, term, cursor, limit)?
     let page = link.history(query)?
@@ -100,7 +100,7 @@ fn search_command(
 
 // Fix the final entry before walking forward so a busy conversation cannot
 // extend a history invocation indefinitely.
-fn history(key: str, json: bool, mut link: viz.runtime.HttpClient, mut c: viz.core.client.Client) needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
+fn history(key: str, json: bool, mut link: viz.runtime.HttpClient, mut c: viz.core.client.Client) needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
     let t = c.locate(key)?
     let tail_page = link.history(viz.core.client.page(t.thread, .Before, 0, 1))?
     if tail_page.entries.is_empty() {
@@ -351,10 +351,10 @@ fn follow_sent(
     mut link: viz.runtime.HttpClient,
     mut c: viz.core.client.Client,
     machine: Option<viz.core.MachineName> = .None,
-) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { viz.runtime.ClientFailure, std.sys.IoError } {
+) -> u8 needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { viz.runtime.ClientFailure, std.sys.IoError } {
     c.watch_chunks(.Some(op))
     defer c.watch_chunks(.None)
-    let events = link.open_events(.Some(c.snapshot().sync_seq), FOLLOW_SSE_IDLE_MS)?
+    let events = link.open_events(.Some(c.snapshot().sync_seq), FOLLOW_SSE_IDLE_MS, viz.runtime.HTTP_COMMAND_TIMEOUT_NS, .Some(c.snapshot().incarnation))?
     defer events.close()
     let offset: u64 = 0
     let full_output = ""
@@ -408,72 +408,78 @@ fn complete_submission(
     mut link: viz.runtime.HttpClient,
     mut c: viz.core.client.Client,
     machine: Option<viz.core.MachineName> = .None,
-) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { viz.runtime.ClientFailure, std.sys.IoError } {
+) -> u8 needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { viz.runtime.ClientFailure, std.sys.IoError } {
     let .Some(resolved) = c.take_outcome(cmd_id) else { fail .Transport(.Closed("")) }
     let .Accepted(turn_rev) = resolved.result else { fail .Transport(.Closed("")) }
     let .Some(disp) = resolved.disposition else { fail .Transport(.Closed("")) }
     match disp {
         .Started(started_op) => {
-            refresh_to_sync(mut link, mut c, resolved.sync_seq)?
+            link.sync_snapshot(mut c)?
             follow_sent(target, started_op, turn_rev, json, mut link, mut c, machine)?
         }
         .Steering(qid) => {
+            // Register steering watch and open SSE from pre-Send (sync_seq, incarnation)
+            // BEFORE syncing snapshot so fast confirmations between Send and SSE subscribe
+            // replay contiguously via Delta.SteeringResolved without being lost.
             c.watch_steering(.Some(qid))
             defer c.watch_steering(.None)
-            refresh_to_sync(mut link, mut c, resolved.sync_seq)?
-            let events = link.open_events(.Some(c.snapshot().sync_seq), FOLLOW_SSE_IDLE_MS)?
+            let pre_seq = c.snapshot().sync_seq
+            let pre_inc = c.snapshot().incarnation
+            let events = link.open_events(.Some(pre_seq), FOLLOW_SSE_IDLE_MS, viz.runtime.HTTP_COMMAND_TIMEOUT_NS, .Some(pre_inc))?
             defer events.close()
             loop {
                 if c.take_steering_resolution(qid) is .Some((outcome, note)) {
                     return write_steering_resolved(target, qid, outcome, note, json)?
                 }
-                match lookup_queue_state(c, qid) {
-                    .Some((.Steering, _)) => {}
-                    .Some((.Waiting, note)) => {
-                        return write_steering_resolved(target, qid, .Missed, note, json)?
-                    }
-                    .Some((.Halted, note)) => {
-                        return write_steering_resolved(target, qid, .Halted, note, json)?
-                    }
-                    .None => {
-                        if !c.snapshot().catalog.has_thread(target) {
-                            let diag = "thread ${target.thread.value} no longer exists"
+                if c.snapshot().sync_seq >= resolved.sync_seq {
+                    match lookup_queue_state(c, qid) {
+                        .Some((.Steering, _)) => {}
+                        .Some((.Waiting, note)) => {
+                            return write_steering_resolved(target, qid, .Missed, note, json)?
+                        }
+                        .Some((.Halted, note)) => {
+                            return write_steering_resolved(target, qid, .Halted, note, json)?
+                        }
+                        .None => {
+                            if !c.snapshot().catalog.has_thread(target) {
+                                let diag = "thread ${target.thread.value} no longer exists"
+                                if json {
+                                    write_json_line(SendQueuedJson {
+                                        project: target.project_u64(),
+                                        thread: target.thread.value,
+                                        status: "halted",
+                                        queue_id: .Some(qid.value),
+                                        note: diag.clone(),
+                                    })?
+                                }
+                                std.sys.Stdio.eprintln("steering failed: $diag")
+                                return EXIT_INTERRUPTED
+                            }
+                            if find_turn_by_id(c, target, cmd_id) is .Some(rev) {
+                                return follow_sent(target, cmd_id, rev, json, mut link, mut c, machine)?
+                            }
+                            let note = "outcome unknown after resync"
                             if json {
                                 write_json_line(SendQueuedJson {
                                     project: target.project_u64(),
                                     thread: target.thread.value,
-                                    status: "halted",
+                                    status: "unknown",
                                     queue_id: .Some(qid.value),
-                                    note: diag.clone(),
+                                    note: note.clone(),
                                 })?
+                            } else {
+                                std.sys.Stdio.write_out("steering #${qid.value} ($note)\n")?
                             }
-                            std.sys.Stdio.eprintln("steering failed: $diag")
+                            std.sys.Stdio.eprintln("steering #${qid.value}: $note")
                             return EXIT_INTERRUPTED
                         }
-                        if find_turn_by_id(c, target, cmd_id) is .Some(rev) {
-                            return follow_sent(target, cmd_id, rev, json, mut link, mut c, machine)?
-                        }
-                        let note = "outcome unknown after resync"
-                        if json {
-                            write_json_line(SendQueuedJson {
-                                project: target.project_u64(),
-                                thread: target.thread.value,
-                                status: "unknown",
-                                queue_id: .Some(qid.value),
-                                note: note.clone(),
-                            })?
-                        } else {
-                            std.sys.Stdio.write_out("steering #${qid.value} ($note)\n")?
-                        }
-                        std.sys.Stdio.eprintln("steering #${qid.value}: $note")
-                        return EXIT_INTERRUPTED
                     }
                 }
                 let _ = events.pump_into(mut link, mut c)?
             }
         }
         .Queued(_) => {
-            refresh_to_sync(mut link, mut c, resolved.sync_seq)?
+            link.sync_snapshot(mut c)?
             if json {
                 write_disposition_json(c, target, disp)?
             } else {
@@ -494,7 +500,7 @@ struct FollowOptions {
     json: bool
 }
 
-fn follow(key: str, move prompt: str, attachments: [PathArg], options: FollowOptions, mut link: viz.runtime.HttpClient, mut c: viz.core.client.Client, machine: Option<viz.core.MachineName> = .None) -> u8 needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, Exit, viz.runtime.ClientFailure, std.sys.IoError } {
+fn follow(key: str, move prompt: str, attachments: [PathArg], options: FollowOptions, mut link: viz.runtime.HttpClient, mut c: viz.core.client.Client, machine: Option<viz.core.MachineName> = .None) -> u8 needs { http.Tls, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, Exit, viz.runtime.ClientFailure, std.sys.IoError } {
     let t = c.locate(key)?
     let slots = ingest_attachments(attachments, mut link)?
     let cmd = match options.mode {

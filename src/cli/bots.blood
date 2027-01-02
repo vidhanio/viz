@@ -74,7 +74,7 @@ priv fn write_thread_output(
 fn connectors_command(
     json: bool,
     mut link: viz.runtime.HttpClient,
-) needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { viz.runtime.ClientFailure, std.sys.IoError } {
+) needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { viz.runtime.ClientFailure, std.sys.IoError } {
     let items = link.connectors()?
     if json {
         write_json_line(items)?
@@ -107,16 +107,16 @@ fn bot_command(
     json: bool,
     mut link: viz.runtime.HttpClient,
     mut c: viz.core.client.Client,
-) needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
+) needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
     match action {
         .Create { dir, instructions, connector, project, title } => {
             let project_opt: Option<viz.core.Project> = match project {
                 .Some(proj_ref) => .Some(c.locate_project(proj_ref.as_key())?)
                 .None => .None
             }
-            let bot_dir = match dir {
-                .Some(d) => d.value.clone()
-                .None => ""
+            let bot_dir: Option<str> = match dir {
+                .Some(d) => .Some(d.value.clone())
+                .None => .None
             }
             let connectors: Vec<viz.core.ConnectorRef> = connector.clone()
             let cmd = c.issue(.CreateBot {
@@ -128,7 +128,7 @@ fn bot_command(
             })
             link.perform(mut c, cmd)?
             let .Some(resolved) = c.take_outcome(cmd.id) else { fail .Transport(.Closed("")) }
-            refresh_to_sync(mut link, mut c, resolved.sync_seq)?
+            link.sync_snapshot(mut c)?
             let .Some(.Thread(created)) = resolved.allocated else { fail .Transport(.Closed("")) }
             write_thread_output(c, created.thread, if json { .Json } else { .PlainId })?
         }
@@ -146,7 +146,7 @@ fn bot_command(
             }
             let cmd = c.issue(.UpdateBot { thread: t.thread, instructions: instructions.clone(), connector: patch })
             link.perform(mut c, cmd)?
-            refresh_after_perform(mut link, mut c, cmd.id)?
+            link.sync_snapshot(mut c)?
             write_thread_output(c, t.thread, if json { .Json } else { .Silent })?
         }
         .Pause { thread } | .Resume { thread } | .Wipe { thread } => {
@@ -159,7 +159,7 @@ fn bot_command(
             }
             let cmd = c.issue(intent)
             link.perform(mut c, cmd)?
-            refresh_after_perform(mut link, mut c, cmd.id)?
+            link.sync_snapshot(mut c)?
             write_thread_output(c, t.thread, if json { .Json } else { .Silent })?
         }
     }
@@ -170,7 +170,7 @@ fn watch_command(
     json: bool,
     mut link: viz.runtime.HttpClient,
     mut c: viz.core.client.Client,
-) needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
+) needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
     match action {
         .Add { mode, from, targets } => {
             let .Some(from_ref) = from else { fail NotFound {} }
@@ -183,7 +183,7 @@ fn watch_command(
             let cmd = c.issue(.AddWatch { subscriber: subscriber.thread, mode: wire_mode, targets: resolved_targets })
             link.perform(mut c, cmd)?
             let .Some(resolved) = c.take_outcome(cmd.id) else { fail .Transport(.Closed("")) }
-            refresh_to_sync(mut link, mut c, resolved.sync_seq)?
+            link.sync_snapshot(mut c)?
             let .Some(.Watch(watch_id)) = resolved.allocated else { fail .Transport(.Closed("")) }
             let created: Option<viz.core.WatchInfo> = for w in c.watches() {
                 if w.id == watch_id { break .Some(w.clone()) }
@@ -204,7 +204,7 @@ fn watch_command(
         .Cancel { id } => {
             let cmd = c.issue(.CancelWatch(viz.core.SubscriptionId { value: id.value }))
             link.perform(mut c, cmd)?
-            refresh_after_perform(mut link, mut c, cmd.id)?
+            link.sync_snapshot(mut c)?
             if json {
                 write_json_line(c.watches())?
             }
@@ -219,12 +219,12 @@ fn message_command(
     json: bool,
     mut link: viz.runtime.HttpClient,
     mut c: viz.core.client.Client,
-) needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
+) needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
     let from_target = c.locate(from.as_key())?
     let to_target = c.locate(to.as_key())?
     let cmd = c.issue(.RelayMessage { from: from_target.thread, to: to_target.thread, body: text.clone() })
     link.perform(mut c, cmd)?
-    refresh_after_perform(mut link, mut c, cmd.id)?
+    link.sync_snapshot(mut c)?
     if json {
         write_json_line(MessageJson {
             from_project: from_target.project_u64(),
@@ -381,6 +381,14 @@ fn write_wait_output(
 
 priv const WAIT_SSE_IDLE_MS: u64 = 500u64
 
+priv fn collect_wait_states(c: viz.core.client.Client, resolved: [viz.core.Target]) -> Vec<WaitThreadJson> {
+    let states: Vec<WaitThreadJson> = Vec.with_capacity(resolved.len)
+    for t in resolved {
+        states.push(wait_state_row(c, t))
+    }
+    states
+}
+
 fn wait_command(
     targets: Vec<TargetRef>,
     mode: WaitMode,
@@ -389,33 +397,56 @@ fn wait_command(
     deadline: Option<u64>,
     mut link: viz.runtime.HttpClient,
     mut c: viz.core.client.Client,
-) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
+) -> u8 needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
     let json = format == .Json
     let resolved: Vec<viz.core.Target> = []
     for key in targets {
         let t = c.locate(key.as_key())?
         if !resolved.contains(t) { resolved.push(t) }
     }
-    let idle_ms = match deadline {
+    // Check satisfaction BEFORE expiry and BEFORE opening SSE!
+    let init_states = collect_wait_states(c, resolved.view_of())
+    let init_deleted = wait_has_deleted(init_states.view_of())
+    if init_deleted || wait_satisfied(mode, init_states.view_of()) {
+        for s in init_states {
+            if s.status == "deleted" {
+                std.sys.Stdio.eprintln("watched thread ${s.thread} was deleted")
+            }
+        }
+        write_wait_output(mode, WaitOutputOptions { brief, json, timed_out: false }, move init_states)?
+        return if init_deleted { EXIT_FAILURE } else { EXIT_OK }
+    }
+    let (idle_ms, connect_timeout_ns): (u64, u64) = match deadline {
         .Some(end_ns) => {
-            let now = std.sys.Clock.now()
-            if now >= end_ns {
-                let init_states: Vec<WaitThreadJson> = [wait_state_row(c, t) for t in resolved]
+            let rem_ns = end_ns.saturating_sub(std.sys.Clock.now())
+            if rem_ns == 0u64 {
                 write_wait_output(mode, WaitOutputOptions { brief, json, timed_out: true }, move init_states)?
                 return EXIT_TIMEOUT
             }
-            let rem_ms = ((end_ns - now).saturating_add(999_999u64)) / 1_000_000u64
-            std.num.max(1u64, std.num.min(WAIT_SSE_IDLE_MS, rem_ms))
+            let rem_ms = (rem_ns.saturating_add(999_999u64)) / 1_000_000u64
+            (std.num.max(1u64, std.num.min(WAIT_SSE_IDLE_MS, rem_ms)), std.num.min(viz.runtime.HTTP_COMMAND_TIMEOUT_NS, rem_ns))
         }
-        .None => WAIT_SSE_IDLE_MS
+        .None => (WAIT_SSE_IDLE_MS, viz.runtime.HTTP_COMMAND_TIMEOUT_NS)
     }
-    let events = link.open_events(.Some(c.snapshot().sync_seq), idle_ms)?
+    let events = try {
+        link.open_events(.Some(c.snapshot().sync_seq), idle_ms, connect_timeout_ns, .Some(c.snapshot().incarnation))?
+    } catch {
+        viz.runtime.ClientFailure.Transport(.TimedOut) => {
+            if deadline is .Some(end_ns) && std.sys.Clock.now() >= end_ns {
+                let timed_states = collect_wait_states(c, resolved.view_of())
+                write_wait_output(mode, WaitOutputOptions { brief, json, timed_out: true }, move timed_states)?
+                return EXIT_TIMEOUT
+            }
+            fail .Transport(.TimedOut)
+        }
+        viz.runtime.ClientFailure.Transport(e) => fail .Transport(e.clone())
+        viz.runtime.ClientFailure.Denied(r) => fail .Denied(r)
+        viz.runtime.ClientFailure.Blob(b) => fail .Blob(b)
+        viz.runtime.ClientFailure.Connector { kind, message } => fail .Connector { kind, message: message.clone() }
+    }
     defer events.close()
     loop {
-        let states: Vec<WaitThreadJson> = []
-        for t in resolved {
-            states.push(wait_state_row(c, t))
-        }
+        let states = collect_wait_states(c, resolved.view_of())
         let has_deleted = wait_has_deleted(states.view_of())
         if has_deleted || wait_satisfied(mode, states.view_of()) {
             for s in states {
@@ -426,10 +457,32 @@ fn wait_command(
             write_wait_output(mode, WaitOutputOptions { brief, json, timed_out: false }, move states)?
             return if has_deleted { EXIT_FAILURE } else { EXIT_OK }
         }
-        if deadline is .Some(end_ns) && std.sys.Clock.now() >= end_ns {
-            write_wait_output(mode, WaitOutputOptions { brief, json, timed_out: true }, move states)?
-            return EXIT_TIMEOUT
+        let resync_timeout_ns: u64 = match deadline {
+            .Some(end_ns) => {
+                let rem_ns = end_ns.saturating_sub(std.sys.Clock.now())
+                if rem_ns == 0u64 {
+                    write_wait_output(mode, WaitOutputOptions { brief, json, timed_out: true }, move states)?
+                    return EXIT_TIMEOUT
+                }
+                std.num.min(viz.runtime.HTTP_COMMAND_TIMEOUT_NS, rem_ns)
+            }
+            .None => viz.runtime.HTTP_COMMAND_TIMEOUT_NS
         }
-        let _ = events.pump_into(mut link, mut c)?
+        try {
+            let _ = events.pump_into(mut link, mut c, resync_timeout_ns)?
+        } catch {
+            viz.runtime.ClientFailure.Transport(.TimedOut) => {
+                if deadline is .Some(end_ns) && std.sys.Clock.now() >= end_ns {
+                    let timed_states = collect_wait_states(c, resolved.view_of())
+                    write_wait_output(mode, WaitOutputOptions { brief, json, timed_out: true }, move timed_states)?
+                    return EXIT_TIMEOUT
+                }
+                fail .Transport(.TimedOut)
+            }
+            viz.runtime.ClientFailure.Transport(e) => fail .Transport(e.clone())
+            viz.runtime.ClientFailure.Denied(r) => fail .Denied(r)
+            viz.runtime.ClientFailure.Blob(b) => fail .Blob(b)
+            viz.runtime.ClientFailure.Connector { kind, message } => fail .Connector { kind, message: message.clone() }
+        }
     }
 }

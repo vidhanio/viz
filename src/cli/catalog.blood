@@ -36,7 +36,7 @@ priv struct CreatedRef {
 priv struct DeletedRef {
     priv deleted: bool
     priv project: Option<u64>
-    priv thread: u64
+    priv thread: Option<u64>
 }
 
 priv fn unpack_machine_meta(meta: Option<(str, u64, bool)>) -> (Option<str>, Option<u64>, Option<bool>) {
@@ -266,15 +266,15 @@ priv fn write_removal_preview(c: viz.core.client.Client, target: viz.core.Catalo
     out.finish()?
 }
 
-priv fn delete_target(key: TargetRef, confirm: Option<ConfirmKey>, kind: CatalogEntityKind, format: OutputFormat, mut link: viz.runtime.HttpClient, mut c: viz.core.client.Client, machine: Option<viz.core.MachineName> = .None) needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
-    let (catalog_target, pid, tid): (viz.core.CatalogTarget, Option<u64>, u64) = match kind {
+priv fn delete_target(key: TargetRef, confirm: Option<ConfirmKey>, kind: CatalogEntityKind, format: OutputFormat, mut link: viz.runtime.HttpClient, mut c: viz.core.client.Client, machine: Option<viz.core.MachineName> = .None) needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
+    let (catalog_target, pid, tid): (viz.core.CatalogTarget, Option<u64>, Option<u64>) = match kind {
         .Project => {
             let p = c.locate_project(key.as_key())?
-            (.Project(p), .Some(p.value), 0u64)
+            (.Project(p), .Some(p.value), .None)
         }
         .Thread => {
             let t = c.locate(key.as_key())?
-            (.Thread(t.thread), t.project_u64(), t.thread.value)
+            (.Thread(t.thread), t.project_u64(), .Some(t.thread.value))
         }
     }
     let .Some(token) = confirm else {
@@ -335,7 +335,7 @@ priv fn perform_start_thread(
     selection: Option<viz.core.AgentSelection>,
     mut link: viz.runtime.HttpClient,
     mut c: viz.core.client.Client,
-) -> (viz.core.Target, viz.core.SyncSeq) needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { viz.runtime.ClientFailure } {
+) -> (viz.core.Target, viz.core.SyncSeq) needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { viz.runtime.ClientFailure } {
     let proj_opt = planned.project_id.map { move p => viz.core.Project { value: p } }
     let parent_opt = planned.parent_thread.map { move pt => viz.core.Thread { value: pt } }
     let cmd = c.issue(.StartThread { project: proj_opt, title: planned.title.clone(), parent: parent_opt, cwd: cwd.clone(), selection: selection.clone() })
@@ -351,9 +351,9 @@ priv fn commit_thread_target(
     selection: Option<viz.core.AgentSelection>,
     mut link: viz.runtime.HttpClient,
     mut c: viz.core.client.Client,
-) -> viz.core.Target needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { viz.runtime.ClientFailure } {
-    let (target, sync_seq) = perform_start_thread(planned, cwd, selection, mut link, mut c)?
-    refresh_to_sync(mut link, mut c, sync_seq)?
+) -> viz.core.Target needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { viz.runtime.ClientFailure } {
+    let (target, _) = perform_start_thread(planned, cwd, selection, mut link, mut c)?
+    link.sync_snapshot(mut c)?
     target
 }
 
@@ -398,16 +398,16 @@ priv fn perform_thread_update(
     json: bool,
     mut link: viz.runtime.HttpClient,
     mut c: viz.core.client.Client,
-) needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { viz.runtime.ClientFailure, std.sys.IoError } {
+) needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { viz.runtime.ClientFailure, std.sys.IoError } {
     let cmd = c.issue(move intent)
     link.perform(mut c, cmd)?
     if json {
-        refresh_after_perform(mut link, mut c, cmd.id)?
+        link.sync_snapshot(mut c)?
         write_thread_json(c, thread)?
     }
 }
 
-fn run_command(args: RunArgs, json: bool, mut link: viz.runtime.HttpClient, mut c: viz.core.client.Client, machine: Option<viz.core.MachineName> = .None) -> u8 needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, Exit, viz.runtime.ClientFailure, std.sys.IoError } {
+fn run_command(args: RunArgs, json: bool, mut link: viz.runtime.HttpClient, mut c: viz.core.client.Client, machine: Option<viz.core.MachineName> = .None) -> u8 needs { http.Tls, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, Exit, viz.runtime.ClientFailure, std.sys.IoError } {
     // Prompt was already read and validated by `prevalidate_run_args`.
     let prompt = match args.prompt {
         .Text(p) => p.clone()
@@ -432,7 +432,7 @@ fn run_command(args: RunArgs, json: bool, mut link: viz.runtime.HttpClient, mut 
     complete_submission(target, cmd.id, json, mut link, mut c, machine)?
 }
 
-fn project_command(action: ProjectAction, json: bool, mut link: viz.runtime.HttpClient, mut c: viz.core.client.Client, machine: Option<viz.core.MachineName> = .None) needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
+fn project_command(action: ProjectAction, json: bool, mut link: viz.runtime.HttpClient, mut c: viz.core.client.Client, machine: Option<viz.core.MachineName> = .None) needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
     match action {
         .List { .. } => write_projects(c, .None, json)?
         .Show { project } => {
@@ -450,7 +450,7 @@ fn project_command(action: ProjectAction, json: bool, mut link: viz.runtime.Http
             let cmd = c.issue(.NewProject { name: name.value.clone(), cwd: resolved_dir.value.clone() })
             link.perform(mut c, cmd)?
             let .Some(resolved) = c.take_outcome(cmd.id) else { fail .Transport(.Closed("")) }
-            refresh_to_sync(mut link, mut c, resolved.sync_seq)?
+            link.sync_snapshot(mut c)?
             let .Some(.Project(proj_id)) = resolved.allocated else { fail .Transport(.Closed("")) }
             if json {
                 write_project_json(c, proj_id)?
@@ -463,7 +463,7 @@ fn project_command(action: ProjectAction, json: bool, mut link: viz.runtime.Http
             let cmd = c.issue(.Rename { target: .Project(proj), name: name.value.clone() })
             link.perform(mut c, cmd)?
             if json {
-                refresh_after_perform(mut link, mut c, cmd.id)?
+                link.sync_snapshot(mut c)?
                 write_project_json(c, proj)?
             }
         }
@@ -472,7 +472,7 @@ fn project_command(action: ProjectAction, json: bool, mut link: viz.runtime.Http
             let cmd = c.issue(.MoveProject { project: proj, cwd: dir.value.clone() })
             link.perform(mut c, cmd)?
             if json {
-                refresh_after_perform(mut link, mut c, cmd.id)?
+                link.sync_snapshot(mut c)?
                 write_project_json(c, proj)?
             }
         }
@@ -480,7 +480,7 @@ fn project_command(action: ProjectAction, json: bool, mut link: viz.runtime.Http
     }
 }
 
-fn thread_command(action: ThreadAction, json: bool, mut link: viz.runtime.HttpClient, mut c: viz.core.client.Client, machine: Option<viz.core.MachineName> = .None) needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
+fn thread_command(action: ThreadAction, json: bool, mut link: viz.runtime.HttpClient, mut c: viz.core.client.Client, machine: Option<viz.core.MachineName> = .None) needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
     match action {
         .Show { thread } => {
             let .Some(target_ref) = thread else { fail NotFound {} }

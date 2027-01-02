@@ -220,70 +220,6 @@ pub fn Store.next_timer_due(s: Store) -> Option<viz.core.Timestamp> needs { sql.
     .None
 }
 
-pub fn Store.next_timer_wait_ns(
-    s: Store,
-    mono_now_ns: u64,
-    wall_now: viz.core.Timestamp,
-    zones: Map<str, time.TimeZone>,
-    tz_retry_after: Map<str, u64>,
-) -> Option<u64> needs { sql.Db } fails { sql.Error } {
-    let rows = sql"SELECT tm.kind, tm.tz, tm.next_due, t.halted FROM timers tm JOIN threads t ON t.id = tm.thread_id ORDER BY tm.next_due ASC, tm.id ASC".query_as<TimerWaitRow>()?
-    let best: Option<u64> = .None
-    for row in move rows {
-        let wait: u64 = if row.kind == "once" {
-            if row.halted == 1 { continue }
-            if row.next_due <= wall_now.value { 0u64 } else { row.next_due - wall_now.value }
-        } else {
-            let tz = row.tz ?? ""
-            if s.missing_zones.contains(tz) { continue }
-            let due_wait = if row.next_due <= wall_now.value { 0u64 } else { row.next_due - wall_now.value }
-            if tz_retry_after.lookup(tz) is .Some(retry_at) && !zones.contains(tz) {
-                let retry_wait = if retry_at <= mono_now_ns { 0u64 } else { retry_at - mono_now_ns }
-                std.num.max(due_wait, retry_wait)
-            } else {
-                due_wait
-            }
-        }
-        best = match best {
-            .Some(prev) => .Some(std.num.min(prev, wait))
-            .None => .Some(wait)
-        }
-    }
-    best
-}
-
-priv fn advance_repeating_cron(
-    cron: schedule.CronSchedule,
-    first_due: viz.core.Timestamp,
-    now: viz.core.Timestamp,
-    zone: time.TimeZone,
-) -> (viz.core.Timestamp, Option<viz.core.Timestamp>) {
-    let first_after = next_cron_due(cron, first_due, zone)
-    let .Some(c1) = first_after else {
-        return (first_due, .None)
-    }
-    if c1.value > now.value {
-        return (first_due, .Some(c1))
-    }
-    let last_due = c1
-    let lo = c1.value
-    let hi = now.value
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2u64
-        match next_cron_due(cron, viz.core.Timestamp { value: mid }, zone) {
-            .Some(ts) if ts.value <= now.value => {
-                last_due = ts
-                lo = ts.value
-            }
-            _ => {
-                hi = mid
-            }
-        }
-    }
-    let next_after = next_cron_due(cron, now, zone)
-    (last_due, next_after)
-}
-
 /// Fires one due timer atomically against SQLite `timers` + `timer_firings`.
 /// Returns `.Some((target, dispatched))` if committed, or `.None` if skipped/deferred/missing.
 pub fn Store.fire_timer(
@@ -314,9 +250,13 @@ pub fn Store.fire_timer(
             }
         }
 
-        let already_fired = tx.scalar_opt<u64>(sql"SELECT 1 FROM timer_firings WHERE timer_id=$tid_val AND scheduled_at=$sched LIMIT 1")?.is_some()
+        let already_fired = if next_entry.is_some() {
+            tx.scalar_opt<u64>(sql"SELECT 1 FROM timer_firings WHERE timer_id=$tid_val AND scheduled_at=$sched LIMIT 1")?.is_some()
+        } else {
+            false
+        }
         let should_fire = enqueue && !already_fired
-        if should_fire {
+        if should_fire && next_entry.is_some() {
             let inserted = tx.exec(sql"INSERT OR IGNORE INTO timer_firings(timer_id, scheduled_at) VALUES($tid_val, $sched)")?
             if inserted != 1 { fail .Decode }
             let _ = tx.exec(sql"DELETE FROM timer_firings WHERE timer_id=$tid_val AND scheduled_at < $sched")?
@@ -375,7 +315,7 @@ pub fn Store.tick_timers(
     if earliest.value > now.value { return [] }
 
     let now_val = now.value
-    let due_rows = sql"SELECT tm.id, t.project_id, tm.thread_id, tm.kind, tm.name, tm.cron, tm.tz, tm.prompt, tm.due_at, tm.next_due, tm.last_fired FROM timers tm JOIN threads t ON t.id = tm.thread_id WHERE tm.next_due <= $now_val ORDER BY tm.next_due ASC, tm.id ASC".query_as<TimerRow>()?
+    let due_rows = sql"SELECT tm.id, t.project_id, tm.thread_id, tm.kind, tm.name, tm.cron, tm.tz, tm.prompt, tm.due_at, tm.next_due, tm.last_fired FROM timers tm JOIN threads t ON t.id = tm.thread_id WHERE tm.next_due <= $now_val AND NOT (tm.kind = 'once' AND t.halted = 1) ORDER BY tm.next_due ASC, tm.id ASC".query_as<TimerRow>()?
     if due_rows.is_empty() { return [] }
 
     let needed_tzs: Vec<str> = []

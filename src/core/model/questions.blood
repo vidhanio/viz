@@ -138,6 +138,7 @@ pub enum AnswerValue {
 
 /// Lifecycle state of a tracked question.
 @derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
 pub enum QuestionStatus { Pending, Answered, Declined, Cancelled }
 
 pub fn QuestionStatus.as_str(s: QuestionStatus) -> str {
@@ -363,58 +364,6 @@ pub struct AgentCommandInfo {
     pub description: str
     pub harness: Option<HarnessName> = .None
     pub session_gen: SessionGen = SessionGen { value: 0 }
-}
-
-/// Inserts or updates a task in `s.tasks` keyed by `(target, kind, id, session_gen)`.
-/// Enforces monotonic terminal states and returns `(stored, changed)`.
-pub fn Snapshot.upsert_task(mut s: Snapshot, move task: BackgroundTask) -> (BackgroundTask, bool) {
-    let incoming_cancellable = task.cancellable && !task.status.is_terminal()
-    for existing in mut s.tasks {
-        if existing.target == task.target
-            && existing.kind == task.kind
-            && existing.id == task.id
-            && existing.session_gen == task.session_gen
-        {
-            let next_title = if !task.title.is_empty() { task.title.clone() } else { existing.title.clone() }
-            let next_bg = existing.background || task.background
-            let (next_status, next_cancellable): (TaskStatus, bool) = if existing.status.is_terminal() {
-                (existing.status, false)
-            } else if existing.status == .Cancelling && !task.status.is_terminal() {
-                (.Cancelling, false)
-            } else {
-                (task.status, incoming_cancellable)
-            }
-            let changed = existing.title != next_title
-                || existing.status != next_status
-                || existing.background != next_bg
-                || existing.cancellable != next_cancellable
-            if !changed {
-                return (existing.clone(), false)
-            }
-            existing.title = next_title
-            existing.status = next_status
-            existing.background = next_bg
-            existing.cancellable = next_cancellable
-            existing.updated_at = task.updated_at
-            return (existing.clone(), true)
-        }
-    }
-    let clean = BackgroundTask {
-        id: task.id,
-        target: task.target,
-        kind: task.kind,
-        title: task.title,
-        status: task.status,
-        harness: task.harness,
-        model: task.model,
-        session_gen: task.session_gen,
-        background: task.background,
-        cancellable: incoming_cancellable,
-        updated_at: task.updated_at,
-    }
-    let stored = clean.clone()
-    s.tasks.push(move clean)
-    (stored, true)
 }
 
 /// Authoritatively replaces a task in `s.tasks` keyed by `(target, kind, id, session_gen)`,

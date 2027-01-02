@@ -48,11 +48,11 @@ priv fn create_timer(
     json: bool,
     mut link: viz.runtime.HttpClient,
     mut c: viz.core.client.Client,
-) needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { viz.runtime.ClientFailure, std.sys.IoError } {
+) needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { viz.runtime.ClientFailure, std.sys.IoError } {
     let cmd = c.issue(move intent)
     link.perform(mut c, cmd)?
     let .Some(resolved) = c.take_outcome(cmd.id) else { fail .Transport(.Closed("")) }
-    refresh_to_sync(mut link, mut c, resolved.sync_seq)?
+    link.sync_snapshot(mut c)?
     let .Some(.Timer(timer_id)) = resolved.allocated else { fail .Transport(.Closed("")) }
     if find_timer(c, thread, timer_id) is .Some(found) {
         write_single_timer(found, json)?
@@ -66,7 +66,7 @@ fn timer_command(
     json: bool,
     mut link: viz.runtime.HttpClient,
     mut c: viz.core.client.Client,
-) needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
+) needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
     match action {
         .Add { when, thread, prompt } => {
             let t = c.locate(thread.as_key())?
@@ -102,7 +102,7 @@ fn timer_command(
                 .None => fail .Denied(.Invalid)
             }
             link.perform(mut c, cmd)?
-            refresh_after_perform(mut link, mut c, cmd.id)?
+            link.sync_snapshot(mut c)?
             if json {
                 write_json_line(TimerCancelJson {
                     project: t.project_u64(),

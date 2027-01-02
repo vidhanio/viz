@@ -61,6 +61,7 @@ Exit codes:
   4    connection lost
   5    cancelled
   6    interrupted
+  78   config error
   124  timeout
 """)
 pub struct Cli {
@@ -222,22 +223,22 @@ pub enum Action {
     Show {
         @cli.Command(exclusive: true)
         mode: Option<ShowPage>
-        @cli.Command(value_name: "N", help: "Maximum number of entries to read (1-200)")
+        @cli.Command(value_name: "N", help: "Maximum number of entries to read (default 24)")
         limit: Option<PageLimit>
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title (defaults to VIZ_THREAD)")
         thread: Option<TargetRef>
     }
     /// Search transcript entries.
     Search {
-        @cli.Command(value_name: "THREAD", conflicts: "project", help: "Limit search to one thread")
+        @cli.Command(value_name: "THREAD", conflicts: "project all_machines", help: "Limit search to one thread")
         thread: Option<TargetRef>
         @cli.Command(value_name: "PROJECT", conflicts: "thread", help: "Limit search to one project")
         project: Option<TargetRef>
-        @cli.Command(value_name: "CURSOR", help: "Continue strictly before global search CURSOR (0 starts fresh)")
-        before: Option<u64>
-        @cli.Command(value_name: "N", help: "Maximum number of matches to return (1-200, default 24)")
+        @cli.Command(value_name: "CURSOR", conflicts: "all_machines", help: "Continue strictly before global search CURSOR (0 starts fresh)")
+        before: Option<CursorArg>
+        @cli.Command(value_name: "N", help: "Maximum number of matches to return (default 24)")
         limit: Option<PageLimit>
-        @cli.Command(long: "all-machines", help: "Search across local and all configured remote machines")
+        @cli.Command(long: "all-machines", conflicts: "thread before", help: "Search across local and all configured remote machines")
         all_machines: bool
         @cli.Command(positional: true, value_name: "TERM", allow_hyphen_values: true, help: "Literal substring to match (ASCII case-insensitive)")
         term: str

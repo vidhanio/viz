@@ -7,8 +7,17 @@ priv struct DeltaEntry {
 
 /// Bounded in-memory event ring buffer assigning monotonic `SyncSeq` cursors for incremental sync.
 pub struct EventLog {
+    priv incarnation: viz.core.EventIncarnation
     priv seq: viz.core.SyncSeq = viz.core.SyncSeq { value: 0 }
     priv ring: std.VecDeque<DeltaEntry> = std.VecDeque.new()
+}
+
+pub fn EventLog.new(incarnation: viz.core.EventIncarnation) -> EventLog {
+    EventLog { incarnation }
+}
+
+pub fn EventLog.incarnation(log: EventLog) -> viz.core.EventIncarnation {
+    log.incarnation
 }
 
 pub fn EventLog.seq(log: EventLog) -> viz.core.SyncSeq {

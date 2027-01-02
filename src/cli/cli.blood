@@ -63,27 +63,9 @@ priv fn prevalidate_run_args(move args: RunArgs) -> RunArgs needs { std.sys.Stdi
     move args
 }
 
-/// Refreshes the client snapshot from `GET /v1/snapshot` after a committed command.
-fn refresh_to_sync(
-    mut link: viz.runtime.HttpClient,
-    mut c: viz.core.client.Client,
-    _target_sync: viz.core.SyncSeq,
-) needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { viz.runtime.ClientFailure } {
-    link.sync_snapshot(mut c)?
-}
-
-fn refresh_after_perform(
-    mut link: viz.runtime.HttpClient,
-    mut c: viz.core.client.Client,
-    _id: viz.core.Operation,
-) needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { viz.runtime.ClientFailure } {
-    link.sync_snapshot(mut c)?
-}
-
 priv fn wait_deadline_remaining(deadline: Option<u64>) -> Option<u64> needs { std.sys.Clock } {
     let .Some(end_ns) = deadline else { return .None }
-    let now = std.sys.Clock.now()
-    if now >= end_ns { .Some(0u64) } else { .Some(end_ns - now) }
+    .Some(end_ns.saturating_sub(std.sys.Clock.now()))
 }
 
 priv fn execute(
@@ -94,7 +76,7 @@ priv fn execute(
     mut link: viz.runtime.HttpClient,
     mut client: viz.core.client.Client,
     machine: Option<viz.core.MachineName> = .None,
-) -> u8 needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, Exit, viz.runtime.ClientFailure, std.sys.IoError } {
+) -> u8 needs { http.Tls, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, Exit, viz.runtime.ClientFailure, std.sys.IoError } {
     match wait_deadline_remaining(deadline) {
         .Some(0u64) => fail .Transport(.TimedOut)
         .Some(rem) => { let _ = link.connect(mut client, rem)? }
@@ -110,7 +92,7 @@ priv fn execute(
     match move action {
         .Run { project, dir, title, parent, harness, model, effort, preset, attach, detach, prompt, .. } => {
             let args = RunArgs {
-                prompt: resolve_prompt(move prompt), project, title: title.map { move t => t.value.clone() },
+                prompt: PromptSource.Text(move prompt), project, title: title.map { move t => t.value.clone() },
                 parent, cwd: dir, selection: SelectionArgs { harness, model, effort, preset }, attachments: attach, detach,
             }
             return run_command(args, json, mut link, mut client, machine)?
@@ -283,7 +265,7 @@ priv fn run_on_peer(
     machine: Option<viz.core.MachineName>,
     json: bool,
     wait_meta: Option<(u64, WaitMode, bool)> = .None,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
+) -> u8 needs { http.Tls, std.sys.Fs, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
     let .Ok(seed) = try std.sys.Random.bytes(8) else {
         viz.runtime.HttpClient.close(move link)
         return EXIT_FAILURE
@@ -368,7 +350,7 @@ fn prepare_worktree_run(
     socket: str,
     json: bool = false,
     expected_machine: Option<viz.core.Machine> = .None,
-) -> Result<PreparedWorktreeRun, u8> needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
+) -> Result<PreparedWorktreeRun, u8> needs { http.Tls, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
     let ready_args = try {
         prevalidate_run_args(args.clone())?
     } catch {
@@ -429,7 +411,7 @@ fn prepare_worktree_run(
 fn PreparedWorktreeRun.allocate_thread(
     move p: PreparedWorktreeRun,
     worktree_path: str,
-) -> WorktreeAllocation needs { std.sys.Fs, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Process } {
+) -> WorktreeAllocation needs { http.Tls, std.sys.Fs, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Process } {
     let PreparedWorktreeRun { link, client, prompt, planned, selection, attachment_paths, detach, json, .. } = move p
     let attachments = ingest_attachments(attachment_paths.view_of(), mut link) catch {
         Exit { code } => {
@@ -466,11 +448,11 @@ fn PreparedWorktreeRun.allocate_thread(
 /// (unless `--detach`).
 fn AllocatedWorktreeRun.finish_admitted(
     move p: AllocatedWorktreeRun,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
-    let AllocatedWorktreeRun { link, client, target, start_sync_seq, prompt, attachments, detach, json } = move p
+) -> u8 needs { http.Tls, std.sys.Fs, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
+    let AllocatedWorktreeRun { link, client, target, prompt, attachments, detach, json, .. } = move p
     defer viz.runtime.HttpClient.close(move link)
     try {
-        refresh_to_sync(mut link, mut client, start_sync_seq)?
+        link.sync_snapshot(mut client)?
         let cmd = client.issue(.Send { thread: target.thread, prompt, attachments })
         link.perform(mut client, cmd)?
         if detach {
@@ -517,7 +499,7 @@ priv fn dispatch_action(
     machine_name: Option<viz.core.MachineName>,
     json: bool,
     caller: Option<PositiveId>,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
+) -> u8 needs { http.Tls, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
     let ready_action = try { prepare_action_prompt(action.clone())? } catch {
         Exit { code } => return code
         _ => ?
@@ -529,9 +511,10 @@ priv fn dispatch_action(
         .Http { url, bearer } => viz.runtime.HttpClient.open_http(url, bearer)
         .Ssh { target } => {
             let timeout = match wait_meta {
-                .Some((end_ns, _, _)) => std.num.min(viz.runtime.HTTP_COMMAND_TIMEOUT_NS, end_ns - std.sys.Clock.now())
+                .Some((end_ns, _, _)) => std.num.min(viz.runtime.HTTP_COMMAND_TIMEOUT_NS, end_ns.saturating_sub(std.sys.Clock.now()))
                 .None => viz.runtime.HTTP_COMMAND_TIMEOUT_NS
             }
+            if timeout == 0u64 && check_wait_expired(wait_meta, json)? { return EXIT_TIMEOUT }
             match (try viz.runtime.HttpClient.open_ssh(target, timeout)) {
                 .Ok(opened) => move opened
                 .Err(err) => {
@@ -555,6 +538,6 @@ fn run_action(
     json: bool = false,
     expected_machine: Option<viz.core.Machine> = .None,
     caller: Option<PositiveId> = .None,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
+) -> u8 needs { http.Tls, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
     dispatch_action(action, .Local { socket: socket.clone() }, expected_machine, .None, json, caller)?
 }

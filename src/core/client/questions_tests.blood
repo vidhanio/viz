@@ -288,6 +288,7 @@ test "Client.disconnect resets pending answer guard while preserving newer attem
 test "Client.watch_chunks buffers chunks only for the explicitly followed operation" {
     let machine = viz.core.Machine { value: 1 }
     let t1 = cq_target(0, 1)
+    let t2 = cq_target(0, 2)
     let op1 = viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 }
     let op2 = viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 2 }
     let c = Client.new(viz.core.SessionId { value: 2 }, machine)
@@ -296,6 +297,7 @@ test "Client.watch_chunks buffers chunks only for the explicitly followed operat
         revision: viz.core.Revision { value: 1 },
         turns: [
             viz.core.Turn { target: t1, id: op1, prompt: "p1", revision: viz.core.Revision { value: 1 }, accepted_at: viz.core.Timestamp { value: 1 } },
+            viz.core.Turn { target: t2, id: op2, prompt: "p2", revision: viz.core.Revision { value: 1 }, accepted_at: viz.core.Timestamp { value: 1 } },
         ],
     })
 

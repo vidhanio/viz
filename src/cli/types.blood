@@ -61,20 +61,38 @@ priv fn parse_unsigned(text: str, expected: str) -> u64 fails { cli.ValueError }
     }
 }
 
-/// Strictly positive unsigned identifier (`> 0`).
+/// Strictly positive unsigned identifier (`1..=i64::MAX`).
 @derive(Copy, Eq)
 pub struct PositiveId { pub value: u64 }
 
 pub fn PositiveId.parse(text: str) -> PositiveId fails { cli.ValueError } {
-    let expected = "a positive integer (> 0)"
+    let expected = "a positive integer (1..=i64::MAX)"
     let n = parse_unsigned(text, expected)?
     if n == 0 { fail val_err(text, expected, "ID must be greater than 0") }
+    if n > std.i64.MAX.to_u64() { fail val_err(text, expected, "number is too large") }
     PositiveId { value: n }
 }
 
 impl cli.Value for PositiveId {
     fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { PositiveId.parse(last_text(move texts, "a positive integer (> 0)")?)? }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { PositiveId.parse(last_text(move texts, "a positive integer (1..=i64::MAX)")?)? }
+    fn choices() -> Vec<str> { [] }
+}
+
+/// Non-negative search cursor (`0..=i64::MAX`).
+@derive(Copy, Eq)
+pub struct CursorArg { pub value: u64 }
+
+pub fn CursorArg.parse(text: str) -> CursorArg fails { cli.ValueError } {
+    let expected = "a non-negative cursor (0..=i64::MAX)"
+    let n = parse_unsigned(text, expected)?
+    if n > std.i64.MAX.to_u64() { fail val_err(text, expected, "cursor is too large") }
+    CursorArg { value: n }
+}
+
+impl cli.Value for CursorArg {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { CursorArg.parse(last_text(move texts, "a non-negative cursor (0..=i64::MAX)")?)? }
     fn choices() -> Vec<str> { [] }
 }
 
@@ -108,7 +126,10 @@ pub fn TargetRef.parse(text: str) -> TargetRef fails { cli.ValueError } {
     }
     match parsed {
         .Some(0) => fail val_err(text, expected, "ID must be greater than 0")
-        .Some(n) => .Id(n)
+        .Some(n) => {
+            if n > std.i64.MAX.to_u64() { fail val_err(text, expected, "ID is too large") }
+            .Id(n)
+        }
         .None => .Name(text.clone())
     }
 }

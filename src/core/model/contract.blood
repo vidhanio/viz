@@ -65,6 +65,31 @@ impl cli.Value for MachineName {
 @std.Json(transparent)
 pub struct StoreId { pub value: u64 }
 
+/// Random non-zero identifier minted per `Store.open` lifetime so SSE clients detect
+/// server restarts even when `revision` and `sync_seq` happen to match.
+@sealed
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct EventIncarnation { pub value: u64 }
+
+pub fn EventIncarnation.parse(raw: u64) -> EventIncarnation fails { std.Malformed } {
+    if raw == 0u64 { fail std.Malformed { at: 0 } }
+    EventIncarnation { value: raw }
+}
+
+pub fn EventIncarnation.from_str(raw: str) -> EventIncarnation fails { std.Malformed } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { fail std.Malformed { at: 0 } }
+    let val = std.num.parse_u64(trimmed) catch {
+        std.Overflow {} | std.Malformed { .. } => fail std.Malformed { at: 0 }
+    }
+    EventIncarnation.parse(val)?
+}
+
+pub fn EventIncarnation.from_random_u64(raw: u64) -> EventIncarnation {
+    EventIncarnation { value: if raw == 0u64 { 1u64 } else { raw } }
+}
+
 @derive(Copy, Eq, Ord, Hash, std.Json)
 @std.Json(transparent)
 pub struct Project { pub value: u64 }
@@ -213,7 +238,7 @@ pub enum Intent {
         cwd: Option<str> = .None
         selection: Option<AgentSelection> = .None
     }
-    CreateBot { project: Option<Project> = .None, title: str, cwd: str, instructions: str, connectors: Vec<ConnectorRef> = [] }
+    CreateBot { project: Option<Project> = .None, title: str, cwd: Option<str> = .None, instructions: str, connectors: Vec<ConnectorRef> = [] }
     Rename { target: CatalogTarget, name: str }
     MoveProject { project: Project, cwd: str }
     MoveThread { thread: Thread, cwd: Option<str> }
@@ -226,7 +251,7 @@ pub enum Intent {
     TakeBack { thread: Thread, id: Option<QueueId> = .None }
     Promote { thread: Thread, id: Option<QueueId> = .None }
     EditQueue { thread: Thread, id: QueueId, prompt: str, attachments: Vec<AttachmentSlot> = [] }
-    Stop { thread: Thread, op: Option<Operation> = .None }
+    Stop { thread: Thread, op: Option<Operation> = .None, queue_id: Option<QueueId> = .None }
     StopTree(Thread)
     Answer { thread: Thread, question: QuestionId, value: AnswerValue }
     CancelTask { thread: Thread, task: TaskSelector }
@@ -333,6 +358,7 @@ pub struct Snapshot {
     pub catalog: Catalog = Catalog {}
     pub agents: AgentCatalog = AgentCatalog {}
     pub machine: Machine
+    pub incarnation: EventIncarnation = EventIncarnation { value: 0 }
     pub revision: Revision = Revision { value: 0 }
     pub sync_seq: SyncSeq = SyncSeq { value: 0 }
     pub turns: Vec<Turn> = []
@@ -352,6 +378,78 @@ pub fn Snapshot.queue_for(s: Snapshot, target: Target) -> Vec<QueueItem> {
         if item.target == target { out.push(item.clone()) }
     }
     out
+}
+
+/// Ordering adjustment for an item-level `Delta.QueueUpdated`.
+@derive(Copy, Eq, std.Json)
+pub enum QueuePlacement { InPlace, Front, AfterSteering }
+
+/// Inserts `item` at the end of `item.target`'s queue slice while maintaining canonical thread order.
+pub fn Snapshot.insert_queue_item(mut s: Snapshot, move item: QueueItem) {
+    let next: Vec<QueueItem> = Vec.with_capacity(s.queue.len() + 1)
+    let inserted = false
+    for existing in s.queue {
+        if existing.target == item.target && existing.id == item.id { continue }
+        if !inserted && existing.target.thread.value > item.target.thread.value {
+            next.push(item.clone())
+            inserted = true
+        }
+        next.push(existing.clone())
+    }
+    if !inserted {
+        next.push(move item)
+    }
+    s.queue = next
+}
+
+/// Removes queued item `(target, id)` from `s.queue`. Returns `true` if found and removed.
+pub fn Snapshot.remove_queue_item(mut s: Snapshot, target: Target, id: QueueId) -> bool {
+    let before = s.queue.len()
+    s.queue = s.queue.filter { q => !(q.target == target && q.id == id) }
+    s.queue.len() < before
+}
+
+/// Updates queued item `(item.target, item.id)` in place or repositions it within its thread's queue.
+/// Returns `true` if a matching item existed and was updated.
+pub fn Snapshot.update_queue_item(mut s: Snapshot, move item: QueueItem, placement: QueuePlacement = .InPlace) -> bool {
+    if placement == .InPlace {
+        for existing in mut s.queue {
+            if existing.target == item.target && existing.id == item.id {
+                existing = move item
+                return true
+            }
+        }
+        return false
+    }
+    let found = s.queue.any({ q => q.target == item.target && q.id == item.id })
+    if !found { return false }
+    let next: Vec<QueueItem> = Vec.with_capacity(s.queue.len())
+    let inserted = false
+    for existing in s.queue {
+        if existing.target == item.target && existing.id == item.id { continue }
+        if !inserted {
+            if existing.target.thread.value > item.target.thread.value {
+                next.push(item.clone())
+                inserted = true
+            } else if existing.target == item.target {
+                let place_here = match placement {
+                    .Front => true
+                    .AfterSteering => existing.state != .Steering
+                    .InPlace => false
+                }
+                if place_here {
+                    next.push(item.clone())
+                    inserted = true
+                }
+            }
+        }
+        next.push(existing.clone())
+    }
+    if !inserted {
+        next.push(move item)
+    }
+    s.queue = next
+    true
 }
 
 /// Replaces all queued items for `target` while preserving other threads' items in order.
@@ -439,6 +537,9 @@ pub enum Delta {
     TurnChunk { revision: Revision, id: Operation, offset: u64, text: str }
     TurnStatus { revision: Revision, id: Operation, status: Status, diagnostic: str = "" }
     QueueSet { revision: Revision, target: Target, items: Vec<QueueItem> }
+    QueueInserted { revision: Revision, item: QueueItem }
+    QueueRemoved { revision: Revision, target: Target, id: QueueId }
+    QueueUpdated { revision: Revision, item: QueueItem, placement: QueuePlacement = .InPlace }
     SteeringResolved { revision: Revision, target: Target, id: QueueId, outcome: SteeringOutcome, note: str }
     Questions { revision: Revision, questions: Vec<PendingQuestion> }
     TimerUpsert { revision: Revision, timer: TimerInfo }

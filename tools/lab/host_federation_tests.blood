@@ -30,7 +30,7 @@ priv fn hfed_wait_sse_turn(
     mut client: viz.core.client.Client,
     target: viz.core.Target,
     expected_output: str,
-) needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { viz.runtime.ClientFailure, std.sys.IoError } {
+) needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { viz.runtime.ClientFailure, std.sys.IoError } {
     let deadline = std.sys.Clock.now() + std.time.seconds(15).ns.to_u64()
     let saw_event = false
     loop {
@@ -69,7 +69,7 @@ priv fn hfed_find_machine_status(
 
 @tag("process")
 test "HTTP+SSE TCP listener: Bearer auth, commands, live SSE deltas, history, usage, and binary blobs" {
-    provide { ProcNetHost } {
+    provide { ProcNetHost, http.TlsNone } {
         let dir = std.r#test.TempDir.with_prefix("vh-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let port = proc_free_tcp_port()?
@@ -152,6 +152,22 @@ token_env = "VIZ_API_TOKEN"
 
             let gc = link.gc_blobs(0u64)?
             assert(gc.removed == 1u64 && gc.retained == 0u64)
+
+            // 6. TcpProxyExchange opens upstream Unix SSE BEFORE writing response head:
+            //    invalid `?since=abc` returns HTTP 400 directly instead of 200 text/event-stream!
+            let bad_sse_req = http.ClientRequest.new(.Get, "$url/v1/events?since=abc")
+                .with_header("Authorization", "Bearer $HFED_TOKEN")?
+            let bad_sse_cfg = http.StreamConfig {
+                allow_http: true,
+                allow_private_ips: true,
+                max_body_bytes: .Some(std.u64.MAX),
+            }
+            let bad_sse = provide { http.DnsLookup } {
+                http.HttpStream.open(bad_sse_req, bad_sse_cfg)?
+            }
+            let bad_status = bad_sse.status()
+            http.HttpStream.close(move bad_sse)
+            assert(bad_status == 400u16)
 
             server
         }
@@ -444,7 +460,7 @@ token_env = "VIZ_API_TOKEN"
             assert(!direct_incompat.timed_out && direct_incompat.status == .Code { code: 4 })
             assert(direct_incompat.stdout.is_empty() && direct_incompat.stderr.contains("incompatible"))
 
-            // Malformed config.toml fails cleanly (exit 1).
+            // Malformed config.toml fails cleanly (exit 78 / EXIT_CONFIG).
             std.sys.write_text(cfg1.config, "[broken toml\n")?
             let malformed_cases: Vec<Vec<str>> = [
                 ["--machine", "remote", "list"],
@@ -453,7 +469,7 @@ token_env = "VIZ_API_TOKEN"
             ]
             for bad_args in malformed_cases {
                 let res = proc_cli_raw(cfg1, bad_args.view_of())?
-                assert(!res.timed_out && res.status == .Code { code: 1 })
+                assert(!res.timed_out && res.status == .Code { code: 78 })
                 assert(res.stdout.is_empty() && res.stderr.contains("invalid config"))
             }
 

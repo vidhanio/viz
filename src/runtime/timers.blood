@@ -1,14 +1,8 @@
 namespace viz.runtime
 
-// Derived cron/dedup scheduler helpers paired with SQLite `timers` / `timer_firings`
-// as the single source of truth for timer definitions. All time-aware operations accept
-// explicit UTC timestamps and loaded `time.TimeZone`s; never reads the live wall clock.
-
-@derive(Copy, Eq, Ord, Hash)
-pub struct OccurrenceKey {
-    pub timer: viz.core.TimerId
-    pub scheduled_at: viz.core.Timestamp
-}
+// Pure cron advancement and TZif timezone loading helpers paired with SQLite
+// `timers` / `timer_firings` in `src/runtime/db/timers.blood`. All time-aware
+// operations accept explicit UTC timestamps and loaded `time.TimeZone`s.
 
 @derive(Copy, Eq, Show)
 pub enum TimerError {
@@ -19,23 +13,7 @@ pub enum TimerError {
     UnknownTimer
 }
 
-@derive(Eq)
-pub struct TimerFirePlan {
-    pub key: OccurrenceKey
-    pub should_fire: bool
-    pub next_entry: Option<viz.core.TimerInfo>
-}
-
-/// Derived cron schedule cache and occurrence deduplication set.
-/// Timer definitions live solely in `State.snapshot.timers` (zero duplicate timer map).
-pub struct TimerBook {
-    priv gap_policy: schedule.GapPolicy = .ShiftForward
-    priv fold_policy: schedule.FoldPolicy = .First
-    priv crons: Map<viz.core.TimerId, schedule.CronSchedule> = Map.new<viz.core.TimerId, schedule.CronSchedule>()
-    priv fired: Set<OccurrenceKey> = Set.new<OccurrenceKey>()
-}
-
-priv fn parse_cron_expr(expr: str) -> schedule.CronSchedule fails { TimerError } {
+fn parse_cron_expr(expr: str) -> schedule.CronSchedule fails { TimerError } {
     try {
         schedule.CronSchedule.parse(expr)?
     } catch {
@@ -77,6 +55,42 @@ pub fn compute_repeating_next_due(
     next_cron_due(parsed, now, zone, gap, fold)
 }
 
+/// Computes `(last_due_at_or_before_now, next_due_after_now)` for a repeating cron schedule
+/// using binary search so arbitrarily large forward wall-clock jumps finish in O(log Δt).
+pub fn advance_repeating_cron(
+    cron: schedule.CronSchedule,
+    first_due: viz.core.Timestamp,
+    now: viz.core.Timestamp,
+    zone: time.TimeZone,
+    gap: schedule.GapPolicy = .ShiftForward,
+    fold: schedule.FoldPolicy = .First,
+) -> (viz.core.Timestamp, Option<viz.core.Timestamp>) {
+    let first_after = next_cron_due(cron, first_due, zone, gap, fold)
+    let .Some(c1) = first_after else {
+        return (first_due, .None)
+    }
+    if c1.value > now.value {
+        return (first_due, .Some(c1))
+    }
+    let last_due = c1
+    let lo = c1.value
+    let hi = now.value
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match next_cron_due(cron, viz.core.Timestamp { value: mid }, zone, gap, fold) {
+            .Some(ts) if ts.value <= now.value => {
+                last_due = ts
+                lo = ts.value
+            }
+            _ => {
+                hi = mid
+            }
+        }
+    }
+    let next_after = next_cron_due(cron, now, zone, gap, fold)
+    (last_due, next_after)
+}
+
 pub const TZ_TRANSIENT_RETRY_NS: u64 = 5_000_000_000u64
 
 /// Loads `tz` with a negative cache so definitively missing/invalid zone names
@@ -106,210 +120,4 @@ pub fn load_timezone_cached(
     }
     zones.insert(tz.clone(), loaded.clone())
     .Some(loaded)
-}
-
-priv fn TimerBook.prune_fired(mut b: TimerBook, id: viz.core.TimerId, keep: Option<OccurrenceKey> = .None) {
-    let to_drop: Vec<OccurrenceKey> = []
-    for k in b.fired.items_view() {
-        if k.timer == id && keep != .Some(k) {
-            to_drop.push(k)
-        }
-    }
-    for k in to_drop {
-        let _ = b.fired.remove(k)
-    }
-}
-
-pub fn TimerBook.new() -> TimerBook {
-    TimerBook {}
-}
-
-pub fn TimerBook.with_dst_policy(gap_policy: schedule.GapPolicy, fold_policy: schedule.FoldPolicy) -> TimerBook {
-    TimerBook { gap_policy, fold_policy }
-}
-
-/// Removes cached cron/dedup state for any timer IDs no longer present in `timers`.
-pub fn TimerBook.prune_absent(mut b: TimerBook, timers: [viz.core.TimerInfo]) {
-    let live = Set.new<viz.core.TimerId>()
-    for entry in timers {
-        let _ = live.insert(entry.id)
-    }
-    let stale_crons: Vec<viz.core.TimerId> = []
-    for id in b.crons.keys_view() {
-        if !live.contains(id) { stale_crons.push(id) }
-    }
-    for id in stale_crons {
-        let _ = b.crons.remove(id)
-    }
-    let stale_fired: Vec<OccurrenceKey> = []
-    for k in b.fired.items_view() {
-        if !live.contains(k.timer) { stale_fired.push(k) }
-    }
-    for k in stale_fired {
-        let _ = b.fired.remove(k)
-    }
-}
-
-pub fn TimerBook.forget_timer(mut b: TimerBook, id: viz.core.TimerId) {
-    let _ = b.crons.remove(id)
-    b.prune_fired(id, .None)
-}
-
-priv fn TimerBook.advance_repeating(
-    b: TimerBook,
-    cron: schedule.CronSchedule,
-    first_due: viz.core.Timestamp,
-    now: viz.core.Timestamp,
-    zone: time.TimeZone,
-) -> (viz.core.Timestamp, Option<viz.core.Timestamp>) {
-    let first_after = next_cron_due(cron, first_due, zone, b.gap_policy, b.fold_policy)
-    let .Some(c1) = first_after else {
-        return (first_due, .None)
-    }
-    if c1.value > now.value {
-        return (first_due, .Some(c1))
-    }
-    let last_due = c1
-    let lo = c1.value
-    let hi = now.value
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2u64
-        match next_cron_due(cron, viz.core.Timestamp { value: mid }, zone, b.gap_policy, b.fold_policy) {
-            .Some(ts) if ts.value <= now.value => {
-                last_due = ts
-                lo = ts.value
-            }
-            _ => {
-                hi = mid
-            }
-        }
-    }
-    let next_after = next_cron_due(cron, now, zone, b.gap_policy, b.fold_policy)
-    (last_due, next_after)
-}
-
-/// Computes the next due firing plan from the authoritative `timers` list without mutating `b.fired`.
-/// Lazily caches parsed `CronSchedule` objects by timer ID. Call `commit_fire_plan` after persisting
-/// the firing atomically in SQLite.
-pub fn TimerBook.next_fire_plan(
-    mut b: TimerBook,
-    timers: [viz.core.TimerInfo],
-    now: viz.core.Timestamp,
-    zones: Map<str, time.TimeZone>,
-    skip: Set<viz.core.TimerId> = Set.new<viz.core.TimerId>(),
-) -> Option<TimerFirePlan> {
-    let due_ids: Vec<(viz.core.Timestamp, viz.core.TimerId)> = []
-    for entry in timers {
-        if skip.contains(entry.id) { continue }
-        if entry.next_due.value <= now.value {
-            due_ids.push((entry.next_due, entry.id))
-        }
-    }
-    if due_ids.is_empty() { return .None }
-    due_ids.sort_by { a, b =>
-        let (at, aid) = a
-        let (bt, bid) = b
-        if at.value != bt.value { at.value.cmp(bt.value) } else { aid.value.cmp(bid.value) }
-    }
-    let utc = time.TimeZone.utc()
-
-    for (_, id) in due_ids {
-        let found: Option<viz.core.TimerInfo> = for entry in timers {
-            if entry.id == id { break .Some(entry.clone()) }
-        } else {
-            .None
-        }
-        let .Some(entry) = found else { continue }
-        if entry.next_due.value > now.value { continue }
-        match entry.kind {
-            .Once { due_at } => {
-                let key = OccurrenceKey { timer: id, scheduled_at: due_at }
-                let should_fire = !b.fired.contains(key)
-                return .Some(TimerFirePlan {
-                    key,
-                    should_fire,
-                    next_entry: .None,
-                })
-            }
-            .Repeating { name, cron, tz } => {
-                let parsed = match b.crons.lookup(id) {
-                    .Some(cached) => cached
-                    .None => {
-                        let .Ok(p) = try parse_cron_expr(cron) else { continue }
-                        b.crons.insert(id, p)
-                        p
-                    }
-                }
-                let (last_due, next_after) = match zones.get_view(tz) {
-                    .Some(z) => b.advance_repeating(parsed, entry.next_due, now, z),
-                    .None => if tz == "UTC" || tz == "Etc/UTC" {
-                        b.advance_repeating(parsed, entry.next_due, now, utc)
-                    } else {
-                        continue
-                    },
-                }
-                let key = OccurrenceKey { timer: id, scheduled_at: last_due }
-                let should_fire = !b.fired.contains(key)
-                let next_last_fired: Option<viz.core.Timestamp> = if should_fire { .Some(last_due) } else { entry.last_fired }
-                let next_entry: Option<viz.core.TimerInfo> = next_after.map { move next_due =>
-                    viz.core.TimerInfo {
-                        id,
-                        target: entry.target,
-                        kind: .Repeating { name: name.clone(), cron: cron.clone(), tz: tz.clone() },
-                        prompt: entry.prompt.clone(),
-                        next_due,
-                        last_fired: next_last_fired,
-                    }
-                }
-                return .Some(TimerFirePlan {
-                    key,
-                    should_fire,
-                    next_entry,
-                })
-            }
-        }
-    }
-    .None
-}
-
-/// Applies a durably persisted `TimerFirePlan` to `b`'s derived dedup/cron cache.
-pub fn TimerBook.commit_fire_plan(mut b: TimerBook, plan: TimerFirePlan) {
-    match plan.next_entry {
-        .Some(_) => {
-            if plan.should_fire {
-                b.prune_fired(plan.key.timer, .Some(plan.key))
-                let _ = b.fired.insert(plan.key)
-            }
-        }
-        .None => {
-            b.forget_timer(plan.key.timer)
-        }
-    }
-}
-
-pub fn hydrate_timers(
-    entries: [viz.core.TimerInfo],
-    fired: Vec<OccurrenceKey> = [],
-    gap_policy: schedule.GapPolicy = .ShiftForward,
-    fold_policy: schedule.FoldPolicy = .First,
-) -> TimerBook fails { TimerError } {
-    let book = TimerBook.with_dst_policy(gap_policy, fold_policy)
-    for k in fired {
-        let _ = book.fired.insert(k)
-    }
-    for entry in entries {
-        if entry.id.value == 0u64 { fail .UnknownTimer }
-        if entry.prompt.trim().is_empty() { fail .EmptyPrompt }
-        if entry.last_fired is .Some(ts) {
-            let _ = book.fired.insert(OccurrenceKey { timer: entry.id, scheduled_at: ts })
-        }
-        if entry.kind is .Repeating { name, cron, tz } {
-            if !viz.core.is_valid_label(name.value) { fail .InvalidName }
-            if !time.is_valid_zone_name(tz) { fail .InvalidTimezone }
-            let parsed = parse_cron_expr(cron)?
-            book.crons.insert(entry.id, parsed)
-        }
-    }
-    book.prune_absent(entries)
-    book
 }

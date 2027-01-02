@@ -128,7 +128,7 @@ priv fn probe_query(
     machine_name: viz.core.MachineName,
     s_args: FederatedSearchQuery,
     deadline: u64,
-) -> ProbeResultTag needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns } {
+) -> ProbeResultTag needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns } {
     let limit: u64 = if s_args.limit is .Some(l) { l.value } else { DEFAULT_FEDERATED_SEARCH_SIZE }
     let scope: viz.core.Scope = match s_args.project {
         .None => .All
@@ -175,7 +175,7 @@ priv fn probe_one(
     sess_id: u64,
     timeout_ns: u64,
     search_opt: Option<FederatedSearchQuery>,
-) -> PeerProbeOutcome needs { std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Process, std.sys.Clock, std.sys.Poll } {
+) -> PeerProbeOutcome needs { http.Tls, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Process, std.sys.Clock, std.sys.Poll } {
     let deadline = std.u64.saturating_add(std.sys.Clock.now(), timeout_ns)
     let .Some(open_rem) = remaining_ns(deadline) else { return .Partitioned("timed out") }
     let link = match (try open_endpoint(target.endpoint, open_rem)) {
@@ -232,7 +232,7 @@ priv fn probe_peers(
     targets: [MachineTarget],
     timeout_ns: u64,
     search_opt: Option<FederatedSearchQuery>,
-) -> ProbeBatch needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { viz.core.client.RouteError } {
+) -> ProbeBatch needs { http.Tls, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { viz.core.client.RouteError } {
     let base_seed: u64 = match (try std.sys.Random.bytes(8)) {
         .Ok(b) => std.bytes.load_u64_be(b, 0)
         .Err(_) => 1u64
@@ -562,7 +562,7 @@ fn run_federated(
     command: FederatedCommand,
     targets: Vec<MachineTarget>,
     json: bool = false,
-) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+) -> u8 needs { http.Tls, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
     try {
         match command {
             .Machines => {
@@ -604,7 +604,7 @@ fn run_federated(
 priv fn load_machine_targets(state_dir: str, config_path: str) -> Result<Vec<MachineTarget>, u8> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let (local_machine, remotes) = match (try viz.runtime.load_configured_machines(config_path)) {
         .Ok(pair) => pair
-        .Err(err) => { std.sys.Stdio.eprintln("invalid config in $config_path: ${std.text.show(err)}"); return .Err(EXIT_FAILURE) }
+        .Err(err) => { std.sys.Stdio.eprintln("invalid config in $config_path: ${std.text.show(err)}"); return .Err(EXIT_CONFIG) }
     }
     let .Ok(local_name) = try viz.core.MachineName.parse("local") else {
         std.sys.Stdio.eprintln("internal error: invalid local machine name")
@@ -644,7 +644,7 @@ fn run_on_machine(
     state_dir: str,
     config_path: str,
     caller: Option<PositiveId> = .None,
-) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
+) -> u8 needs { http.Tls, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
     let targets = match load_machine_targets(state_dir, config_path) { .Ok(t) => t, .Err(code) => return code }
     let lower_target = std.text.ascii_lower_str(machine_name.value)
     for t in targets {
@@ -666,7 +666,7 @@ fn run_federated_command(
     json: bool,
     state_dir: str,
     config_path: str,
-) -> u8 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
+) -> u8 needs { http.Tls, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
     let targets = match load_machine_targets(state_dir, config_path) { .Ok(t) => t, .Err(code) => return code }
     run_federated(command, targets, json)?
 }

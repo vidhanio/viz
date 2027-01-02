@@ -11,22 +11,59 @@ priv struct TurnChunkRow {
     priv body: str
 }
 
-fn delete_scope_tx(mut tx: sql.Tx, target: viz.core.CatalogTarget) needs { sql.Db } fails { sql.Error } {
-    match target {
+@derive(Copy, sql.Row)
+priv struct SettledWatchRow {
+    priv id: u64
+    priv subscriber_project: Option<u64>
+    priv subscriber_thread: u64
+}
+
+fn format_relayed_message_body(from: viz.core.Thread, body: str) -> str {
+    "[from thread ${from.value}] $body"
+}
+
+fn delete_scope_tx(
+    mut tx: sql.Tx,
+    target: viz.core.CatalogTarget,
+    revision: viz.core.Revision,
+    now: viz.core.Timestamp,
+) needs { sql.Db } fails { sql.Error } {
+    let deleted_source: Option<viz.core.Target> = match target {
         .Thread(t) => {
             let tid = t.value
+            let src = resolve_thread_tx(mut tx, t)?
             let n = tx.exec(sql"DELETE FROM threads WHERE id=$tid")?
             if n != 1 { fail .Decode }
+            src
         }
         .Project(p) => {
             let pid = p.value
             let n = tx.exec(sql"DELETE FROM projects WHERE id=$pid")?
             if n != 1 { fail .Decode }
+            .None
         }
     }
-    // Prune watches whose targets became empty, and settle WatchMode.All watches whose remaining targets are all observed.
+    // Prune watches whose targets became empty, and settle WatchMode.All watches whose remaining
+    // targets are all observed, enqueuing wakeups for their subscribers.
     let _ = tx.exec(sql"DELETE FROM watches WHERE NOT EXISTS (SELECT 1 FROM watch_targets WHERE watch_id=watches.id)")?
-    let _ = tx.exec(sql"UPDATE watches SET active=0 WHERE mode='all' AND active=1 AND NOT EXISTS (SELECT 1 FROM watch_targets WHERE watch_id=watches.id AND observed=0)")?
+    let settling = tx.query_as<SettledWatchRow>(sql"""
+SELECT w.id, sub.project_id AS subscriber_project, w.subscriber_thread
+FROM watches w
+JOIN threads sub ON sub.id = w.subscriber_thread
+WHERE w.mode = 'all'
+  AND w.active = 1
+  AND NOT EXISTS (SELECT 1 FROM watch_targets wt WHERE wt.watch_id = w.id AND wt.observed = 0)
+ORDER BY w.id ASC
+""")?
+    if !settling.is_empty() {
+        let _ = tx.exec(sql"UPDATE watches SET active=0 WHERE mode='all' AND active=1 AND NOT EXISTS (SELECT 1 FROM watch_targets WHERE watch_id=watches.id AND observed=0)")?
+        for sw in settling {
+            let sub_target = target_from_cols(sw.subscriber_project, sw.subscriber_thread)
+            let src_target = deleted_source ?? sub_target
+            let summary = "Watch #${sw.id} satisfied after watched target was deleted"
+            enqueue_wakeup_if_eligible_tx(mut tx, sub_target, src_target, revision, .Cancelled, summary, now)?
+        }
+    }
 }
 
 fn index_new_turn(mut tx: sql.Tx, turn: view viz.core.Turn) needs { sql.Db } fails { sql.Error } {
@@ -64,7 +101,7 @@ fn index_relayed_message(mut tx: sql.Tx, op: viz.core.Operation, msg: view Relay
     let session = "${op.session.value}"
     let sequence = "${op.sequence}"
     let tid = msg.to.thread.value
-    let text = "[from thread ${msg.from.thread.value}] ${msg.body}"
+    let text = format_relayed_message_body(msg.from.thread, msg.body)
     let prompt_k = EntryKind.as_str(.Prompt)
     let next_entry = tx.scalar<u64>(sql"SELECT COALESCE(MAX(entry), 0) + 1 FROM entries WHERE thread_id=$tid")?
     let _ = tx.exec(sql"INSERT INTO entries(thread_id, turn, entry, kind, body, session, sequence) VALUES($tid, $rev, $next_entry, $prompt_k, $text, $session, $sequence)")?
@@ -99,9 +136,41 @@ fn load_active_chunks_tx(mut tx: sql.Tx) -> Map<u64, str> needs { sql.Db } fails
     by_turn
 }
 
-priv fn load_active_chunks() -> Map<u64, str> needs { sql.Db } fails { sql.Error } {
+priv fn load_scoped_chunks_for_revs_tx(mut tx: sql.Tx, revs: [u64]) -> Map<u64, str> needs { sql.Db } fails { sql.Error } {
     let by_turn = Map.new<u64, str>()
-    for r in (sql"SELECT turn_revision, body FROM turn_chunks ORDER BY turn_revision ASC, id ASC".query_as<TurnChunkRow>()?) {
+    if revs.is_empty() { return by_turn }
+    if tx.scalar_opt<u64>(sql"SELECT 1 FROM turn_chunks LIMIT 1")?.is_none() { return by_turn }
+    let off: u64 = 0
+    while off < revs.len {
+        let end = std.num.min(off + SQL_IN_CHUNK, revs.len)
+        let chunk = revs[off..end]
+        let in_revs = sql.list(chunk)
+        for r in (tx.query_as<TurnChunkRow>(sql"SELECT turn_revision, body FROM turn_chunks WHERE turn_revision IN $in_revs ORDER BY turn_revision ASC, id ASC")?) {
+            let cur = by_turn.remove(r.turn_revision) ?? ""
+            cur.push(r.body)
+            by_turn.insert(r.turn_revision, move cur)
+        }
+        off = end
+    }
+    by_turn
+}
+
+priv fn load_scoped_search_chunks_tx(
+    mut tx: sql.Tx,
+    pid: Option<u64>,
+    tid: Option<u64>,
+) -> Map<u64, str> needs { sql.Db } fails { sql.Error } {
+    let by_turn = Map.new<u64, str>()
+    if tx.scalar_opt<u64>(sql"SELECT 1 FROM turn_chunks LIMIT 1")?.is_none() { return by_turn }
+    for r in (tx.query_as<TurnChunkRow>(sql"""
+SELECT tc.turn_revision, tc.body
+FROM turn_chunks tc
+JOIN turns tu ON tu.revision = tc.turn_revision
+JOIN threads t ON t.id = tu.thread_id
+WHERE ($tid IS NULL OR tu.thread_id = $tid)
+  AND ($pid IS NULL OR t.project_id = $pid)
+ORDER BY tc.turn_revision ASC, tc.id ASC
+""")?) {
         let cur = by_turn.remove(r.turn_revision) ?? ""
         cur.push(r.body)
         by_turn.insert(r.turn_revision, move cur)
@@ -128,7 +197,9 @@ fn index_progress(mut tx: sql.Tx, id: viz.core.Operation, change: view Progress,
 @derive(sql.Row)
 struct Hit {
     project_id: Option<u64>
+    project_name: str
     thread_id: u64
+    title: str
     turn: u64
     entry: u64
     cursor: u64
@@ -136,7 +207,7 @@ struct Hit {
     body: str
 }
 
-fn batch_load_entry_attachments(hits: [Hit]) -> Map<u64, Vec<viz.core.AttachmentSlot>> needs { sql.Db } fails { sql.Error } {
+fn batch_load_entry_attachments_tx(mut tx: sql.Tx, hits: [Hit]) -> Map<u64, Vec<viz.core.AttachmentSlot>> needs { sql.Db } fails { sql.Error } {
     let by_cursor = Map.new<u64, Vec<viz.core.AttachmentSlot>>()
     let cursors: Vec<u64> = []
     for h in hits {
@@ -145,13 +216,13 @@ fn batch_load_entry_attachments(hits: [Hit]) -> Map<u64, Vec<viz.core.Attachment
         }
     }
     if cursors.is_empty() { return by_cursor }
-    if sql"SELECT 1 FROM entry_attachments LIMIT 1".scalar_opt<u64>()?.is_none() { return by_cursor }
+    if tx.scalar_opt<u64>(sql"SELECT 1 FROM entry_attachments LIMIT 1")?.is_none() { return by_cursor }
     let off: u64 = 0
     while off < cursors.len() {
         let end = std.num.min(off + SQL_IN_CHUNK, cursors.len())
         let chunk = cursors.slice(off, end)
         let in_cursors = sql.list(chunk.view_of())
-        for row in (sql"SELECT r.entry_cursor AS owner_id, r.position, r.digest, b.size, r.mime, r.filename FROM entry_attachments r JOIN blobs b ON r.digest = b.digest WHERE r.entry_cursor IN $in_cursors ORDER BY r.entry_cursor ASC, r.ord ASC".query_as<OwnerAttachmentRow>()?) {
+        for row in (tx.query_as<OwnerAttachmentRow>(sql"SELECT r.entry_cursor AS owner_id, r.position, r.digest, b.size, r.mime, r.filename FROM entry_attachments r JOIN blobs b ON r.digest = b.digest WHERE r.entry_cursor IN $in_cursors ORDER BY r.entry_cursor ASC, r.ord ASC")?) {
             push_owner_attachment(mut by_cursor, row)?
         }
         off = end
@@ -161,7 +232,6 @@ fn batch_load_entry_attachments(hits: [Hit]) -> Map<u64, Vec<viz.core.Attachment
 
 priv fn Hit.entry_value(
     h: Hit,
-    c: viz.core.Catalog,
     atts_by_cursor: Map<u64, Vec<viz.core.AttachmentSlot>>,
 ) -> viz.core.Entry fails { sql.Error } {
     let kind = EntryKind.to_contract(EntryKind.from_str(h.kind)?)
@@ -170,103 +240,108 @@ priv fn Hit.entry_value(
     } else {
         []
     }
-    let target = target_from_cols(h.project_id, h.thread_id)
-    for t in c.threads {
-        if t.target != target { continue }
-        let project_name = match t.target.project {
-            .Some(pid) => for p in c.projects {
-                if p.id == pid { break p.name.clone() }
-            } else {
-                fail .Decode
-            }
-            .None => ""
-        }
-        return viz.core.Entry {
-            target,
-            title: t.title.clone(),
-            project_name,
-            turn: viz.core.Revision { value: h.turn },
-            entry: viz.core.EntryPos { value: h.entry },
-            cursor: viz.core.Cursor { value: h.cursor },
-            kind,
-            text: h.body.clone(),
-            attachments,
-        }
+    viz.core.Entry {
+        target: target_from_cols(h.project_id, h.thread_id),
+        title: h.title.clone(),
+        project_name: h.project_name.clone(),
+        turn: viz.core.Revision { value: h.turn },
+        entry: viz.core.EntryPos { value: h.entry },
+        cursor: viz.core.Cursor { value: h.cursor },
+        kind,
+        text: h.body.clone(),
+        attachments,
     }
-    fail .Decode
 }
 
-fn read_history(s: viz.core.Snapshot, q: viz.core.Query) -> viz.core.Page needs { sql.Db } fails { sql.Error } {
+fn read_history(q: viz.core.Query) -> viz.core.Page needs { sql.Db } fails { sql.Error } {
     let (pid, tid): (Option<u64>, Option<u64>) = match q.scope {
         .All => (.None, .None)
         .Project(p) => (.Some(p.value), .None)
         .Thread(t) => (.None, .Some(t.value))
     }
     let n = q.limit
-    let page = viz.core.Page { revision: s.revision }
-    let active_chunks = load_active_chunks()?
-    let (hits, reverse) = match q.kind {
-        .Search { term, before } => {
-            let end: u64 = if before.value == 0 { std.i64.MAX.to_u64() } else { before.value }
-            let rows = sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id WHERE ($tid IS NULL OR e.thread_id=$tid) AND ($pid IS NULL OR t.project_id=$pid) AND e.cursor<$end AND instr(lower(e.body), lower($term))>0 ORDER BY e.cursor DESC LIMIT $n".query_as<Hit>()?
-            if !active_chunks.is_empty() {
-                let needle = term.lower()
-                let seen_cursors = Set.new<u64>()
-                for r in mut rows {
-                    let _ = seen_cursors.insert(r.cursor)
-                    if r.kind == "assistant" {
-                        if active_chunks.lookup(r.turn) is .Some(extra) { r.body.push(extra) }
+    sql.tx(|mut tx: sql.Tx| -> viz.core.Page {
+        let rev = viz.core.Revision { value: tx.scalar<u64>(sql"SELECT revision FROM head WHERE singleton=1")? }
+        let page = viz.core.Page { revision: rev }
+        let (hits, reverse) = match q.kind {
+            .Search { term, before } => {
+                let end: u64 = if before.value == 0 { std.i64.MAX.to_u64() } else { before.value }
+                let rows = tx.query_as<Hit>(sql"SELECT t.project_id, COALESCE(p.name, '') AS project_name, e.thread_id, t.title, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id LEFT JOIN projects p ON p.id = t.project_id WHERE ($tid IS NULL OR e.thread_id=$tid) AND ($pid IS NULL OR t.project_id=$pid) AND e.cursor<$end AND instr(lower(e.body), lower($term))>0 ORDER BY e.cursor DESC LIMIT $n")?
+                let active_chunks = load_scoped_search_chunks_tx(mut tx, pid, tid)?
+                if !active_chunks.is_empty() {
+                    let needle = term.lower()
+                    let seen_cursors = Set.new<u64>()
+                    for r in mut rows {
+                        let _ = seen_cursors.insert(r.cursor)
+                        if r.kind == "assistant" {
+                            if active_chunks.lookup(r.turn) is .Some(extra) { r.body.push(extra) }
+                        }
+                    }
+                    let active_revs: Vec<u64> = []
+                    for k in active_chunks.keys_view() { active_revs.push(k) }
+                    let assistant_k = EntryKind.as_str(.Assistant)
+                    let added = false
+                    let off: u64 = 0
+                    while off < active_revs.len() {
+                        let chunk_end = std.num.min(off + SQL_IN_CHUNK, active_revs.len())
+                        let rev_chunk = active_revs.slice(off, chunk_end)
+                        let in_revs = sql.list(rev_chunk.view_of())
+                        let cand_rows = tx.query_as<Hit>(sql"SELECT t.project_id, COALESCE(p.name, '') AS project_name, e.thread_id, t.title, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id LEFT JOIN projects p ON p.id = t.project_id WHERE e.turn IN $in_revs AND e.kind=$assistant_k AND ($tid IS NULL OR e.thread_id=$tid) AND ($pid IS NULL OR t.project_id=$pid) AND e.cursor<$end")?
+                        for cr in move cand_rows {
+                            if seen_cursors.contains(cr.cursor) { continue }
+                            if active_chunks.lookup(cr.turn) is .Some(extra) { cr.body.push(extra) }
+                            if cr.body.lower().contains(needle) {
+                                rows.push(move cr)
+                                added = true
+                            }
+                        }
+                        off = chunk_end
+                    }
+                    if added {
+                        rows.sort_by { a, b =>
+                            if a.cursor > b.cursor { .Less } else if a.cursor < b.cursor { .Greater } else { .Equal }
+                        }
+                        if rows.len() > n {
+                            rows = rows.slice(0, n)
+                        }
                     }
                 }
-                let active_revs: Vec<u64> = []
-                for k in active_chunks.keys_view() { active_revs.push(k) }
-                let in_revs = sql.list(active_revs.view_of())
-                let assistant_k = EntryKind.as_str(.Assistant)
-                let cand_rows = sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id WHERE e.turn IN $in_revs AND e.kind=$assistant_k AND ($tid IS NULL OR e.thread_id=$tid) AND ($pid IS NULL OR t.project_id=$pid) AND e.cursor<$end".query_as<Hit>()?
-                let added = false
-                for cr in move cand_rows {
-                    if seen_cursors.contains(cr.cursor) { continue }
-                    if active_chunks.lookup(cr.turn) is .Some(extra) { cr.body.push(extra) }
-                    if cr.body.lower().contains(needle) {
-                        rows.push(move cr)
-                        added = true
-                    }
-                }
-                if added {
-                    rows.sort_by { a, b =>
-                        if a.cursor > b.cursor { .Less } else if a.cursor < b.cursor { .Greater } else { .Equal }
-                    }
-                    if rows.len() > n {
-                        rows = rows.slice(0, n)
-                    }
-                }
+                (rows, false)
             }
-            (rows, false)
+            .Page { direction, cursor } => {
+                let .Some(page_tid) = tid else { fail .Usage }
+                let pos = cursor.value
+                let end: u64 = if pos == 0 { std.i64.MAX.to_u64() } else { pos }
+                let rows = match direction {
+                    .Before => tx.query_as<Hit>(sql"SELECT t.project_id, COALESCE(p.name, '') AS project_name, e.thread_id, t.title, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id LEFT JOIN projects p ON p.id = t.project_id WHERE e.thread_id=$page_tid AND e.entry<$end ORDER BY e.entry DESC LIMIT $n")?
+                    .After => tx.query_as<Hit>(sql"SELECT t.project_id, COALESCE(p.name, '') AS project_name, e.thread_id, t.title, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id LEFT JOIN projects p ON p.id = t.project_id WHERE e.thread_id=$page_tid AND e.entry>$pos ORDER BY e.entry LIMIT $n")?
+                    .At => tx.query_as<Hit>(sql"SELECT t.project_id, COALESCE(p.name, '') AS project_name, e.thread_id, t.title, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id LEFT JOIN projects p ON p.id = t.project_id WHERE e.thread_id=$page_tid AND e.entry>=$pos ORDER BY e.entry LIMIT $n")?
+                    .Turn => tx.query_as<Hit>(sql"SELECT t.project_id, COALESCE(p.name, '') AS project_name, e.thread_id, t.title, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id LEFT JOIN projects p ON p.id = t.project_id WHERE e.thread_id=$page_tid AND e.turn=$pos ORDER BY e.entry LIMIT $n")?
+                }
+                let assistant_revs: Vec<u64> = []
+                for r in rows {
+                    if r.kind == "assistant" && !assistant_revs.contains(r.turn) {
+                        assistant_revs.push(r.turn)
+                    }
+                }
+                if !assistant_revs.is_empty() {
+                    let active_chunks = load_scoped_chunks_for_revs_tx(mut tx, assistant_revs.view_of())?
+                    if !active_chunks.is_empty() {
+                        for r in mut rows {
+                            if r.kind == "assistant" {
+                                if active_chunks.lookup(r.turn) is .Some(extra) { r.body.push(extra) }
+                            }
+                        }
+                    }
+                }
+                (rows, direction == .Before)
+            }
         }
-        .Page { direction, cursor } => {
-            let .Some(page_tid) = tid else { fail .Usage }
-            let pos = cursor.value
-            let end: u64 = if pos == 0 { std.i64.MAX.to_u64() } else { pos }
-            let rows = match direction {
-                .Before => sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id WHERE e.thread_id=$page_tid AND e.entry<$end ORDER BY e.entry DESC LIMIT $n".query_as<Hit>()?
-                .After => sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id WHERE e.thread_id=$page_tid AND e.entry>$pos ORDER BY e.entry LIMIT $n".query_as<Hit>()?
-                .At => sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id WHERE e.thread_id=$page_tid AND e.entry>=$pos ORDER BY e.entry LIMIT $n".query_as<Hit>()?
-                .Turn => sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id WHERE e.thread_id=$page_tid AND e.turn=$pos ORDER BY e.entry LIMIT $n".query_as<Hit>()?
-            }
-            if !active_chunks.is_empty() {
-                for r in mut rows {
-                    if r.kind == "assistant" {
-                        if active_chunks.lookup(r.turn) is .Some(extra) { r.body.push(extra) }
-                    }
-                }
-            }
-            (rows, direction == .Before)
+        let atts_by_cursor = batch_load_entry_attachments_tx(mut tx, hits.view_of())?
+        for i in 0..hits.len() {
+            let j = if reverse { hits.len() - i - 1 } else { i }
+            page.entries.push(hits[j].entry_value(atts_by_cursor)?)
         }
-    }
-    let atts_by_cursor = batch_load_entry_attachments(hits.view_of())?
-    for i in 0..hits.len() {
-        let j = if reverse { hits.len() - i - 1 } else { i }
-        page.entries.push(hits[j].entry_value(s.catalog, atts_by_cursor)?)
-    }
-    page
+        page
+    })?
 }

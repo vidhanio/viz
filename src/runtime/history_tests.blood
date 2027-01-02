@@ -105,7 +105,6 @@ priv fn fts_eval_sqlite_in_db(c: FtsSearchCase) -> Vec<str> needs { sql.Db, sql.
         seq += 1
     }
     let page = read_history(
-        store.snapshot()?,
         viz.core.Query {
             scope: .Thread(t1.thread),
             kind: .Search { term: c.query.clone() },
@@ -247,7 +246,6 @@ test "large transcript >500 prompt entries hydrates attachments cleanly in SQL_I
         })?
 
         let page = read_history(
-            store.snapshot()?,
             viz.core.Query { scope: .Thread(t1.thread), kind: .Page { direction: .Before }, limit: 1000u64 },
         )?
         assert(page.entries.len() == total_prompts)

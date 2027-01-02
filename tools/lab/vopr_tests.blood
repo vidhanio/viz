@@ -1010,6 +1010,14 @@ priv fn vopr_http_snapshot(srv: http.TestServer) -> Result<viz.core.Snapshot, Vo
     match snap_opt { .Some(s) => .Ok(s), .None => .Err(VoprErr { kind: "http_snapshot_decode", detail: "invalid snapshot JSON" }) }
 }
 
+priv fn vopr_parse_delta_seq(raw_id: str) -> Option<u64> {
+    let trimmed = raw_id.trim()
+    if (try std.text.split_once(trimmed, ":")) is .Ok(parts) {
+        return try std.num.parse_u64(parts.after.trim())
+    }
+    try std.num.parse_u64(trimmed)
+}
+
 priv fn vopr_drain_sse(
     mut w: VoprWorld,
     srv: http.TestServer,
@@ -1021,8 +1029,7 @@ priv fn vopr_drain_sse(
             if del.frame.event == "resync" {
                 w.c_live.observe(vopr_http_snapshot(srv)?)
             } else if del.frame.event == "delta" {
-                let seq_opt: Option<u64> = try std.num.parse_u64(del.frame.id)
-                let .Some(seq) = seq_opt else { return .Err(VoprErr { kind: "sse_bad_id", detail: "bad SSE id" }) }
+                let .Some(seq) = vopr_parse_delta_seq(del.frame.id) else { return .Err(VoprErr { kind: "sse_bad_id", detail: "bad SSE id" }) }
                 let .Ok(delta) = try std.json.decode<viz.core.Delta>(del.frame.data) else { return .Err(VoprErr { kind: "sse_bad_delta", detail: "bad SSE delta" }) }
                 if delta is .SteeringResolved { target, id, outcome, .. } { w.pending_steer_checks.push((target, id, outcome)) }
                 let from_seq = viz.core.SyncSeq { value: if seq > 0u64 { seq - 1u64 } else { 0u64 } }
@@ -1034,8 +1041,7 @@ priv fn vopr_drain_sse(
                 w.c_flaky.observe(vopr_http_snapshot(srv)?)
                 vopr_hit(drv, "flaky_ring_overflow")
             } else if del.frame.event == "delta" {
-                let fseq_opt: Option<u64> = try std.num.parse_u64(del.frame.id)
-                if fseq_opt is .Some(seq) && (try std.json.decode<viz.core.Delta>(del.frame.data)) is .Ok(delta) {
+                if vopr_parse_delta_seq(del.frame.id) is .Some(seq) && (try std.json.decode<viz.core.Delta>(del.frame.data)) is .Ok(delta) {
                     let from_seq = viz.core.SyncSeq { value: if seq > 0u64 { seq - 1u64 } else { 0u64 } }
                     w.c_flaky.apply_events(from_seq, viz.core.SyncSeq { value: seq }, [move delta])
                 }
@@ -1397,7 +1403,7 @@ priv fn vopr_execute_op(
                 let intent: viz.core.Intent = if kind_draw == 0u64 && w.projects.is_empty() {
                     .NewProject { name: "Proj-$step_idx", cwd: "/vopr" }
                 } else if kind_draw == 1u64 && w.bots.is_empty() {
-                    .CreateBot { project: .None, title: "Bot-$step_idx", cwd: "/vopr", instructions: "Always follow VOPR rules." }
+                    .CreateBot { project: .None, title: "Bot-$step_idx", cwd: .Some("/vopr"), instructions: "Always follow VOPR rules." }
                 } else if kind_draw == 2u64 {
                     .StartThread { title: "Beta-$step_idx", cwd: .Some("/vopr"), selection: .Some(viz.core.AgentSelection { harness: (try viz.core.HarnessName.parse("beta")).ok() }) }
                 } else {
@@ -1796,7 +1802,7 @@ priv fn vopr_run_memory_tape(
         http.SseHub.MemoryWithKey(viz.runtime.make_sse_hub_key(), http.SseHubConfig { max_pending_per_conn: 1024u64 }),
         viz.runtime.VizExchange(state),
     } {
-        let .Ok(srv) = try http.TestServer.new(http.Config { max_body: viz.runtime.VIZ_HTTP_MAX_BODY }) else {
+        let .Ok(srv) = try http.TestServer.new(http.Config { max_body: std.u64.MAX, max_chunked_wire: std.u64.MAX }) else {
             return vopr_fail(mut rt, "test_server_failed", "TestServer.new failed")
         }
         let _ = http.SseHub.subscribe(VOPR_LIVE_CONN, viz.runtime.SSE_EVENTS_TOPIC)
@@ -1968,7 +1974,7 @@ priv fn vopr_run_simdisk_tape(
                     http.SseHub.MemoryWithKey(sse_key, http.SseHubConfig { max_pending_per_conn: 1024u64 }),
                     viz.runtime.VizExchange(state),
                 } {
-                    let .Ok(srv) = try http.TestServer.new(http.Config { max_body: viz.runtime.VIZ_HTTP_MAX_BODY }) else {
+                    let .Ok(srv) = try http.TestServer.new(http.Config { max_body: std.u64.MAX, max_chunked_wire: std.u64.MAX }) else {
                         return vopr_fail(mut rt, "sd_test_srv", "TestServer.new failed")
                     }
                     let _ = http.SseHub.subscribe(VOPR_LIVE_CONN, viz.runtime.SSE_EVENTS_TOPIC)
@@ -2058,7 +2064,7 @@ priv fn vopr_run_simdisk_tape(
                 http.SseHub.MemoryWithKey(sse_key, http.SseHubConfig { max_pending_per_conn: 1024u64 }),
                 viz.runtime.VizExchange(state2),
             } {
-                let .Ok(srv2) = try http.TestServer.new(http.Config { max_body: viz.runtime.VIZ_HTTP_MAX_BODY }) else {
+                let .Ok(srv2) = try http.TestServer.new(http.Config { max_body: std.u64.MAX, max_chunked_wire: std.u64.MAX }) else {
                     return vopr_fail(mut rt, "sd_b2_srv", "boot2 TestServer failed")
                 }
                 let _ = http.SseHub.subscribe(VOPR_LIVE_CONN, viz.runtime.SSE_EVENTS_TOPIC)

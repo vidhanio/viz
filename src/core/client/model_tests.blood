@@ -173,11 +173,14 @@ test "Client.apply_events ignores deltas while awaiting resync snapshot" {
     assert(c.snapshot().revision == viz.core.Revision { value: 3 })
 }
 
-test "client delta validation, TurnChunk resync, TurnUpsert eviction, observe restart, install_task, and patch_page" {
+test "client delta validation, TurnChunk/TurnStatus resync, TurnUpsert eviction, observe restart, install_task, queue deltas, and stop targeting" {
     let machine = viz.core.Machine { value: 1 }
+    let inc1 = viz.core.EventIncarnation.parse(100u64)?
+    let inc2 = viz.core.EventIncarnation.parse(200u64)?
     let target = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
     let op1 = viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 }
     let op2 = viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 2 }
+    let op_missing = viz.core.Operation { session: viz.core.SessionId { value: 9 }, sequence: 99 }
     let t1 = viz.core.Turn {
         target, id: op1, prompt: "one", output: "ab",
         revision: viz.core.Revision { value: 1 }, accepted_at: viz.core.Timestamp { value: 1 },
@@ -189,6 +192,7 @@ test "client delta validation, TurnChunk resync, TurnUpsert eviction, observe re
     let c = Client.new(viz.core.SessionId { value: 1 }, machine)
     c.observe(viz.core.Snapshot {
         machine,
+        incarnation: inc1,
         revision: viz.core.Revision { value: 2 },
         sync_seq: viz.core.SyncSeq { value: 10 },
         catalog: viz.core.Catalog { threads: [viz.core.Conversation { target, title: "T" }] },
@@ -208,6 +212,7 @@ test "client delta validation, TurnChunk resync, TurnUpsert eviction, observe re
     // Re-sync cleanly.
     c.observe(viz.core.Snapshot {
         machine,
+        incarnation: inc1,
         revision: viz.core.Revision { value: 2 },
         sync_seq: viz.core.SyncSeq { value: 10 },
         catalog: viz.core.Catalog { threads: [viz.core.Conversation { target, title: "T" }] },
@@ -244,7 +249,8 @@ test "client delta validation, TurnChunk resync, TurnUpsert eviction, observe re
     assert(c.snapshot().tasks.len() == 1)
     assert(c.snapshot().tasks[0].status == .Running && c.snapshot().tasks[0].cancellable)
 
-    // 4. TurnChunk with offset mismatch triggers resync without advancing sync_seq.
+    // 4. TurnChunk with offset mismatch triggers resync WITHOUT corrupting streamed_chunks or advancing revision/sync_seq.
+    c.watch_chunks(.Some(op2))
     c.apply_events(
         viz.core.SyncSeq { value: 13 },
         viz.core.SyncSeq { value: 14 },
@@ -252,10 +258,30 @@ test "client delta validation, TurnChunk resync, TurnUpsert eviction, observe re
     )
     assert(c.needs_snapshot())
     assert(c.snapshot().sync_seq == viz.core.SyncSeq { value: 13 })
+    assert(c.snapshot().revision == viz.core.Revision { value: 3 })
+    assert(c.buffered_chunk_count() == 0)
 
-    // 5. Client.observe accepts server restart at same revision with sync_seq reset to 0.
+    // 5. TurnStatus for unknown turn triggers resync without advancing revision/sync_seq.
     c.observe(viz.core.Snapshot {
         machine,
+        incarnation: inc1,
+        revision: viz.core.Revision { value: 4 },
+        sync_seq: viz.core.SyncSeq { value: 13 },
+        catalog: viz.core.Catalog { threads: [viz.core.Conversation { target, title: "T" }] },
+        turns: [t2.clone()],
+    })
+    c.apply_events(
+        viz.core.SyncSeq { value: 13 },
+        viz.core.SyncSeq { value: 14 },
+        [viz.core.Delta.TurnStatus { revision: viz.core.Revision { value: 5 }, id: op_missing, status: .Completed }],
+    )
+    assert(c.needs_snapshot())
+    assert(c.snapshot().revision == viz.core.Revision { value: 4 })
+
+    // 6. Client.observe accepts server restart when incarnation changes even at same revision and lower sync_seq.
+    c.observe(viz.core.Snapshot {
+        machine,
+        incarnation: inc1,
         revision: viz.core.Revision { value: 4 },
         sync_seq: viz.core.SyncSeq { value: 13 },
         catalog: viz.core.Catalog { threads: [viz.core.Conversation { target, title: "T" }] },
@@ -263,15 +289,43 @@ test "client delta validation, TurnChunk resync, TurnUpsert eviction, observe re
     assert(!c.needs_snapshot())
     c.observe(viz.core.Snapshot {
         machine,
+        incarnation: inc2,
         revision: viz.core.Revision { value: 4 },
-        sync_seq: viz.core.SyncSeq { value: 0 },
+        sync_seq: viz.core.SyncSeq { value: 2 },
         catalog: viz.core.Catalog { threads: [viz.core.Conversation { target, title: "Restarted" }] },
+        turns: [t2.clone()],
     })
-    assert(c.snapshot().sync_seq == viz.core.SyncSeq { value: 0 })
+    assert(c.snapshot().incarnation == inc2)
+    assert(c.snapshot().sync_seq == viz.core.SyncSeq { value: 2 })
     assert(c.snapshot().catalog.threads[0].title == "Restarted")
 
-    // 6. patch_page advances page.revision to snap.revision.
-    let pg = viz.core.Page { revision: viz.core.Revision { value: 2 }, entries: [] }
-    patch_page(mut pg, c.snapshot())
-    assert(pg.revision == viz.core.Revision { value: 4 })
+    // 7. Client.stop pins Accepted turn BEFORE waiting queue items, and pins QueueId when only waiting.
+    let q1 = viz.core.QueueItem {
+        id: viz.core.QueueId { value: 7 }, target, operation: op1, prompt: "q",
+        mode: .Queue, state: .Waiting, accepted_at: viz.core.Timestamp { value: 3 },
+    }
+    c.apply_events(
+        viz.core.SyncSeq { value: 2 },
+        viz.core.SyncSeq { value: 3 },
+        [viz.core.Delta.QueueInserted { revision: viz.core.Revision { value: 5 }, item: q1.clone() }],
+    )
+    let stop_turn = c.stop(target.thread)?
+    assert(stop_turn.intent == .Stop { thread: target.thread, op: .Some(op2), queue_id: .None })
+
+    // Mark turn completed; now stop targets the waiting QueueId.
+    c.apply_events(
+        viz.core.SyncSeq { value: 3 },
+        viz.core.SyncSeq { value: 4 },
+        [viz.core.Delta.TurnStatus { revision: viz.core.Revision { value: 6 }, id: op2, status: .Completed }],
+    )
+    let stop_q = c.stop(target.thread)?
+    assert(stop_q.intent == .Stop { thread: target.thread, op: .None, queue_id: .Some(q1.id) })
+
+    // QueueRemoved removes q1.
+    c.apply_events(
+        viz.core.SyncSeq { value: 4 },
+        viz.core.SyncSeq { value: 5 },
+        [viz.core.Delta.QueueRemoved { revision: viz.core.Revision { value: 7 }, target, id: q1.id }],
+    )
+    assert(c.snapshot().queue.is_empty())
 }

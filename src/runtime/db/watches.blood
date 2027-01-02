@@ -110,13 +110,12 @@ priv fn load_watch_tx(mut tx: sql.Tx, wid: u64) -> Option<viz.core.WatchInfo> ne
     }).normalized())
 }
 
-priv fn enqueue_wakeup_if_eligible_tx(
+fn enqueue_wakeup_if_eligible_tx(
     mut tx: sql.Tx,
     subscriber: viz.core.Target,
     source: viz.core.Target,
     revision: viz.core.Revision,
     trigger: viz.core.WakeupTrigger,
-    watch_id: Option<u64>,
     summary: str,
     at: viz.core.Timestamp,
 ) needs { sql.Db } fails { sql.Error } {
@@ -129,9 +128,9 @@ priv fn enqueue_wakeup_if_eligible_tx(
     let ts = at.value
     let _ = tx.exec(sql"""
 INSERT OR IGNORE INTO pending_wakeups(
-    subscriber_thread, source_thread, revision, trigger_kind, watch_id, summary, created_at
+    subscriber_thread, source_thread, revision, trigger_kind, summary, created_at
 )
-SELECT $st, $src_t, $rev, $trig, $watch_id, $summary, $ts
+SELECT $st, $src_t, $rev, $trig, $summary, $ts
 WHERE NOT EXISTS (
     SELECT 1 FROM wakeup_deliveries
     WHERE subscriber_thread=$st AND source_thread=$src_t AND revision=$rev AND trigger_kind=$trig
@@ -150,14 +149,14 @@ fn apply_child_events_tx(
     for (source, revision, trigger, summary, at) in events {
         if resolve_thread_tx(mut tx, source.thread)? != .Some(source) { continue }
         if !trigger.is_child_event() {
-            enqueue_wakeup_if_eligible_tx(mut tx, source, source, revision, trigger, .None, summary, at)?
+            enqueue_wakeup_if_eligible_tx(mut tx, source, source, revision, trigger, summary, at)?
             continue
         }
         let src_tid = source.thread.value
         if tx.query_opt<ParentInfoRow>(sql"SELECT parent_id, project_id FROM threads WHERE id=$src_tid")? is .Some(pinfo) {
             if pinfo.parent_id is .Some(parent_tid) {
                 let parent_target = target_from_cols(pinfo.project_id, parent_tid)
-                enqueue_wakeup_if_eligible_tx(mut tx, parent_target, source, revision, trigger, .None, summary, at)?
+                enqueue_wakeup_if_eligible_tx(mut tx, parent_target, source, revision, trigger, summary, at)?
             }
         }
         let matches = tx.query_as<ActiveWatchMatchRow>(sql"SELECT w.id, sub.project_id AS subscriber_project, w.subscriber_thread, w.mode, wt.observed FROM watches w JOIN watch_targets wt ON wt.watch_id = w.id JOIN threads sub ON sub.id = w.subscriber_thread WHERE w.active = 1 AND wt.target_thread = $src_tid ORDER BY w.id ASC")?
@@ -177,7 +176,7 @@ fn apply_child_events_tx(
                 let _ = tx.exec(sql"UPDATE watches SET active=0 WHERE id=$wid")?
                 changed = true
                 let sub_target = target_from_cols(m.subscriber_project, m.subscriber_thread)
-                enqueue_wakeup_if_eligible_tx(mut tx, sub_target, source, revision, trigger, .Some(wid), summary, at)?
+                enqueue_wakeup_if_eligible_tx(mut tx, sub_target, source, revision, trigger, summary, at)?
             }
             if changed && !dirty_watch_ids.contains(wid) {
                 dirty_watch_ids.push(wid)
@@ -274,7 +273,7 @@ priv fn tx_relay_message(
         at: now,
     }
     index_relayed_message(mut tx, op, msg)?
-    enqueue_wakeup_if_eligible_tx(mut tx, to_target, from_target, revision, .DirectMessage, .None, body, now)?
+    enqueue_wakeup_if_eligible_tx(mut tx, to_target, from_target, revision, .DirectMessage, body, now)?
     TxMutation {
         deltas: [.Revision(revision)],
     }
@@ -301,14 +300,25 @@ LIMIT 1
 """.scalar_opt<u64>()?.is_some()
 }
 
+priv fn format_wakeup_item(r: PendingWakeupRow) -> str {
+    match (try wakeup_trigger_from_str(r.trigger_kind)) {
+        .Ok(.DirectMessage) => format_relayed_message_body(viz.core.Thread { value: r.source_thread }, r.summary)
+        _ => r.summary.clone()
+    }
+}
+
 priv fn format_wakeup_batch(rows: [PendingWakeupRow]) -> str {
     if rows.is_empty() { return "" }
     if rows.len == 1 {
-        return "[Wakeup] ${rows[0].summary}"
+        let r = rows[0]
+        if (try wakeup_trigger_from_str(r.trigger_kind)) == .Ok(.DirectMessage) {
+            return "[Wakeup from thread ${r.source_thread}] ${r.summary}"
+        }
+        return "[Wakeup] ${r.summary}"
     }
     let out = "[Wakeups (${rows.len})]\n"
     for r in rows {
-        out.push("- ${r.summary}\n")
+        out.push("- ${format_wakeup_item(r)}\n")
     }
     out.trim().clone()
 }
@@ -344,13 +354,13 @@ LIMIT 1
             if dispatch_deltas.is_empty() {
                 fail .Internal
             }
-            for item in items {
-                let src = item.source_thread
-                let irev = item.revision
-                let trig = item.trigger_kind
-                let _ = tx.exec(sql"INSERT OR IGNORE INTO wakeup_deliveries(subscriber_thread, source_thread, revision, trigger_kind) VALUES($st,$src,$irev,$trig)")?
-                let _ = tx.exec(sql"DELETE FROM pending_wakeups WHERE subscriber_thread=$st AND source_thread=$src AND revision=$irev AND trigger_kind=$trig")?
-            }
+            let _ = tx.exec(sql"""
+INSERT OR IGNORE INTO wakeup_deliveries(subscriber_thread, source_thread, revision, trigger_kind)
+SELECT subscriber_thread, source_thread, revision, trigger_kind
+FROM pending_wakeups
+WHERE subscriber_thread=$st
+""")?
+            let _ = tx.exec(sql"DELETE FROM pending_wakeups WHERE subscriber_thread=$st")?
             .Some((subscriber, dispatch_deltas))
         })?
         let .Some((subscriber, deltas)) = next_res else { break }

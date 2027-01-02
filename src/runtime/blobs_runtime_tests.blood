@@ -201,7 +201,7 @@ test "identical bytes preserve per-occurrence filename and MIME across show, que
                     machine, intent: .Queue { thread: t1.thread, prompt: "queued compare", attachments: [viz.core.AttachmentSlot { position: 0, blob: q_ref }] },
                 }, rt_blob_ts(5))?.result is .Accepted(_))
 
-                let page = read_history(r.store.snapshot()?, viz.core.Query { scope: .Thread(t1.thread), kind: .Page { direction: .Before }, limit: 10 })?
+                let page = read_history(viz.core.Query { scope: .Thread(t1.thread), kind: .Page { direction: .Before }, limit: 10 })?
                 assert(page.entries[0].attachments.len() == 3)
                 assert(page.entries[0].attachments[0].blob.filename == "before.txt" && page.entries[0].attachments[0].blob.size_bytes == shared_bytes.len())
                 assert(page.entries[0].attachments[1].blob.filename == "after.md" && page.entries[0].attachments[1].blob.mime == "text/markdown")

@@ -186,7 +186,7 @@ priv fn drt_bind_bot(mut r: viz.runtime.Runtime, profile: str, paused: bool = fa
         drt_cmd(1u64, .CreateBot {
             project: .None,
             title: "Ops Bot",
-            cwd: "",
+            cwd: .None,
             instructions: "",
             connectors: [viz.core.ConnectorRef { kind: .Discord, profile: viz.core.ConnectorProfile.parse(profile)? }],
         }),

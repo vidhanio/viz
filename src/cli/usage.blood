@@ -23,7 +23,7 @@ priv fn render_usage_human(out: viz.core.UsageSummary) -> str {
     text
 }
 
-fn usage_command(scope: TargetScope, json: bool, mut link: viz.runtime.HttpClient, mut c: viz.core.client.Client) needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
+fn usage_command(scope: TargetScope, json: bool, mut link: viz.runtime.HttpClient, mut c: viz.core.client.Client) needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
     let wire_scope: viz.core.Scope = match scope {
         .All => .All
         .Thread(key) => .Thread(c.locate(key.as_key())?.thread)

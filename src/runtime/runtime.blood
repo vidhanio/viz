@@ -99,7 +99,20 @@ pub fn Runtime.open_memory(
 
 pub fn Runtime.machine(r: Runtime) -> viz.core.Machine { r.store.machine() }
 pub fn Runtime.instance(r: Runtime) -> viz.core.StoreId { r.store.instance() }
+pub fn Runtime.incarnation(r: Runtime) -> viz.core.EventIncarnation { r.store.incarnation() }
 pub fn Runtime.sync_seq(r: Runtime) -> viz.core.SyncSeq { r.store.sync_seq() }
+
+pub fn Runtime.active_turn_status(r: Runtime, op: viz.core.Operation) -> Option<viz.core.Status> needs { sql.Db } fails { Error } {
+    r.store.active_turn_status(op) catch { _ => fail Error.Storage }
+}
+
+pub fn Runtime.thread_runtime_meta(r: Runtime, target: viz.core.Target) -> Option<ThreadRuntimeMeta> needs { sql.Db } fails { Error } {
+    r.store.thread_runtime_meta(target) catch { _ => fail Error.Storage }
+}
+
+pub fn Runtime.ready_unattempted_turns(r: Runtime) -> Vec<ReadyTurnDispatch> needs { sql.Db } fails { Error } {
+    r.store.ready_unattempted_turns() catch { _ => fail Error.Storage }
+}
 pub fn Runtime.blobs_clone(r: Runtime) -> BlobStore { r.blobs.clone() }
 pub fn Runtime.agents_view(r: Runtime) -> view viz.core.AgentCatalog from { r } { r.store.agents_view() }
 
@@ -177,8 +190,7 @@ pub fn Runtime.submit_internal(
 pub fn Runtime.query_page(r: Runtime, q: viz.core.Query) -> viz.core.Page needs { sql.Db } fails { Error, std.Malformed } {
     let allowed = r.store.allows_query(q) catch { _ => fail Error.Storage }
     if !allowed { fail std.Malformed { at: 0 } }
-    let snap = r.snapshot()?
-    read_history(snap, q) catch { _ => fail Error.Storage }
+    read_history(q) catch { _ => fail Error.Storage }
 }
 
 pub fn Runtime.usage_report(r: Runtime, scope: viz.core.Scope) -> viz.core.UsageSnapshot needs { sql.Db } fails { Error } {
@@ -245,11 +257,6 @@ pub fn Runtime.tick_timers(
         .Ok(fired) => fired
         .Err(_) => fail Error.Storage
     }
-}
-
-/// Computes nanoseconds until the next timer is due (respecting transient timezone retry backoff).
-pub fn Runtime.next_timer_wait_ns(r: Runtime, mono_now: u64, wall_now: viz.core.Timestamp) -> Option<u64> needs { sql.Db } {
-    (try r.store.next_timer_wait_ns(mono_now, wall_now, r.zones, r.tz_retry_after)).ok() ?? .None
 }
 
 pub fn Runtime.drain_wakeups(
@@ -361,7 +368,7 @@ pub fn Runtime.cleanup_blobs(
     retention_ns: u64,
     now: viz.core.Timestamp,
 ) -> Result<(u64, u64), viz.core.BlobError> needs { sql.Db, std.sys.Fs } fails { Error } {
-    let .Ok((eligible, _)) = try list_eligible_unreferenced_blobs(retention_ns, now) else { fail .Storage }
+    let .Ok(eligible) = try list_eligible_unreferenced_blobs(retention_ns, now) else { fail .Storage }
     if (try delete_blob_metadata_rows(eligible.view_of())).is_err() { fail .Storage }
     let .Ok(known) = try load_all_blob_digests() else { fail .Storage }
     let unlinked: u64 = 0u64
@@ -400,7 +407,7 @@ priv fn valid_directory(cmd: viz.core.Command) -> bool needs { std.sys.Fs } {
         .StartThread { cwd: .Some(cwd), .. } => cwd.clone()
         .MoveProject { cwd, .. } => cwd.clone()
         .MoveThread { cwd: .Some(cwd), .. } => cwd.clone()
-        .CreateBot { cwd, .. } => cwd.clone()
+        .CreateBot { cwd: .Some(cwd), .. } => cwd.clone()
         _ => return true
     }
     if path.is_empty() { return true }

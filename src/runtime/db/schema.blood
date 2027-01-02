@@ -92,6 +92,7 @@ CREATE TABLE queue (
 ) STRICT;
 CREATE INDEX queue_by_thread ON queue(thread_id, position);
 CREATE INDEX queue_by_state ON queue(state, thread_id, position);
+CREATE UNIQUE INDEX queue_one_steering ON queue(thread_id) WHERE state = 'steering';
 CREATE TABLE questions (
     id INTEGER PRIMARY KEY,
     thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
@@ -140,6 +141,7 @@ CREATE TABLE watches (
     mode TEXT NOT NULL CHECK (mode IN ('all','any')),
     active INTEGER NOT NULL CHECK (active IN (0, 1))
 ) STRICT;
+CREATE INDEX watches_by_subscriber ON watches(subscriber_thread, id);
 CREATE TABLE watch_targets (
     watch_id INTEGER NOT NULL REFERENCES watches(id) ON DELETE CASCADE,
     target_thread INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
@@ -160,7 +162,6 @@ CREATE TABLE pending_wakeups (
     source_thread INTEGER NOT NULL,
     revision INTEGER NOT NULL,
     trigger_kind TEXT NOT NULL CHECK (trigger_kind IN ('completed','cancelled','interrupted','question','direct-message')),
-    watch_id INTEGER,
     summary TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     UNIQUE(subscriber_thread, source_thread, revision, trigger_kind)

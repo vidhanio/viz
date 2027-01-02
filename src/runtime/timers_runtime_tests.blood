@@ -99,11 +99,10 @@ test "Runtime.tick_timers backs off overdue repeating timer on transient EIO and
             provide { TransientZoneFs(true, dir.path(), zone_file) } {
                 assert(r.tick_timers(due, mono0)?.is_empty())
                 assert(!r.store.missing_zones.contains(tz))
-                assert(r.next_timer_wait_ns(mono0, due) == .Some(TZ_TRANSIENT_RETRY_NS))
-                assert(r.next_timer_wait_ns(mono0 + 2_000_000_000u64, due) == .Some(TZ_TRANSIENT_RETRY_NS - 2_000_000_000u64))
+                assert(r.tz_retry_after.lookup(tz) == .Some(mono0 + TZ_TRANSIENT_RETRY_NS))
 
                 assert(r.tick_timers(due, mono0 + 2_000_000_000u64)?.is_empty())
-                assert(r.next_timer_wait_ns(mono0 + 2_000_000_000u64, due) == .Some(TZ_TRANSIENT_RETRY_NS - 2_000_000_000u64))
+                assert(r.tz_retry_after.lookup(tz) == .Some(mono0 + TZ_TRANSIENT_RETRY_NS))
             }
 
             provide { TransientZoneFs(false, dir.path(), zone_file) } {

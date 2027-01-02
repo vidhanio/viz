@@ -63,16 +63,19 @@ test "blob store validates explicit_mime and filename" {
         let store = BlobStore.new("/blobs-sec")
         let data = std.bytes.of_str("hello blob")
 
-        // Invalid explicit MIME values rejected.
-        assert (try store.put_bytes(data, "ok.txt", .Some(""))) == .Err(.Io)
-        assert (try store.put_bytes(data, "ok.txt", .Some("not-a-mime"))) == .Err(.Io)
-        assert (try store.put_bytes(data, "ok.txt", .Some("text/plain\r\nX-Bad: 1"))) == .Err(.Io)
-        assert (try store.put_bytes(data, "ok.txt", .Some("text/plain; evil"))) == .Err(.Io)
+        // Invalid explicit MIME values rejected with typed BlobError.InvalidMime (HTTP 400).
+        assert (try store.put_bytes(data, "ok.txt", .Some(""))) == .Err(.InvalidMime)
+        assert (try store.put_bytes(data, "ok.txt", .Some("not-a-mime"))) == .Err(.InvalidMime)
+        assert (try store.put_bytes(data, "ok.txt", .Some("text/plain\r\nX-Bad: 1"))) == .Err(.InvalidMime)
+        assert (try store.put_bytes(data, "ok.txt", .Some("text/plain; evil"))) == .Err(.InvalidMime)
 
-        // Invalid filenames rejected.
-        assert (try store.put_bytes(data, "../escape.txt", .None)) == .Err(.Io)
-        assert (try store.put_bytes(data, "sub/file.txt", .None)) == .Err(.Io)
-        assert (try store.put_bytes(data, "bad\nname.txt", .None)) == .Err(.Io)
+        // Invalid filenames (including blank and `"`) rejected with typed BlobError.InvalidFilename (HTTP 400).
+        assert (try store.put_bytes(data, "", .None)) == .Err(.InvalidFilename)
+        assert (try store.put_bytes(data, "   ", .None)) == .Err(.InvalidFilename)
+        assert (try store.put_bytes(data, "bad\"name.txt", .None)) == .Err(.InvalidFilename)
+        assert (try store.put_bytes(data, "../escape.txt", .None)) == .Err(.InvalidFilename)
+        assert (try store.put_bytes(data, "sub/file.txt", .None)) == .Err(.InvalidFilename)
+        assert (try store.put_bytes(data, "bad\nname.txt", .None)) == .Err(.InvalidFilename)
 
         // Existing valid blob is preserved across duplicate put_bytes calls.
         let b1 = store.put_bytes(data, "ok.txt", .Some("text/plain"))?

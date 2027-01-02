@@ -9,7 +9,7 @@ pub struct Store {
     priv cwd: str
     priv agents: viz.core.AgentCatalog = viz.core.AgentCatalog {}
     priv ephemeral: EphemeralActivity = EphemeralActivity {}
-    priv events: EventLog = EventLog {}
+    priv events: EventLog
     priv crons: Map<viz.core.TimerId, schedule.CronSchedule> = Map.new()
     priv missing_zones: Set<str> = Set.new()
 }
@@ -98,6 +98,8 @@ pub fn Store.open(
 ) -> Store needs { sql.Db, sql.sqlite.Sqlite, std.sys.Random } fails { sql.Error } {
     sql.sqlite.Sqlite.pragma_exec("busy_timeout = 5000")?
     sql.sqlite.Sqlite.pragma_exec("foreign_keys = ON")?
+    let .Ok(inc_bytes) = try std.sys.Random.bytes(8) else { fail .Internal }
+    let incarnation = viz.core.EventIncarnation.from_random_u64(std.bytes.load_u64_be(inc_bytes, 0))
     if existed {
         let has_head = sql"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='head'".scalar<u64>()? == 1
         if has_head {
@@ -108,7 +110,7 @@ pub fn Store.open(
                 sql.sqlite.Sqlite.pragma_exec("journal_mode = WAL")?
                 let _ = sql.migrate([sql.Migration { version: 1, name: MIGRATION_NAME, up: SCHEMA }])?
                 let ephemeral = EphemeralActivity {}
-                for row in (sql"SELECT t.project_id, tu.thread_id, t.harness, t.model, t.effort FROM turns tu JOIN threads t ON t.id = tu.thread_id WHERE tu.status IN ('running', 'stopping')".query_as<ActiveTurnSelRow>()?) {
+                for row in (sql"SELECT t.project_id, tu.thread_id, t.harness, t.model, t.effort FROM turns tu JOIN threads t ON t.id = tu.thread_id WHERE tu.pending = 1 AND tu.status IN ('running', 'stopping')".query_as<ActiveTurnSelRow>()?) {
                     let target = target_from_cols(row.project_id, row.thread_id)
                     let next_sel = parse_selection_cols(row.harness, row.model, row.effort)?
                     let _ = ephemeral.set_active_selection(target, .Some(agents.effective_selection(next_sel)))
@@ -119,6 +121,7 @@ pub fn Store.open(
                     cwd: head.cwd,
                     agents: agents.clone(),
                     ephemeral,
+                    events: EventLog.new(incarnation),
                 }
             }
         }
@@ -141,11 +144,13 @@ pub fn Store.open(
         instance,
         cwd: cwd.clone(),
         agents: agents.clone(),
+        events: EventLog.new(incarnation),
     }
 }
 
 pub fn Store.machine(s: Store) -> viz.core.Machine { s.machine }
 pub fn Store.instance(s: Store) -> viz.core.StoreId { s.instance }
+pub fn Store.incarnation(s: Store) -> viz.core.EventIncarnation { s.events.incarnation() }
 pub fn Store.sync_seq(s: Store) -> viz.core.SyncSeq { s.events.seq() }
 pub fn Store.agents_view(s: Store) -> view viz.core.AgentCatalog from { s } { s.agents }
 pub fn Store.tasks_view(s: Store) -> [viz.core.BackgroundTask] from { s } { s.ephemeral.tasks_view() }
@@ -189,13 +194,60 @@ pub fn Store.revision(s: Store) -> viz.core.Revision needs { sql.Db } fails { sq
 /// Single indexed read-only probe used by `VizTicker.on_tick` so idle ticks avoid write
 /// transactions and redundant per-subsystem scans.
 pub fn Store.tick_probe(s: Store, now: viz.core.Timestamp) -> TickProbe needs { sql.Db } fails { sql.Error } {
-    let _ = s.machine
     let now_val = now.value
+    if s.missing_zones.is_empty() {
+        return sql"""
+SELECT
+    EXISTS(
+        SELECT 1 FROM timers tm
+        JOIN threads t ON t.id = tm.thread_id
+        WHERE tm.next_due <= $now_val
+          AND NOT (tm.kind = 'once' AND t.halted = 1)
+    ) AS has_due_timer,
+    EXISTS(
+        SELECT 1 FROM pending_wakeups pw
+        JOIN threads t ON t.id = pw.subscriber_thread
+        WHERE t.archived = 0 AND t.paused = 0 AND t.halted = 0
+    ) AS has_wakeup,
+    EXISTS(
+        SELECT 1 FROM queue q
+        JOIN threads t ON t.id = q.thread_id
+        WHERE q.state = 'waiting'
+          AND t.archived = 0
+          AND t.halted = 0
+          AND NOT EXISTS (SELECT 1 FROM turns tu WHERE tu.pending = 1 AND tu.thread_id = q.thread_id)
+          AND NOT EXISTS (SELECT 1 FROM queue qs WHERE qs.state = 'steering' AND qs.thread_id = q.thread_id)
+          AND NOT EXISTS (SELECT 1 FROM questions qu WHERE qu.status = 'pending' AND qu.thread_id = q.thread_id)
+    ) AS has_waiting_queue,
+    EXISTS(SELECT 1 FROM turns WHERE pending = 1 AND attempted = 0) AS has_unattempted_turn
+""".query_one<TickProbe>()?
+    }
+    let missing_vec: Vec<str> = [z.clone() for z in s.missing_zones.items_view()]
+    let missing_list = sql.list(missing_vec.view_of())
     sql"""
 SELECT
-    EXISTS(SELECT 1 FROM timers WHERE next_due <= $now_val) AS has_due_timer,
-    EXISTS(SELECT 1 FROM pending_wakeups pw JOIN threads t ON t.id = pw.subscriber_thread WHERE t.archived = 0 AND t.paused = 0 AND t.halted = 0) AS has_wakeup,
-    EXISTS(SELECT 1 FROM queue WHERE state = 'waiting') AS has_waiting_queue,
+    EXISTS(
+        SELECT 1 FROM timers tm
+        JOIN threads t ON t.id = tm.thread_id
+        WHERE tm.next_due <= $now_val
+          AND NOT (tm.kind = 'once' AND t.halted = 1)
+          AND NOT (tm.kind = 'repeating' AND tm.tz IN $missing_list)
+    ) AS has_due_timer,
+    EXISTS(
+        SELECT 1 FROM pending_wakeups pw
+        JOIN threads t ON t.id = pw.subscriber_thread
+        WHERE t.archived = 0 AND t.paused = 0 AND t.halted = 0
+    ) AS has_wakeup,
+    EXISTS(
+        SELECT 1 FROM queue q
+        JOIN threads t ON t.id = q.thread_id
+        WHERE q.state = 'waiting'
+          AND t.archived = 0
+          AND t.halted = 0
+          AND NOT EXISTS (SELECT 1 FROM turns tu WHERE tu.pending = 1 AND tu.thread_id = q.thread_id)
+          AND NOT EXISTS (SELECT 1 FROM queue qs WHERE qs.state = 'steering' AND qs.thread_id = q.thread_id)
+          AND NOT EXISTS (SELECT 1 FROM questions qu WHERE qu.status = 'pending' AND qu.thread_id = q.thread_id)
+    ) AS has_waiting_queue,
     EXISTS(SELECT 1 FROM turns WHERE pending = 1 AND attempted = 0) AS has_unattempted_turn
 """.query_one<TickProbe>()?
 }
@@ -214,6 +266,7 @@ pub fn Store.snapshot(s: Store) -> viz.core.Snapshot needs { sql.Db } fails { sq
             catalog,
             agents: s.agents.clone(),
             machine: s.machine,
+            incarnation: s.events.incarnation(),
             revision: rev,
             sync_seq: s.events.seq(),
             turns,
@@ -595,7 +648,7 @@ pub fn Store.submit(
                 .Restore(thread) =>
                     tx_set_archived(mut tx, thread, false, new_rev, s.ephemeral)?
                 .Delete { target, seen } =>
-                    tx_delete(mut tx, s.cwd, target, seen, current_rev, new_rev, s.ephemeral)?
+                    tx_delete(mut tx, s.cwd, target, seen, current_rev, new_rev, now, s.ephemeral)?
                 .Select { thread, selection } =>
                     tx_select(mut tx, s.agents, thread, selection, new_rev, s.ephemeral)?
                 .Send { thread, prompt, attachments } =>
@@ -608,8 +661,8 @@ pub fn Store.submit(
                     tx_promote(mut tx, s.agents, thread, qid_opt, new_rev, s.ephemeral)?
                 .EditQueue { thread, id: qid, prompt, attachments } =>
                     tx_edit_queue(mut tx, thread, qid, prompt, attachments, new_rev, blobs_ok)?
-                .Stop { thread, op } =>
-                    tx_stop(mut tx, thread, op, new_rev, now, s.ephemeral)?
+                .Stop { thread, op, queue_id } =>
+                    tx_stop(mut tx, thread, op, queue_id, new_rev, now, s.ephemeral)?
                 .StopTree(thread) =>
                     tx_stop_tree(mut tx, thread, new_rev, now, s.ephemeral)?
                 .Answer { thread, question, value } =>
@@ -856,29 +909,25 @@ fn canonicalize_command_blobs(cmd: viz.core.Command) -> (viz.core.Command, bool)
 fn list_eligible_unreferenced_blobs(
     retention_ns: u64,
     now: viz.core.Timestamp,
-) -> (Vec<viz.core.BlobDigest>, u64) needs { sql.Db } fails { sql.Error } {
-    let referenced = Set.new<viz.core.BlobDigest>()
-    for row in (sql"""
-SELECT digest FROM entry_attachments
-UNION SELECT digest FROM turn_attachments
-UNION SELECT digest FROM queue_attachments
-""".query_as<DigestRow>()?) {
-        if (try viz.core.BlobDigest.parse(row.digest)) is .Ok(d) {
-            let _ = referenced.insert(move d)
+) -> Vec<viz.core.BlobDigest> needs { sql.Db } fails { sql.Error } {
+    if now.value < retention_ns { return [] }
+    let cutoff = now.value - retention_ns
+    let rows = sql"""
+SELECT b.digest
+FROM blobs b
+WHERE b.created_at <= $cutoff
+  AND NOT EXISTS (SELECT 1 FROM entry_attachments ea WHERE ea.digest = b.digest)
+  AND NOT EXISTS (SELECT 1 FROM turn_attachments ta WHERE ta.digest = b.digest)
+  AND NOT EXISTS (SELECT 1 FROM queue_attachments qa WHERE qa.digest = b.digest)
+ORDER BY b.digest ASC
+""".query_as<DigestRow>()?
+    let eligible: Vec<viz.core.BlobDigest> = Vec.with_capacity(rows.len())
+    for row in rows {
+        if (try viz.core.BlobDigest.parse(row.digest)) is .Ok(digest) {
+            eligible.push(move digest)
         }
     }
-    let rows = sql"SELECT digest, size, mime, filename, created_at FROM blobs".query_as<BlobMetaRow>()?
-    let eligible: Vec<viz.core.BlobDigest> = []
-    for row in rows {
-        let .Ok(digest) = try viz.core.BlobDigest.parse(row.digest) else { continue }
-        if referenced.contains(digest) { continue }
-        if now.value < row.created_at { continue }
-        if now.value - row.created_at < retention_ns { continue }
-        eligible.push(move digest)
-    }
-    eligible.sort()
-    let retained_est = if rows.len() >= eligible.len() { rows.len() - eligible.len() } else { 0u64 }
-    (eligible, retained_est)
+    eligible
 }
 
 fn delete_blob_metadata_rows(digests: [viz.core.BlobDigest]) needs { sql.Db } fails { sql.Error } {

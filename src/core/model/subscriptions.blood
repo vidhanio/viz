@@ -45,11 +45,13 @@ pub fn is_valid_external_user_id(raw: str) -> bool {
 pub fn is_valid_upload_filename(raw: str) -> bool {
     let n = raw.len()
     if n == 0u64 || raw == "." || raw == ".." { return false }
+    let has_non_space = false
     for i in 0u64..n {
         let b = raw.byte(i)
-        if b < 0x20u8 || b == 0x7fu8 || b == '/' || b == '\\' { return false }
+        if b < 0x20u8 || b == 0x7fu8 || b == '/' || b == '\\' || b == '"' { return false }
+        if b != ' ' { has_non_space = true }
     }
-    true
+    has_non_space
 }
 
 /// Strictly positive `u64` (`!= 0`).
@@ -111,11 +113,33 @@ pub fn ExternalUserId.parse(raw: str) -> ExternalUserId fails { std.Malformed } 
     ExternalUserId { value: ExternalUserIdStr(raw.clone()) }
 }
 
-/// Validated Discord channel snowflake identifier (strictly `> 0`).
+priv fn snowflake_to_json(val: PositiveU64, mut out: [u8], mut at: u64) {
+    "$val".to_json(mut out, mut at)
+}
+
+priv fn snowflake_from_json_at(bytes: [u8], mut at: u64, depth: u64, expected: str) -> PositiveU64 fails { std.json.Bad } {
+    let start = at
+    let text: str = std.Json.from_json_at(bytes, mut at, depth)?
+    parse_snowflake_u64(text) catch {
+        std.Malformed { .. } => fail std.json.Bad { at: start, expected: expected.clone(), found: .Str }
+    }
+}
+
+/// Validated Discord channel snowflake identifier (strictly `> 0`), serialized as a JSON decimal string.
 @sealed
-@derive(Copy, Eq, Ord, Hash, Show, std.Json)
-@std.Json(transparent)
+@derive(Copy, Eq, Ord, Hash, Show)
 pub struct DiscordChannelId { pub value: PositiveU64 }
+
+impl std.Json for DiscordChannelId {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { snowflake_to_json(x.value, mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        DiscordChannelId { value: snowflake_from_json_at(bytes, mut at, depth, "a Discord channel ID snowflake string")? }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "a Discord channel ID snowflake string", found: .Missing }
+    }
+}
 
 pub fn DiscordChannelId.parse(raw: u64) -> DiscordChannelId fails { std.Malformed } {
     if raw == 0u64 { fail std.Malformed { at: 0 } }
@@ -134,11 +158,21 @@ impl cli.Value for DiscordChannelId {
     fn choices() -> Vec<str> { [] }
 }
 
-/// Validated Discord message snowflake identifier (strictly `> 0`).
+/// Validated Discord message snowflake identifier (strictly `> 0`), serialized as a JSON decimal string.
 @sealed
-@derive(Copy, Eq, Ord, Hash, Show, std.Json)
-@std.Json(transparent)
+@derive(Copy, Eq, Ord, Hash, Show)
 pub struct DiscordMessageId { pub value: PositiveU64 }
+
+impl std.Json for DiscordMessageId {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { snowflake_to_json(x.value, mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        DiscordMessageId { value: snowflake_from_json_at(bytes, mut at, depth, "a Discord message ID snowflake string")? }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "a Discord message ID snowflake string", found: .Missing }
+    }
+}
 
 pub fn DiscordMessageId.parse(raw: u64) -> DiscordMessageId fails { std.Malformed } {
     if raw == 0u64 { fail std.Malformed { at: 0 } }
@@ -157,11 +191,21 @@ impl cli.Value for DiscordMessageId {
     fn choices() -> Vec<str> { [] }
 }
 
-/// Validated Discord user snowflake identifier (strictly `> 0`).
+/// Validated Discord user snowflake identifier (strictly `> 0`), serialized as a JSON decimal string.
 @sealed
-@derive(Copy, Eq, Ord, Hash, Show, std.Json)
-@std.Json(transparent)
+@derive(Copy, Eq, Ord, Hash, Show)
 pub struct DiscordUserId { pub value: PositiveU64 }
+
+impl std.Json for DiscordUserId {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { snowflake_to_json(x.value, mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        DiscordUserId { value: snowflake_from_json_at(bytes, mut at, depth, "a Discord user ID snowflake string")? }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "a Discord user ID snowflake string", found: .Missing }
+    }
+}
 
 pub fn DiscordUserId.parse(raw: u64) -> DiscordUserId fails { std.Malformed } {
     if raw == 0u64 { fail std.Malformed { at: 0 } }

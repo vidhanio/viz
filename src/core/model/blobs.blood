@@ -50,6 +50,8 @@ pub enum BlobError {
     NotFound
     DigestMismatch
     InvalidDigest
+    InvalidFilename
+    InvalidMime
     EmptyInput
     Io
 }

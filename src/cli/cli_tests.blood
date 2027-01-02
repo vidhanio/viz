@@ -278,7 +278,7 @@ test "uncertain worktree admission preserves worktree when server drops after St
             assert(std.r#test.wait_until(std.time.seconds(5), std.time.millis(5)) {
                 (try std.sys.Fs.exists(cli_sock)).ok() ?? false
             })
-            let run_res: Result<(u8, str), str> = provide { std.sys.Stdio.Capture } {
+            let run_res: Result<(u8, str), str> = provide { std.sys.Stdio.Capture, http.TlsNone } {
                 try {
                     let c = run_in_worktree(
                         PathArg { value: repo.clone() },

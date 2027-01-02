@@ -51,7 +51,7 @@ test "SQLite threads_one_lead index, lead protection, and wipe context_since bou
         assert(submit_cmd(mut store, viz.core.Command {
             id: viz.core.Operation { session: sess, sequence: 3 },
             machine,
-            intent: .CreateBot { title: "Research Bot", cwd: "", instructions: "Deep research" },
+            intent: .CreateBot { title: "Research Bot", cwd: .None, instructions: "Deep research" },
         }, t0)?.result is .Accepted(_))
         let send1 = viz.core.Command {
             id: viz.core.Operation { session: sess, sequence: 4 },
@@ -81,7 +81,7 @@ test "SQLite threads_one_lead index, lead protection, and wipe context_since bou
         let (goal_before, digests_before) = load_turn_digests(bot, viz.core.Revision { value: 999 }, conv.context_since)?
         assert(goal_before.is_empty() && digests_before.is_empty())
 
-        let legacy_hits = read_history(reopened.snapshot()?, viz.core.Query {
+        let legacy_hits = read_history(viz.core.Query {
             scope: .Thread(bot.thread),
             kind: .Search { term: "legacy baseline" },
             limit: 10,

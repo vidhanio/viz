@@ -7,7 +7,8 @@ priv fn local_target(thread: u64) -> viz.core.Target {
 priv fn local_server_cfg() -> http.ServerConfig {
     http.ServerConfig {
         config: http.Config {
-            max_body: viz.runtime.VIZ_HTTP_MAX_BODY,
+            max_body: std.u64.MAX,
+            max_chunked_wire: std.u64.MAX,
             idle_ms: 30_000u64,
             write_ms: 30_000u64,
             max_requests: 0u64,
@@ -104,7 +105,7 @@ priv layer FailAfterCommit: sql.Db needs { sql.Db } {
 
 @tag("host")
 test "SQLite rollback, committed before publication, idempotent retry, and OperationConflict" {
-    provide { ProcNetHost, viz.runtime.DiscordTransport.None } {
+    provide { ProcNetHost, http.TlsNone, viz.runtime.DiscordTransport.None } {
         let faults: Vec<CrashPoint> = [.BeforeCommit, .AfterCommit]
         for fault in faults {
             let dir = std.r#test.TempDir.new()?
@@ -166,7 +167,7 @@ test "SQLite rollback, committed before publication, idempotent retry, and Opera
 
 @tag("host")
 test "incompatible machine and replacement store cannot settle outstanding operations" {
-    provide { ProcNetHost, viz.runtime.DiscordTransport.None } {
+    provide { ProcNetHost, http.TlsNone, viz.runtime.DiscordTransport.None } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move dir)?
         let p1 = dir.join("store1")?
@@ -223,7 +224,7 @@ test "writer exclusion prevents concurrent StoreLock acquisition" {
 
 @tag("host")
 test "anti-cap: 60 concurrent active turns, >250 history page, >64 KiB prompt, and >64 usage threads over HTTP" {
-    provide { ProcNetHost, viz.runtime.DiscordTransport.None } {
+    provide { ProcNetHost, http.TlsNone, viz.runtime.DiscordTransport.None } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move dir)?
         let path = dir.join("store")?
@@ -331,7 +332,7 @@ priv fn cut_run_commits(db_path: str) needs { std.sys.Fs, std.sys.Clock, std.sys
         let b_reply = r.submit_internal(cut_cmd(5u64, .CreateBot {
             project: .None,
             title: "CutBot",
-            cwd: "",
+            cwd: .None,
             instructions: "cut-ops",
             connectors: [ops_ref],
         }), viz.core.Timestamp { value: 5u64 })?

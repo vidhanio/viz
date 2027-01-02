@@ -102,7 +102,7 @@ fn write_stop_output(
     out.finish()?
 }
 
-fn queue_command(action: QueueAction, json: bool, mut link: viz.runtime.HttpClient, mut c: viz.core.client.Client) needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, Exit, viz.runtime.ClientFailure, std.sys.IoError } {
+fn queue_command(action: QueueAction, json: bool, mut link: viz.runtime.HttpClient, mut c: viz.core.client.Client) needs { http.Tls, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, Exit, viz.runtime.ClientFailure, std.sys.IoError } {
     match action {
         .List { thread } => {
             let items = match thread {
@@ -133,7 +133,7 @@ fn queue_command(action: QueueAction, json: bool, mut link: viz.runtime.HttpClie
             let qid = id.map { move p => viz.core.QueueId { value: p.value } }
             let cmd = c.issue(.Promote { thread: t.thread, id: qid })
             link.perform(mut c, cmd)?
-            refresh_after_perform(mut link, mut c, cmd.id)?
+            link.sync_snapshot(mut c)?
             if json {
                 write_json_line(PromoteJson { project: t.project_u64(), thread: t.thread.value, queue: c.queued_items(.Some(t)) })?
             }
@@ -144,7 +144,7 @@ fn queue_command(action: QueueAction, json: bool, mut link: viz.runtime.HttpClie
             let attachments = ingest_attachments(attach.view_of(), mut link)?
             let cmd = c.issue(.EditQueue { thread: t.thread, id: viz.core.QueueId { value: id.value }, prompt, attachments })
             link.perform(mut c, cmd)?
-            refresh_after_perform(mut link, mut c, cmd.id)?
+            link.sync_snapshot(mut c)?
             if json {
                 write_json_line(PromoteJson { project: t.project_u64(), thread: t.thread.value, queue: c.queued_items(.Some(t)) })?
             }

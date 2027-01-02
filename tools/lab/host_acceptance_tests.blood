@@ -51,9 +51,11 @@ priv fn acc_submit_unix_cmd(
     sock: str,
     cmd: viz.core.Command,
 ) -> viz.core.Reply needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { viz.runtime.ClientFailure } {
-    let link = viz.runtime.HttpClient.open_unix(sock)
-    defer viz.runtime.HttpClient.close(move link)
-    link.submit(cmd)?
+    provide { http.TlsNone } {
+        let link = viz.runtime.HttpClient.open_unix(sock)
+        defer viz.runtime.HttpClient.close(move link)
+        link.submit(cmd)?
+    }
 }
 
 priv fn acc_submit_http_cmd(
@@ -61,9 +63,11 @@ priv fn acc_submit_http_cmd(
     token: str,
     cmd: viz.core.Command,
 ) -> viz.core.Reply needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { viz.runtime.ClientFailure } {
-    let link = viz.runtime.HttpClient.open_http(url, .Some(std.Redacted.new(token.clone())))
-    defer viz.runtime.HttpClient.close(move link)
-    link.submit(cmd)?
+    provide { http.TlsNone } {
+        let link = viz.runtime.HttpClient.open_http(url, .Some(std.Redacted.new(token.clone())))
+        defer viz.runtime.HttpClient.close(move link)
+        link.submit(cmd)?
+    }
 }
 
 priv fn acc_count_prompts(
@@ -514,7 +518,7 @@ allowed_channels = ["300"]
                             .CreateBot {
                                 project: .None,
                                 title: "Ops Bot",
-                                cwd: "",
+                                cwd: .None,
                                 instructions: "Handle ops alerts",
                                 connectors: [ops_ref.clone()],
                             },

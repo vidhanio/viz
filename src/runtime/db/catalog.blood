@@ -326,19 +326,72 @@ pub fn Store.catalog(s: Store) -> viz.core.Catalog needs { sql.Db } fails { sql.
     })?
 }
 
+@derive(sql.Row)
+priv struct ThreadDirRow {
+    priv project_id: Option<u64>
+    priv id: u64
+    priv thread_cwd: Option<str>
+    priv project_cwd: Option<str>
+}
+
+@derive(sql.Row)
+priv struct ThreadRuntimeMetaRow {
+    priv project_id: Option<u64>
+    priv id: u64
+    priv thread_cwd: Option<str>
+    priv project_cwd: Option<str>
+    priv kind: str
+    priv instructions: str
+    priv context_since: u64
+    priv archived: u64
+    priv harness: Option<str>
+    priv model: Option<str>
+    priv effort: Option<str>
+}
+
+/// Narrow indexed per-thread metadata read without materializing a full `Snapshot`.
+pub struct ThreadRuntimeMeta {
+    pub target: viz.core.Target
+    pub cwd: str
+    pub selection: viz.core.AgentSelection
+    pub instructions: str
+    pub kind: viz.core.ThreadKind
+    pub context_since: viz.core.EntryPos
+    pub archived: bool
+}
+
 pub fn Store.thread_directory(s: Store, target: viz.core.Target) -> str needs { sql.Db } fails { sql.Error } {
     if !valid_sql_id(target.thread.value) { return s.cwd.clone() }
     let tid = target.thread.value
-    if sql"SELECT cwd FROM threads WHERE id=$tid".scalar_opt<Option<str>>()? is .Some(.Some(dir)) {
-        return dir
+    let .Some(row) = sql"SELECT t.project_id, t.id, t.cwd AS thread_cwd, p.cwd AS project_cwd FROM threads t LEFT JOIN projects p ON p.id = t.project_id WHERE t.id=$tid".query_opt<ThreadDirRow>()? else {
+        return s.cwd.clone()
     }
-    if target.project is .Some(pid) && valid_sql_id(pid.value) {
-        let p = pid.value
-        if sql"SELECT cwd FROM projects WHERE id=$p".scalar_opt<str>()? is .Some(pdir) {
-            return pdir
-        }
-    }
+    if target_from_cols(row.project_id, row.id) != target { return s.cwd.clone() }
+    if row.thread_cwd is .Some(dir) { return dir }
+    if row.project_cwd is .Some(pdir) { return pdir }
     s.cwd.clone()
+}
+
+/// Indexed single-query metadata lookup for `target`, returning `.None` if deleted or mismatched.
+pub fn Store.thread_runtime_meta(s: Store, target: viz.core.Target) -> Option<ThreadRuntimeMeta> needs { sql.Db } fails { sql.Error } {
+    if !valid_sql_id(target.thread.value) { return .None }
+    let tid = target.thread.value
+    let .Some(row) = sql"SELECT t.project_id, t.id, t.cwd AS thread_cwd, p.cwd AS project_cwd, t.kind, t.instructions, t.context_since, t.archived, t.harness, t.model, t.effort FROM threads t LEFT JOIN projects p ON p.id = t.project_id WHERE t.id=$tid".query_opt<ThreadRuntimeMetaRow>()? else {
+        return .None
+    }
+    if target_from_cols(row.project_id, row.id) != target { return .None }
+    let cwd = if row.thread_cwd is .Some(dir) { dir } else if row.project_cwd is .Some(pdir) { pdir } else { s.cwd.clone() }
+    let selection = parse_selection_cols(row.harness, row.model, row.effort)?
+    let kind = thread_kind_from_str(row.kind)?
+    .Some(ThreadRuntimeMeta {
+        target,
+        cwd,
+        selection,
+        instructions: row.instructions,
+        kind,
+        context_since: viz.core.EntryPos { value: row.context_since },
+        archived: row.archived == 1,
+    })
 }
 
 pub fn Store.thread_paused(s: Store, target: viz.core.Target) -> bool needs { sql.Db } fails { sql.Error } {
@@ -503,7 +556,7 @@ priv fn tx_create_bot(
     default_cwd: str,
     project: Option<viz.core.Project>,
     title: str,
-    cwd: str,
+    cwd: Option<str>,
     instructions: str,
     connectors: Vec<viz.core.ConnectorRef>,
     revision: viz.core.Revision,
@@ -518,11 +571,12 @@ priv fn tx_create_bot(
     let resolved = viz.core.Target { project, thread: viz.core.Thread { value: next_t } }
     let resolved_title = if title.is_empty() { "Bot $next_t" } else { title.clone() }
     check_name(resolved_title)?
-    let resolved_cwd: Option<str> = if !cwd.is_empty() {
-        check_path(cwd, dir_ok)?
-        .Some(cwd.clone())
-    } else {
-        .None
+    let resolved_cwd: Option<str> = match cwd {
+        .Some(dir) => {
+            check_path(dir, dir_ok)?
+            .Some(dir.clone())
+        }
+        .None => .None
     }
     if instructions.contains("\0") { fail viz.core.Refusal.Invalid }
     let seen_kinds = Set.new<viz.core.ConnectorKind>()
@@ -653,6 +707,7 @@ priv fn tx_delete(
     seen: viz.core.Revision,
     current_rev: viz.core.Revision,
     revision: viz.core.Revision,
+    now: viz.core.Timestamp,
     ephemeral: view EphemeralActivity,
 ) -> TxMutation needs { sql.Db } fails { sql.Error, viz.core.Refusal } {
     let scope = target.to_scope()
@@ -670,7 +725,7 @@ priv fn tx_delete(
             fail viz.core.Refusal.HasChildren
         }
     }
-    delete_scope_tx(mut tx, target)?
+    delete_scope_tx(mut tx, target, revision, now)?
     let catalog = load_catalog_tx(mut tx, default_cwd, ephemeral)?
     TxMutation {
         deltas: [.Catalog { revision, catalog: catalog.clone() }],

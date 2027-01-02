@@ -50,7 +50,7 @@ fn apply_selection(
     args: SelectionArgs,
     mut link: viz.runtime.HttpClient,
     mut c: viz.core.client.Client,
-) needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure } {
+) needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure } {
     let current_selection: viz.core.AgentSelection = for conv in c.snapshot().catalog.threads {
         if conv.target.thread.value == thread_id {
             break conv.next_selection.clone()
@@ -61,7 +61,7 @@ fn apply_selection(
     let .Some(sel) = resolve_selection_arg(c, args, current_selection)? else { return }
     let cmd = c.issue(.Select { thread: viz.core.Thread { value: thread_id }, selection: sel })
     link.perform(mut c, cmd)?
-    refresh_after_perform(mut link, mut c, cmd.id)?
+    link.sync_snapshot(mut c)?
 }
 
 fn models_command(harness: Option<NonBlankArg>, json: bool, mut c: viz.core.client.Client) needs { std.sys.Stdio } fails { NotFound, std.sys.IoError } {
@@ -73,10 +73,19 @@ fn models_command(harness: Option<NonBlankArg>, json: bool, mut c: viz.core.clie
         harnesses.push(h.clone())
     }
     if filter.is_some() && harnesses.is_empty() { fail NotFound {} }
+    let def_harness_name: Option<str> = agents.default_harness.clone().map { move h => let s: str = h.value; s }
     let presets: Vec<viz.core.PresetSpec> = []
     for p in agents.presets {
-        let p_harness: Option<str> = if p.selection.harness is .Some(h) { .Some(h.value.clone()) } else { .None }
-        if filter.is_some() && p_harness != filter { continue }
+        if filter is .Some(want) {
+            let matches = match p.selection.harness {
+                .Some(h) => h.value == want
+                .None => match def_harness_name {
+                    .Some(dh) => dh == want
+                    .None => false
+                }
+            }
+            if !matches { continue }
+        }
         presets.push(p.clone())
     }
     let filtered = viz.core.AgentCatalog {

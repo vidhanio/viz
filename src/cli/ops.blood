@@ -106,7 +106,7 @@ fn run_server_validate(config: Option<PathArg>, json: bool, default_config: str)
         .Err(err) => {
             let kind = err.kind_str()
             std.sys.Stdio.eprintln("invalid config ($kind) in $config_path: ${std.text.show(err)}")
-            return EXIT_FAILURE
+            return EXIT_CONFIG
         }
     }
     let discord_connectors: Vec<str> = [d.name.clone() for d in loaded.discord]

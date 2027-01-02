@@ -204,6 +204,12 @@ pub fn HttpClient.open_ssh(
     HttpClient { kind: .Ssh { local_sock }, tunnels }
 }
 
+pub fn HttpClient.drain_ssh_stderr(mut c: HttpClient) {
+    if !c.tunnels.is_empty_linear() {
+        c.tunnels[0].drain_stderr()
+    }
+}
+
 pub fn HttpClient.recent_stderr(mut c: HttpClient) -> str {
     if !c.tunnels.is_empty_linear() {
         c.tunnels[0].drain_stderr()
@@ -247,14 +253,14 @@ priv fn HttpClient.open_stream(
     move body: Option<Vec<u8>>,
     timeout: http.ClientTimeout,
     max_body_bytes: Option<u64>,
-) -> http.HttpStream needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { HttpClientError } {
+) -> http.HttpStream needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { HttpClientError } {
     let url = match c.kind {
         .Http { base_url, .. } => "$base_url$path_and_query"
         .Unix { .. } | .Ssh { .. } => "http://localhost$path_and_query"
     }
     let req = http.ClientRequest.new(method, url)
         .with_timeout(timeout)
-        .with_max_response_bytes(max_body_bytes ?? VIZ_HTTP_MAX_BODY)
+        .with_max_response_bytes(max_body_bytes ?? std.u64.MAX)
     for (k, v) in headers {
         req = req.with_header(k, v) catch {
             _ => fail HttpClientError.Protocol("invalid request header '$k'")
@@ -285,6 +291,7 @@ priv fn HttpClient.open_stream(
             }
         }
         .Ssh { local_sock } => {
+            c.drain_ssh_stderr()
             let fd = std.sys.Unix.connect(local_sock) catch {
                 std.sys.IoError { kind, .. } => {
                     let diag = c.recent_stderr()
@@ -298,7 +305,7 @@ priv fn HttpClient.open_stream(
             }
         }
         .Http { .. } => {
-            provide { http.TlsNone, http.DnsLookup } {
+            provide { http.DnsLookup } {
                 http.HttpStream.open(req, cfg) catch {
                     err => fail map_http_client_err(err, "")
                 }
@@ -332,7 +339,7 @@ priv fn HttpClient.request_bytes(
     headers: [(str, str)],
     move body: Option<Vec<u8>>,
     timeout_ns: u64,
-) -> (u16, http.ClientHeaders, Vec<u8>) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
+) -> (u16, http.ClientHeaders, Vec<u8>) needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
     let ms = ns_to_ms_ceil(timeout_ns)
     let timeout = http.ClientTimeout {
         connect_ms: ms,
@@ -340,18 +347,16 @@ priv fn HttpClient.request_bytes(
         total_ms: ms,
         idle_ms: ms,
     }
-    let stream = c.open_stream(method, path_and_query, headers, move body, timeout, .Some(VIZ_HTTP_MAX_BODY)) catch {
+    let stream = c.open_stream(method, path_and_query, headers, move body, timeout, .Some(std.u64.MAX)) catch {
         err => fail ClientFailure.Transport(err)
     }
-    provide { http.TlsNone } {
-        defer http.HttpStream.close(move stream)
-        let status = stream.status()
-        let resp_headers = stream.headers()
-        let bytes = stream.read_all_bytes() catch {
-            err => fail ClientFailure.Transport(map_http_client_err(err, c.recent_stderr()))
-        }
-        (status, resp_headers, move bytes)
+    defer http.HttpStream.close(move stream)
+    let status = stream.status()
+    let resp_headers = stream.headers()
+    let bytes = stream.read_all_bytes() catch {
+        err => fail ClientFailure.Transport(map_http_client_err(err, c.recent_stderr()))
     }
+    (status, resp_headers, move bytes)
 }
 
 priv fn decode_json_response<T: std.Json>(status: u16, bytes: Vec<u8>) -> T fails { ClientFailure } {
@@ -372,7 +377,7 @@ priv fn HttpClient.request_json<T: std.Json>(
     path_and_query: str,
     move body: Option<str>,
     timeout_ns: u64,
-) -> T needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
+) -> T needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
     let (headers, raw_body): (Vec<(str, str)>, Option<Vec<u8>>) = match move body {
         .Some(text) => ([("Content-Type", "application/json")], .Some(std.bytes.of_str(text)))
         .None => ([], .None)
@@ -385,7 +390,7 @@ priv fn HttpClient.request_json<T: std.Json>(
 pub fn HttpClient.health(
     mut c: HttpClient,
     timeout_ns: u64 = HTTP_COMMAND_TIMEOUT_NS,
-) -> HealthResponse needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
+) -> HealthResponse needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
     let (status, _, bytes) = c.request_bytes(.Get, "/v1/health", [], .None, timeout_ns)?
     decode_json_response<HealthResponse>(status, bytes)?
 }
@@ -395,7 +400,7 @@ pub fn HttpClient.connect(
     mut c: HttpClient,
     mut client: viz.core.client.Client,
     timeout_ns: u64 = HTTP_COMMAND_TIMEOUT_NS,
-) -> HealthResponse needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
+) -> HealthResponse needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
     let h = c.health(timeout_ns)?
     if h.version != API_VERSION {
         fail .Transport(.Incompatible("unsupported server API version '${h.version}' (expected '$API_VERSION')"))
@@ -410,7 +415,7 @@ pub fn HttpClient.connect(
 pub fn HttpClient.snapshot(
     mut c: HttpClient,
     timeout_ns: u64 = HTTP_COMMAND_TIMEOUT_NS,
-) -> viz.core.Snapshot needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
+) -> viz.core.Snapshot needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
     let (status, _, bytes) = c.request_bytes(.Get, "/v1/snapshot", [], .None, timeout_ns)?
     decode_json_response<viz.core.Snapshot>(status, bytes)?
 }
@@ -420,7 +425,7 @@ pub fn HttpClient.sync_snapshot(
     mut c: HttpClient,
     mut client: viz.core.client.Client,
     timeout_ns: u64 = HTTP_COMMAND_TIMEOUT_NS,
-) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
+) needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
     let snap = c.snapshot(timeout_ns)?
     client.observe(move snap)
 }
@@ -430,7 +435,7 @@ pub fn HttpClient.submit(
     mut c: HttpClient,
     cmd: viz.core.Command,
     timeout_ns: u64 = HTTP_COMMAND_TIMEOUT_NS,
-) -> viz.core.Reply needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
+) -> viz.core.Reply needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
     c.request_json<viz.core.Reply>(.Post, "/v1/commands", .Some(std.json.encode(cmd)), timeout_ns)?
 }
 
@@ -440,7 +445,7 @@ pub fn HttpClient.perform(
     mut client: viz.core.client.Client,
     cmd: viz.core.Command,
     timeout_ns: u64 = HTTP_COMMAND_TIMEOUT_NS,
-) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
+) needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
     let id = cmd.id
     let reply = c.submit(cmd, timeout_ns)?
     client.receive(move reply)
@@ -456,7 +461,7 @@ pub fn HttpClient.history(
     mut c: HttpClient,
     q: viz.core.Query,
     timeout_ns: u64 = HTTP_COMMAND_TIMEOUT_NS,
-) -> viz.core.Page needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
+) -> viz.core.Page needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
     c.request_json<viz.core.Page>(.Post, "/v1/history", .Some(std.json.encode(q)), timeout_ns)?
 }
 
@@ -465,7 +470,7 @@ pub fn HttpClient.usage(
     mut c: HttpClient,
     scope: viz.core.Scope,
     timeout_ns: u64 = HTTP_COMMAND_TIMEOUT_NS,
-) -> viz.core.UsageSnapshot needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
+) -> viz.core.UsageSnapshot needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
     let path = match scope {
         .All => "/v1/usage"
         .Project(p) => "/v1/usage?project=${p.value}"
@@ -481,7 +486,7 @@ pub fn HttpClient.upload_blob(
     filename: str,
     mime: Option<str> = .None,
     timeout_ns: u64 = HTTP_COMMAND_TIMEOUT_NS,
-) -> viz.core.BlobRef needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
+) -> viz.core.BlobRef needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
     let headers: Vec<(str, str)> = [("X-Viz-Filename", filename.clone())]
     if mime is .Some(m) && !m.is_empty() {
         headers.push(("X-Viz-Mime", m.clone()))
@@ -495,7 +500,7 @@ pub fn HttpClient.download_blob(
     mut c: HttpClient,
     digest: viz.core.BlobDigest,
     timeout_ns: u64 = HTTP_COMMAND_TIMEOUT_NS,
-) -> BlobPayload needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
+) -> BlobPayload needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
     let (status, headers, bytes) = c.request_bytes(.Get, "/v1/blobs/${digest.value}", [], .None, timeout_ns)?
     if status < 200u16 || status >= 300u16 {
         fail parse_api_error_failure(status, bytes.view_of())
@@ -514,7 +519,7 @@ pub fn HttpClient.gc_blobs(
     mut c: HttpClient,
     retention_ns: u64,
     timeout_ns: u64 = HTTP_COMMAND_TIMEOUT_NS,
-) -> BlobCleanup needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
+) -> BlobCleanup needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
     let reply = c.request_json<BlobGcReply>(.Post, "/v1/blobs/gc", .Some(std.json.encode(BlobGcRequest { retention_ns })), timeout_ns)?
     BlobCleanup { removed: reply.deleted, retained: reply.retained }
 }
@@ -523,7 +528,7 @@ pub fn HttpClient.gc_blobs(
 pub fn HttpClient.connectors(
     mut c: HttpClient,
     timeout_ns: u64 = HTTP_COMMAND_TIMEOUT_NS,
-) -> Vec<viz.core.ConnectorInfo> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
+) -> Vec<viz.core.ConnectorInfo> needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
     let (status, _, bytes) = c.request_bytes(.Get, "/v1/connectors", [], .None, timeout_ns)?
     decode_json_response<Vec<viz.core.ConnectorInfo>>(status, bytes)?
 }
@@ -538,7 +543,7 @@ pub fn HttpClient.discord_send(
     content: str,
     attachments: Vec<ConnectorUpload>,
     timeout_ns: u64 = HTTP_COMMAND_TIMEOUT_NS,
-) -> Vec<viz.core.DiscordMessageId> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
+) -> Vec<viz.core.DiscordMessageId> needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
     let body = std.json.encode(DiscordSendRequest {
         profile: profile.clone(),
         caller,
@@ -560,7 +565,7 @@ pub fn HttpClient.discord_read(
     limit: viz.core.DiscordReadLimit,
     before: Option<viz.core.DiscordMessageId>,
     timeout_ns: u64 = HTTP_COMMAND_TIMEOUT_NS,
-) -> Vec<viz.core.DiscordMessage> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
+) -> Vec<viz.core.DiscordMessage> needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
     let body = std.json.encode(DiscordReadRequest { profile: profile.clone(), caller, channel, limit, before })
     c.request_json<Vec<viz.core.DiscordMessage>>(.Post, "/v1/connectors/discord/read", .Some(body), timeout_ns)?
 }
@@ -574,19 +579,110 @@ pub fn HttpClient.discord_react(
     message: viz.core.DiscordMessageId,
     emoji: viz.core.ReactionEmoji,
     timeout_ns: u64 = HTTP_COMMAND_TIMEOUT_NS,
-) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
+) needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
     let body = std.json.encode(DiscordReactRequest { profile: profile.clone(), caller, channel, message, emoji: emoji.clone() })
     let _ = c.request_json<DiscordReactReply>(.Post, "/v1/connectors/discord/react", .Some(body), timeout_ns)?
 }
 
-// --- Live SSE EventStream (`GET /v1/events?since=<seq>`) ---
+// --- Live SSE EventStream (`GET /v1/events?since=<seq>&incarnation=<inc>`) ---
 
 /// One parsed frame delivered by `GET /v1/events`.
 @derive(Eq)
 pub enum SseEventFrame {
     Hello(SseHello)
-    Delta { seq: viz.core.SyncSeq, delta: viz.core.Delta }
+    Delta { incarnation: Option<viz.core.EventIncarnation>, seq: viz.core.SyncSeq, delta: viz.core.Delta }
     Resync
+}
+
+/// Outcome of applying a single `http.SseEvent` to a `viz.core.client.Client`.
+@derive(Copy, Eq, Show)
+pub enum SseStep {
+    Ignored
+    Applied
+    NeedsResync
+}
+
+priv fn parse_sse_delta_id(raw_id: str) -> (Option<viz.core.EventIncarnation>, viz.core.SyncSeq) fails { ClientFailure } {
+    let trimmed = raw_id.trim()
+    if (try std.text.split_once(trimmed, ":")) is .Ok(parts) {
+        let inc = viz.core.EventIncarnation.from_str(parts.before) catch {
+            _ => fail ClientFailure.Transport(.Protocol("invalid SSE delta incarnation id"))
+        }
+        let seq_val = std.num.parse_u64(parts.after.trim()) catch {
+            _ => fail ClientFailure.Transport(.Protocol("invalid SSE delta sequence id"))
+        }
+        return (.Some(inc), viz.core.SyncSeq { value: seq_val })
+    }
+    let seq_val = std.num.parse_u64(trimmed) catch {
+        _ => fail ClientFailure.Transport(.Protocol("invalid SSE delta sequence id"))
+    }
+    (.None, viz.core.SyncSeq { value: seq_val })
+}
+
+priv fn parse_sse_event(raw: http.SseEvent) -> Option<SseEventFrame> fails { ClientFailure } {
+    match raw.event {
+        "hello" => {
+            let hello = std.json.decode<SseHello>(raw.data) catch {
+                _ => fail ClientFailure.Transport(.Protocol("malformed SSE hello payload"))
+            }
+            .Some(.Hello(hello))
+        }
+        "delta" => {
+            let (incarnation, seq) = parse_sse_delta_id(raw.id)?
+            let delta = std.json.decode<viz.core.Delta>(raw.data) catch {
+                _ => fail ClientFailure.Transport(.Protocol("malformed SSE delta payload"))
+            }
+            .Some(.Delta { incarnation, seq, delta })
+        }
+        "resync" => .Some(.Resync)
+        _ => .None
+    }
+}
+
+/// Applies one raw `http.SseEvent` to `client` using the canonical SSE state machine.
+/// Reused directly by both `EventStream.pump_into` and VOPR simulation.
+pub fn apply_sse_frame(
+    mut client: viz.core.client.Client,
+    ev: http.SseEvent,
+) -> SseStep fails { ClientFailure } {
+    let .Some(parsed) = parse_sse_event(ev)? else { return .Ignored }
+    match move parsed {
+        .Hello(h) => {
+            if client.store_id() is .Some(sid) && sid != h.instance {
+                fail .Transport(.Incompatible("server store instance changed during SSE stream"))
+            }
+            let snap = client.snapshot()
+            if h.incarnation != snap.incarnation || h.machine != snap.machine || h.sync_seq < snap.sync_seq {
+                client.invalidate_sync()
+                return .NeedsResync
+            }
+            .Applied
+        }
+        .Resync => {
+            client.invalidate_sync()
+            .NeedsResync
+        }
+        .Delta { incarnation, seq, delta } => {
+            let snap = client.snapshot()
+            if incarnation is .Some(inc) && inc != snap.incarnation {
+                client.invalidate_sync()
+                return .NeedsResync
+            }
+            let cur = snap.sync_seq
+            if seq <= cur {
+                return .Ignored
+            }
+            if seq.value == cur.value + 1u64 {
+                client.apply_events(cur, seq, [move delta])
+                if client.needs_snapshot() {
+                    return .NeedsResync
+                }
+                return .Applied
+            }
+            client.invalidate_sync()
+            .NeedsResync
+        }
+    }
 }
 
 /// Live streaming SSE subscriber backed by `http.HttpStream` and `http.SseParser`.
@@ -595,15 +691,19 @@ pub linear struct EventStream {
     priv parser: http.SseParser
 }
 
-/// Opens a live SSE subscription (`GET /v1/events[?since=<seq>]`) with per-read `idle_ms` timeout.
+/// Opens a live SSE subscription (`GET /v1/events[?since=<seq>[&incarnation=<inc>]]`) with per-read `idle_ms` timeout.
 pub fn HttpClient.open_events(
     mut c: HttpClient,
     since: Option<viz.core.SyncSeq> = .None,
     idle_ms: u64 = 5_000u64,
     connect_timeout_ns: u64 = HTTP_COMMAND_TIMEOUT_NS,
-) -> EventStream needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
+    incarnation: Option<viz.core.EventIncarnation> = .None,
+) -> EventStream needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
     let path = match since {
-        .Some(seq) => "/v1/events?since=${seq.value}"
+        .Some(seq) => match incarnation {
+            .Some(inc) if inc.value != 0u64 => "/v1/events?since=${seq.value}&incarnation=${inc.value}"
+            _ => "/v1/events?since=${seq.value}"
+        }
         .None => "/v1/events"
     }
     let conn_ms = ns_to_ms_ceil(connect_timeout_ns)
@@ -618,87 +718,59 @@ pub fn HttpClient.open_events(
     }
     let status = stream.status()
     if status != 200u16 {
-        provide { http.TlsNone } {
-            let body = (try stream.read_all_bytes()).ok() ?? []
-            http.HttpStream.close(move stream)
-            fail parse_api_error_failure(status, body.view_of())
-        }
+        let body = (try stream.read_all_bytes()).ok() ?? []
+        http.HttpStream.close(move stream)
+        fail parse_api_error_failure(status, body.view_of())
     }
     EventStream { stream, parser: http.SseParser.new() }
+}
+
+priv fn EventStream.next_raw_event(
+    mut es: EventStream,
+) -> Option<http.SseEvent> needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClientFailure } {
+    match (try es.stream.next_sse(mut es.parser)) {
+        .Ok(.Some(ev)) => .Some(ev)
+        .Ok(.None) => fail ClientFailure.Transport(.Closed("event stream ended"))
+        .Err(http.ClientError.Request { kind: .Timeout { phase: .Idle }, .. }) => .None
+        .Err(err) => fail ClientFailure.Transport(map_http_client_err(err, ""))
+    }
 }
 
 /// Reads the next SSE event from `es`, returning `.None` on `TimeoutPhase.Idle` (leaving the stream open).
 pub fn EventStream.next_event(
     mut es: EventStream,
-) -> Option<SseEventFrame> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClientFailure } {
-    provide { http.TlsNone } {
-        loop {
-            let raw = match (try es.stream.next_sse(mut es.parser)) {
-                .Ok(.Some(ev)) => ev
-                .Ok(.None) => fail ClientFailure.Transport(.Closed("event stream ended"))
-                .Err(http.ClientError.Request { kind: .Timeout { phase: .Idle }, .. }) => return .None
-                .Err(err) => fail ClientFailure.Transport(map_http_client_err(err, ""))
-            }
-            match raw.event {
-                "hello" => {
-                    let hello = std.json.decode<SseHello>(raw.data) catch {
-                        _ => fail ClientFailure.Transport(.Protocol("malformed SSE hello payload"))
-                    }
-                    return .Some(.Hello(hello))
-                }
-                "delta" => {
-                    let seq_val = std.num.parse_u64(raw.id.trim()) catch {
-                        _ => fail ClientFailure.Transport(.Protocol("invalid SSE delta sequence id"))
-                    }
-                    let delta = std.json.decode<viz.core.Delta>(raw.data) catch {
-                        _ => fail ClientFailure.Transport(.Protocol("malformed SSE delta payload"))
-                    }
-                    return .Some(.Delta { seq: viz.core.SyncSeq { value: seq_val }, delta })
-                }
-                "resync" => return .Some(.Resync)
-                _ => continue
-            }
+) -> Option<SseEventFrame> needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClientFailure } {
+    loop {
+        let .Some(raw) = es.next_raw_event()? else { return .None }
+        if parse_sse_event(raw)? is .Some(frame) {
+            return .Some(move frame)
         }
     }
 }
 
 /// Pulls one SSE event from `es` and applies it to `client` (re-fetching `/v1/snapshot` on `resync` or gap).
+/// Drains SSH tunnel stderr on idle ticks so long-lived SSH streams never deadlock on full stderr pipes.
 /// Returns `true` if an event was processed, or `false` on idle timeout.
 pub fn EventStream.pump_into(
     mut es: EventStream,
     mut http: HttpClient,
     mut client: viz.core.client.Client,
-) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
-    let .Some(ev) = es.next_event()? else { return false }
-    match move ev {
-        .Hello(h) => {
-            if client.store_id() != .Some(h.instance) {
-                fail .Transport(.Incompatible("server store instance changed during SSE stream"))
-            }
+    resync_timeout_ns: u64 = HTTP_COMMAND_TIMEOUT_NS,
+) -> bool needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { ClientFailure } {
+    let .Some(raw) = es.next_raw_event()? else {
+        http.drain_ssh_stderr()
+        return false
+    }
+    match apply_sse_frame(mut client, raw)? {
+        .NeedsResync => {
+            http.sync_snapshot(mut client, resync_timeout_ns)?
             true
         }
-        .Delta { seq, delta } => {
-            let cur = client.snapshot().sync_seq
-            if seq.value == cur.value + 1u64 {
-                client.apply_events(cur, seq, [move delta])
-                if client.needs_snapshot() {
-                    http.sync_snapshot(mut client)?
-                }
-            } else if seq > cur {
-                http.sync_snapshot(mut client)?
-            }
-            true
-        }
-        .Resync => {
-            http.sync_snapshot(mut client)?
-            true
-        }
+        .Applied | .Ignored => true
     }
 }
 
-pub fn EventStream.close(move es: EventStream) needs { std.sys.Net, std.sys.Poll } {
+pub fn EventStream.close(move es: EventStream) needs { http.Tls, std.sys.Net, std.sys.Poll } {
     let EventStream { stream, .. } = move es
-    provide { http.TlsNone } {
-        http.HttpStream.close(move stream)
-    }
+    http.HttpStream.close(move stream)
 }

@@ -129,13 +129,13 @@ test "Phase 2k: startup-validated config and offline server validate" {
         std.sys.write_text(cfg.config, broken_cfg)?
 
         let bad_val = proc_cli_raw(cfg, ["server", "validate"])?
-        assert(!bad_val.timed_out && bad_val.status == .Code { code: 1 })
+        assert(!bad_val.timed_out && bad_val.status == .Code { code: 78 })
         assert(bad_val.stdout.is_empty())
         assert(bad_val.stderr.contains("invalid config") && bad_val.stderr.contains("invalid_toml"))
         assert(!bad_val.stderr.contains(broken_secret))
 
         let bad_val_json = proc_cli_raw(cfg, ["server", "validate", "--json"])?
-        assert(!bad_val_json.timed_out && bad_val_json.status == .Code { code: 1 })
+        assert(!bad_val_json.timed_out && bad_val_json.status == .Code { code: 78 })
         assert(bad_val_json.stdout.is_empty())
         assert(!bad_val_json.stderr.is_empty() && !bad_val_json.stderr.contains(broken_secret))
 
@@ -144,9 +144,9 @@ test "Phase 2k: startup-validated config and offline server validate" {
         assert(bad_srv.stdout.is_empty())
         assert(bad_srv.stderr.contains("invalid config") && !bad_srv.stderr.contains(broken_secret))
 
-        // 4. Missing config path fails offline validation cleanly with exit 1.
+        // 4. Missing config path fails offline validation cleanly with exit 78 (EXIT_CONFIG).
         let missing_val = proc_cli_raw(cfg, ["server", "validate", "--config", std.path.join(cfg.root, "missing.toml")])?
-        assert(!missing_val.timed_out && missing_val.status == .Code { code: 1 })
+        assert(!missing_val.timed_out && missing_val.status == .Code { code: 78 })
         assert(missing_val.stdout.is_empty() && missing_val.stderr.contains("read_failed"))
     }
 }

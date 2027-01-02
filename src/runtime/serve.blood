@@ -1240,7 +1240,8 @@ priv enum ServeExit {
 priv fn viz_server_config() -> http.ServerConfig {
     http.ServerConfig {
         config: http.Config {
-            max_body: VIZ_HTTP_MAX_BODY,
+            max_body: std.u64.MAX,
+            max_chunked_wire: std.u64.MAX,
             idle_ms: 60_000u64,
             write_ms: 30_000u64,
             max_requests: 0u64,
@@ -1289,7 +1290,8 @@ priv fn serve_loop(
                 addr: la.addr,
                 port: la.port,
                 config: http.Config {
-                    max_body: VIZ_HTTP_MAX_BODY,
+                    max_body: std.u64.MAX,
+                    max_chunked_wire: std.u64.MAX,
                     idle_ms: 60_000u64,
                     write_ms: 30_000u64,
                     max_requests: 0u64,
@@ -1325,7 +1327,7 @@ priv fn serve_loop(
         let worker_pool = http.WorkerPool.new(http.WorkerConfig {
             offload: http.OffloadOptions { max_in_flight: 64u64 },
             workers: 0u64,
-            max_response_bytes: VIZ_HTTP_MAX_BODY,
+            max_response_bytes: std.u64.MAX,
         }) catch {
             _ => {
                 unix_server.close()

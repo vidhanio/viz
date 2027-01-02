@@ -147,7 +147,11 @@ priv fn validate_cli(s: cli.Spec, cmd: cli.CmdId, move decoded: Cli, caller: Cal
     let eff_caller: CallerEnv = if is_remote { .Absent } else { caller }
     match move decoded.action {
         .Server { action } => match move action {
-            .Run => { check_local_only(s, cmd, machine)?; .Serve }
+            .Run => {
+                check_local_only(s, cmd, machine)?
+                if json { refuse(s, cmd, "--json cannot be used with `server run`")? }
+                .Serve
+            }
             .Logs { limit, thread } => {
                 check_local_only(s, cmd, machine)?
                 .ServerLogs { thread, limit: if limit is .Some(n) { n.value } else { DEFAULT_SERVER_LOG_LINES }, json }
@@ -158,6 +162,7 @@ priv fn validate_cli(s: cli.Spec, cmd: cli.CmdId, move decoded: Cli, caller: Cal
         .Machines => { check_local_only(s, cmd, machine)?; .Federated { command: .Machines, json } }
         .Completions { shell } => {
             check_local_only(s, cmd, machine)?
+            if json { refuse(s, cmd, "--json cannot be used with `completions`")? }
             .Output { code: EXIT_OK, stdout: completion_script(shell), stderr: "" }
         }
         .Run { project, dir, title, parent, root, harness, model, effort, preset, worktree, branch, attach, detach, prompt } => {

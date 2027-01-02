@@ -12,26 +12,22 @@ pub fn BlobStore.new(root: str) -> BlobStore {
 }
 
 priv fn validate_blob_filename(filename: str) -> str fails { viz.core.BlobError } {
-    if filename == "." || filename == ".." { fail .Io }
-    let bytes: [u8] = filename
-    for b in bytes {
-        if b < 32u8 || b == 127u8 || b == '/' || b == '\\' {
-            fail .Io
-        }
+    if !viz.core.is_valid_upload_filename(filename) {
+        fail .InvalidFilename
     }
     filename.clone()
 }
 
 priv fn validate_explicit_mime(raw: str) -> str fails { viz.core.BlobError } {
     let cleaned = raw.trim()
-    if cleaned.is_empty() { fail .Io }
-    let slash_idx = std.text.find(cleaned, "/") catch { NotFound {} => fail .Io }
-    if slash_idx == 0u64 || slash_idx + 1u64 >= cleaned.len() { fail .Io }
+    if cleaned.is_empty() { fail .InvalidMime }
+    let slash_idx = std.text.find(cleaned, "/") catch { NotFound {} => fail .InvalidMime }
+    if slash_idx == 0u64 || slash_idx + 1u64 >= cleaned.len() { fail .InvalidMime }
     let bytes: [u8] = cleaned
     for i in 0u64..bytes.len() {
         if i == slash_idx { continue }
         let b = bytes[i]
-        if !(std.text.is_ascii_alnum(b) || b == '-' || b == '.' || b == '+' || b == '_') { fail .Io }
+        if !(std.text.is_ascii_alnum(b) || b == '-' || b == '.' || b == '+' || b == '_') { fail .InvalidMime }
     }
     std.text.ascii_lower_str(cleaned)
 }

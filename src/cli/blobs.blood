@@ -27,6 +27,14 @@ priv fn report_blob_failure(err: viz.runtime.ClientFailure, context: str) -> u8 
             std.sys.Stdio.eprintln("$context: invalid SHA-256 digest")
             EXIT_USAGE
         }
+        .Blob(.InvalidFilename) => {
+            std.sys.Stdio.eprintln("$context: invalid filename")
+            EXIT_USAGE
+        }
+        .Blob(.InvalidMime) => {
+            std.sys.Stdio.eprintln("$context: invalid MIME type")
+            EXIT_USAGE
+        }
         .Blob(.Io) => {
             std.sys.Stdio.eprintln("$context: server blob storage I/O error")
             EXIT_FAILURE
@@ -45,7 +53,7 @@ priv fn report_blob_failure(err: viz.runtime.ClientFailure, context: str) -> u8 
 priv fn upload_attachment_file(
     path: str,
     mut link: viz.runtime.HttpClient,
-) -> (viz.core.BlobRef, str, Option<str>) needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { Exit } {
+) -> (viz.core.BlobRef, str, Option<str>) needs { http.Tls, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { Exit } {
     let raw = std.sys.Fs.read_regular_bounded(path, std.u64.MAX) catch {
         std.sys.IoError { kind: .NotFound, .. } => {
             std.sys.Stdio.eprintln("cannot attach '$path': file not found")
@@ -84,7 +92,7 @@ priv fn upload_attachment_file(
 fn ingest_attachments(
     paths: [PathArg],
     mut link: viz.runtime.HttpClient,
-) -> Vec<viz.core.AttachmentSlot> needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { Exit } {
+) -> Vec<viz.core.AttachmentSlot> needs { http.Tls, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { Exit } {
     let slots: Vec<viz.core.AttachmentSlot> = Vec.with_capacity(paths.len)
     for i in 0..paths.len {
         let (stored, name, mime) = upload_attachment_file(paths[i].value, mut link)?
@@ -106,7 +114,7 @@ fn ingest_attachments(
 fn ingest_connector_uploads(
     paths: [PathArg],
     mut link: viz.runtime.HttpClient,
-) -> Vec<viz.runtime.ConnectorUpload> needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { Exit } {
+) -> Vec<viz.runtime.ConnectorUpload> needs { http.Tls, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { Exit } {
     let uploads: Vec<viz.runtime.ConnectorUpload> = Vec.with_capacity(paths.len)
     for i in 0..paths.len {
         let raw_name = std.path.file_name(paths[i].value) catch { NotFound => paths[i].value.clone() }
@@ -130,7 +138,7 @@ fn blob_command(
     action: BlobAction,
     json: bool,
     mut link: viz.runtime.HttpClient,
-) -> u8 needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { std.sys.IoError } {
+) -> u8 needs { http.Tls, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { std.sys.IoError } {
     match action {
         .Get { digest, out } => {
             let payload = link.download_blob(digest) catch {

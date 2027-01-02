@@ -232,9 +232,14 @@ pub fn Client.needs_snapshot(c: Client) -> bool {
     c.resync
 }
 
+/// Forces the client to require a fresh snapshot before applying further incremental deltas.
+pub fn Client.invalidate_sync(mut c: Client) {
+    c.resync = true
+}
+
 pub fn Client.observe(mut c: Client, move snapshot: viz.core.Snapshot) {
     if !c.connected || snapshot.machine != c.view.machine || snapshot.revision < c.view.revision { return }
-    let server_restarted = snapshot.revision == c.view.revision && snapshot.sync_seq.value == 0u64 && c.view.sync_seq.value > 0u64
+    let server_restarted = snapshot.incarnation != c.view.incarnation
     if !c.resync && !server_restarted && snapshot.revision == c.view.revision && snapshot.sync_seq < c.view.sync_seq { return }
     let rev = snapshot.revision
     c.streamed_chunks.clear()
@@ -282,14 +287,15 @@ priv fn Client.apply_delta(mut c: Client, move delta: viz.core.Delta) {
             }
         }
         .TurnChunk { revision, id, offset, text } => {
-            c.advance_revision(revision)
             let matched = false
             for item in mut c.view.turns {
                 if item.id == id {
                     matched = true
                     if offset != item.output.len() {
                         c.resync = true
-                    } else if !text.is_empty() {
+                        return
+                    }
+                    if !text.is_empty() {
                         item.output.push(text)
                     }
                     break
@@ -297,13 +303,16 @@ priv fn Client.apply_delta(mut c: Client, move delta: viz.core.Delta) {
             }
             if !matched {
                 c.resync = true
+                return
             }
+            c.advance_revision(revision)
             c.push_streamed_chunk(id, offset, move text)
         }
         .TurnStatus { revision, id, status, diagnostic } => {
-            c.advance_revision(revision)
+            let matched = false
             for item in mut c.view.turns {
                 if item.id == id {
+                    matched = true
                     item.status = status
                     if status == .Interrupted {
                         item.diagnostic = move diagnostic
@@ -311,10 +320,33 @@ priv fn Client.apply_delta(mut c: Client, move delta: viz.core.Delta) {
                     break
                 }
             }
+            if !matched {
+                c.resync = true
+                return
+            }
+            c.advance_revision(revision)
         }
         .QueueSet { revision, target, items } => {
             c.advance_revision(revision)
             c.view.replace_thread_queue(target, items.view_of())
+        }
+        .QueueInserted { revision, item } => {
+            c.advance_revision(revision)
+            c.view.insert_queue_item(move item)
+        }
+        .QueueRemoved { revision, target, id } => {
+            if !c.view.remove_queue_item(target, id) {
+                c.resync = true
+                return
+            }
+            c.advance_revision(revision)
+        }
+        .QueueUpdated { revision, item, placement } => {
+            if !c.view.update_queue_item(move item, placement) {
+                c.resync = true
+                return
+            }
+            c.advance_revision(revision)
         }
         .SteeringResolved { revision, id, outcome, note, .. } => {
             c.advance_revision(revision)
@@ -397,19 +429,15 @@ pub fn Client.attach(mut c: Client, machine: viz.core.Machine, instance: viz.cor
 
 pub fn Client.stop(mut c: Client, thread: viz.core.Thread) -> viz.core.Command fails { NotFound } {
     for turn in c.view.turns {
-        if turn.target.thread == thread && turn.status == .Running {
+        if turn.target.thread == thread && turn.status is .Accepted | .Running {
             let id = turn.id
             return c.issue(.Stop { thread, op: .Some(id) })
         }
     }
     for item in c.view.queue {
         if item.target.thread == thread && item.state == .Waiting {
-            return c.issue(.Stop { thread, op: .None })
-        }
-    }
-    for turn in c.view.turns {
-        if turn.target.thread == thread && turn.status == .Accepted {
-            return c.issue(.Stop { thread, op: .None })
+            let qid = item.id
+            return c.issue(.Stop { thread, queue_id: .Some(qid) })
         }
     }
     fail NotFound {}
