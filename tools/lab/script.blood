@@ -9,6 +9,9 @@ pub struct Script {
     priv v2: bool = false
     priv steering: bool = false
     priv bg: bool = false
+    priv mcp_http: bool = false
+    priv captured_mcp_servers_json: str = ""
+    priv launch_info: str = ""
     priv model: str = "script-default"
     priv effort: str = "medium"
     priv collided_tool_pending: bool = false
@@ -43,7 +46,7 @@ priv fn Script.stop(a: Script, id: jsonrpc.Id, reason: str) -> str fails { jsonr
     answer(id, "{\"stopReason\":\"$reason\"}")?
 }
 
-priv fn Script.play(mut a: Script, frame: str) -> Vec<str> fails { jsonrpc.Error, std.json.Bad, NotFound } {
+priv fn Script.play(mut a: Script, frame: str) -> Vec<str> fails { jsonrpc.Error, std.json.Bad, std.Malformed, NotFound } {
     let msg = jsonrpc.parse_message(frame)?
     if msg is .Response { response } {
         let .Some(id) = a.held.clone() else { fail NotFound {} }
@@ -77,9 +80,19 @@ priv fn Script.play(mut a: Script, frame: str) -> Vec<str> fails { jsonrpc.Error
         "initialize" => {
             a.v2 = params.field("protocolVersion")?.as_u64()? == 2
             let result = if a.v2 {
-                "{\"protocolVersion\":2,\"info\":{\"name\":\"script\",\"version\":\"1\"},\"capabilities\":{\"session\":{}}}"
+                if a.mcp_http {
+                    "{\"protocolVersion\":2,\"info\":{\"name\":\"script\",\"version\":\"1\"},\"capabilities\":{\"session\":{\"mcp\":{\"http\":{}}}}}"
+                } else {
+                    "{\"protocolVersion\":2,\"info\":{\"name\":\"script\",\"version\":\"1\"},\"capabilities\":{\"session\":{}}}"
+                }
             } else if a.steering {
-                "{\"protocolVersion\":1,\"_meta\":{\"steering\":{\"supported\":true}},\"agentCapabilities\":{\"loadSession\":true,\"sessionCapabilities\":{\"list\":{},\"close\":{}}}}"
+                if a.mcp_http {
+                    "{\"protocolVersion\":1,\"_meta\":{\"steering\":{\"supported\":true}},\"agentCapabilities\":{\"loadSession\":true,\"mcpCapabilities\":{\"http\":true},\"sessionCapabilities\":{\"list\":{},\"close\":{}}}}"
+                } else {
+                    "{\"protocolVersion\":1,\"_meta\":{\"steering\":{\"supported\":true}},\"agentCapabilities\":{\"loadSession\":true,\"sessionCapabilities\":{\"list\":{},\"close\":{}}}}"
+                }
+            } else if a.mcp_http {
+                "{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"mcpCapabilities\":{\"http\":true},\"sessionCapabilities\":{\"list\":{},\"close\":{}}}}"
             } else {
                 "{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"sessionCapabilities\":{\"list\":{},\"close\":{}}}}"
             }
@@ -116,6 +129,9 @@ priv fn Script.play(mut a: Script, frame: str) -> Vec<str> fails { jsonrpc.Error
             if params.field("sessionId")?.as_str()? != "s" {
                 return [jsonrpc.encode_response(jsonrpc.Response.err(id, jsonrpc.RpcError.new(-32002, "session not found")))?]
             }
+            if params.opt_field("mcpServers")? is .Some(ms) {
+                a.captured_mcp_servers_json = std.text.from_utf8_slice(ms.raw()?)?
+            }
             a.opened = "load"
             let cfg = a.config_options_json()
             [chunk("history")?, answer(id, "{\"configOptions\":$cfg}")?]
@@ -123,6 +139,9 @@ priv fn Script.play(mut a: Script, frame: str) -> Vec<str> fails { jsonrpc.Error
         "session/resume" => {
             if params.field("sessionId")?.as_str()? != "s" {
                 return [jsonrpc.encode_response(jsonrpc.Response.err(id, jsonrpc.RpcError.new(-32002, "session not found")))?]
+            }
+            if params.opt_field("mcpServers")? is .Some(ms) {
+                a.captured_mcp_servers_json = std.text.from_utf8_slice(ms.raw()?)?
             }
             a.opened = "resume"
             let cfg = a.config_options_json()
@@ -132,6 +151,9 @@ priv fn Script.play(mut a: Script, frame: str) -> Vec<str> fails { jsonrpc.Error
             [answer(id, "{\"configOptions\":$cfg}")?]
         }
         "session/new" => {
+            if params.opt_field("mcpServers")? is .Some(ms) {
+                a.captured_mcp_servers_json = std.text.from_utf8_slice(ms.raw()?)?
+            }
             a.opened = "new"
             let cfg = a.config_options_json()
             if a.bg {
@@ -308,7 +330,9 @@ priv fn Script.play(mut a: Script, frame: str) -> Vec<str> fails { jsonrpc.Error
             } else {
                 let version = if a.v2 { "v2" } else { "v1" }
                 let opened = a.opened.clone()
-                if verb == "protocol" {
+                if text.contains("launch-info") {
+                    frames.push(chunk(" ${a.launch_info}")?)
+                } else if verb == "protocol" {
                     frames.push(chunk(" $version $opened")?)
                 } else if verb == "config" {
                     frames.push(chunk(" model=${a.model} effort=${a.effort}")?)
@@ -329,6 +353,281 @@ pub fn Script.reply(mut a: Script, frame: str) -> Vec<str> fails { acp.Error } {
     frames
 }
 
-pub fn Script.new(steering: bool = false) -> Script { Script { steering } }
+priv fn script_is_hex64(s: str) -> bool {
+    if s.len() != 64u64 { return false }
+    for i in 0u64..64u64 {
+        if !std.text.is_ascii_hexdigit(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn script_http_call(
+    method: http.Method,
+    url: str,
+    headers: [(str, str)],
+    body: Option<str> = .None,
+) -> Result<(u16, Option<str>, str), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let req = http.ClientRequest.new(method, url)
+        .with_timeout(http.ClientTimeout { connect_ms: 5_000u64, headers_ms: 10_000u64, total_ms: 15_000u64, idle_ms: 10_000u64 })
+        .with_max_response_bytes(std.u64.MAX)
+    for (k, v) in headers {
+        req = req.with_header(k, v) catch { _ => return .Err("invalid header $k") }
+    }
+    if body is .Some(b) {
+        req = req.with_bytes_body(std.bytes.of_str(b))
+    }
+    let cfg = http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(std.u64.MAX) }
+    provide { http.TlsNone, http.DnsLookup } {
+        let stream = http.HttpStream.open(req, cfg) catch { err => return .Err("http open failed: ${std.text.show(err)}") }
+        defer http.HttpStream.close(move stream)
+        let status = stream.status()
+        let sid = stream.header("Mcp-Session-Id")
+        let raw = stream.read_all_bytes() catch { err => return .Err("http read failed: ${std.text.show(err)}") }
+        let txt = (try std.text.from_utf8(raw)).ok() ?? ""
+        .Ok((status, sid, txt))
+    }
+}
+
+priv fn script_mcp_headers(auth: str, tid: str, sid: Option<str> = .None, json_body: bool = true) -> Vec<(str, str)> {
+    let hdrs: Vec<(str, str)> = [
+        ("Authorization", auth.clone()),
+        ("X-Viz-Thread", tid.clone()),
+    ]
+    if sid is .Some(s) {
+        hdrs.push(("Mcp-Session-Id", s.clone()))
+        hdrs.push(("MCP-Protocol-Version", "2025-11-25"))
+    }
+    if json_body {
+        hdrs.push(("Content-Type", "application/json"))
+        hdrs.push(("Accept", "application/json, text/event-stream"))
+    }
+    hdrs
+}
+
+priv fn script_run_http_mcp_e2e(mcp_servers_json: str) -> Result<str, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    if mcp_servers_json.is_empty() { return .Err("missing mcpServers in session/new") }
+    let parsed: Result<(str, str, str, str, str), str> = try {
+        let s0 = std.json.Cursor.new(mcp_servers_json).index(0)?
+        let kind = s0.field("type")?.as_str()?
+        let name = s0.field("name")?.as_str()?
+        let url = s0.field("url")?.as_str()?
+        let hdrs = s0.field("headers")?
+        let auth = ""
+        let tid = ""
+        while hdrs.next_elem()? is .Some(h) {
+            let hn = h.field("name")?.as_str()?
+            let hv = h.field("value")?.as_str()?
+            if hn == "Authorization" { auth = hv } else if hn == "X-Viz-Thread" { tid = hv }
+        }
+        .Ok((kind, name, url, auth, tid))
+    } catch { _ => .Err("failed to parse HTTP mcpServers JSON: $mcp_servers_json") }
+    let (kind, name, url, auth, tid) = parsed?
+    if kind != "http" || name != "viz" { return .Err("unexpected mcpServer kind=$kind name=$name") }
+    if !url.starts_with("http://127.0.0.1:") || !url.ends_with("/mcp") {
+        return .Err("unexpected loopback URL: $url")
+    }
+    let .Ok(token) = try std.text.strip_prefix(auth, "Bearer ") else {
+        return .Err("missing Bearer prefix in Authorization header")
+    }
+    if !script_is_hex64(token) { return .Err("bearer token is not 64 hex chars (len=${token.len()})") }
+    if tid.is_empty() { return .Err("missing X-Viz-Thread header") }
+
+    // 1. Calling loopback /mcp WITHOUT bearer token MUST fail with HTTP 401!
+    let init_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"scripted-http","version":"1"}}}"#
+    let (no_auth_st, _, _) = script_http_call(.Post, url, [
+        ("Content-Type", "application/json"),
+        ("Accept", "application/json, text/event-stream"),
+        ("X-Viz-Thread", tid.clone()),
+    ], .Some(init_body.clone()))?
+    if no_auth_st != 401u16 { return .Err("expected 401 without bearer token, got $no_auth_st") }
+
+    // 2. Calling /v1/snapshot on loopback MCP-only port WITH valid bearer token MUST fail with HTTP 404!
+    let base_url = std.text.strip_suffix(url, "/mcp") catch { NotFound {} => return .Err("bad url suffix") }
+    let (snap_st, _, _) = script_http_call(.Get, "$base_url/v1/snapshot", [("Authorization", auth.clone())])?
+    if snap_st != 404u16 { return .Err("expected 404 on /v1/snapshot over McpOnly proxy, got $snap_st") }
+
+    // 3. Full live MCP over HTTP: initialize -> notifications/initialized -> tools/list -> set_status -> message_user -> DELETE
+    let (init_st, sid_opt, init_txt) = script_http_call(.Post, url, script_mcp_headers(auth, tid).view_of(), .Some(init_body))?
+    if init_st != 200u16 || !init_txt.contains("2025-11-25") {
+        return .Err("MCP initialize failed: status=$init_st body=$init_txt")
+    }
+    let .Some(sid) = sid_opt else { return .Err("missing Mcp-Session-Id from HTTP MCP initialize") }
+    let sess_hdrs = script_mcp_headers(auth, tid, .Some(sid.clone()))
+
+    let (ack_st, _, _) = script_http_call(.Post, url, sess_hdrs.view_of(), .Some(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#))?
+    if ack_st != 202u16 { return .Err("notifications/initialized returned $ack_st") }
+
+    let (list_st, _, list_txt) = script_http_call(.Post, url, sess_hdrs.view_of(), .Some(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#))?
+    if list_st != 200u16 || !list_txt.contains("\"message_user\"") || !list_txt.contains("\"set_status\"")
+        || !list_txt.contains("\"readOnlyHint\":true") || !list_txt.contains("\"anthropic/alwaysLoad\":true") {
+        return .Err("HTTP MCP tools/list mismatch: status=$list_st body=$list_txt")
+    }
+
+    let (st_code, _, st_txt) = script_http_call(.Post, url, sess_hdrs.view_of(), .Some(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"set_status","arguments":{"status":"HTTP MCP active"}}}"#))?
+    if st_code != 200u16 || st_txt.contains("\"isError\":true") {
+        return .Err("HTTP MCP set_status failed: status=$st_code body=$st_txt")
+    }
+
+    let (msg_code, _, msg_txt) = script_http_call(.Post, url, sess_hdrs.view_of(), .Some(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"message_user","arguments":{"message":"Hello from live HTTP MCP!"}}}"#))?
+    if msg_code != 200u16 || msg_txt.contains("\"isError\":true") || !msg_txt.contains("Sent to the user") {
+        return .Err("HTTP MCP message_user failed: status=$msg_code body=$msg_txt")
+    }
+
+    let (del_code, _, _) = script_http_call(.Delete, url, script_mcp_headers(auth, tid, .Some(sid), false).view_of())?
+    if del_code != 204u16 { return .Err("DELETE /mcp returned $del_code") }
+    .Ok("internal-http-mcp-ok")
+}
+
+priv fn script_read_child_line(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes) -> Result<str, str> needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + std.time.seconds(10).ns.to_u64()
+    loop {
+        let raw = buf.view_of()
+        for i in 0u64..raw.len {
+            if raw[i] == '\n' {
+                let line = (try std.text.from_utf8_slice(raw[0u64..i])).ok() ?? ""
+                buf.consume(i + 1u64)
+                return .Ok(line)
+            }
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline { return .Err("timed out reading stdio MCP response line") }
+        let n = child.read_stdout_within(mut buf, deadline - now) catch {
+            std.sys.IoError { kind, .. } => return .Err("stdio MCP read error: ${kind.message()}")
+        }
+        if n == 0u64 { return .Err("unexpected EOF from stdio MCP bridge") }
+    }
+}
+
+priv fn script_write_child_line(mut child: std.sys.IoChild, line: str) -> Result<(), str> {
+    child.write_all(std.bytes.of_str("$line\n").view_of()) catch {
+        std.sys.IoError { kind, .. } => return .Err("write to stdio MCP bridge failed: ${kind.message()}")
+    }
+    .Ok(())
+}
+
+priv fn script_run_stdio_mcp_e2e(mcp_servers_json: str) -> Result<str, str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if mcp_servers_json.is_empty() { return .Err("missing mcpServers in session/new") }
+    let parsed: Result<(str, str, Vec<str>, Vec<(str, str)>), str> = try {
+        let s0 = std.json.Cursor.new(mcp_servers_json).index(0)?
+        if s0.opt_field("type")?.is_some() { return .Err("stdio mcpServer must not have 'type' field") }
+        let name = s0.field("name")?.as_str()?
+        let command = s0.field("command")?.as_str()?
+        let args_cur = s0.field("args")?
+        let args: Vec<str> = []
+        while args_cur.next_elem()? is .Some(a) { args.push(a.as_str()?) }
+        let env_cur = s0.field("env")?
+        let env_pairs: Vec<(str, str)> = []
+        while env_cur.next_elem()? is .Some(e) {
+            env_pairs.push((e.field("name")?.as_str()?, e.field("value")?.as_str()?))
+        }
+        .Ok((name, command, args, env_pairs))
+    } catch { _ => .Err("failed to parse Stdio mcpServers JSON: $mcp_servers_json") }
+    let (name, command, args, env_pairs) = parsed?
+    if name != "viz" || command.is_empty() || args.len() != 3u64 || args[0] != "mcp" || args[1] != "--thread" || args[2].is_empty() {
+        return .Err("unexpected stdio mcpServer spec: name=$name cmd=$command args=${std.text.join(args, ",")}")
+    }
+    if !env_pairs.any({ p => p.0 == "VIZ_STATE" && !p.1.is_empty() }) {
+        return .Err("stdio mcpServer env missing VIZ_STATE")
+    }
+
+    // Spawn the EXACT stdio bridge command received in session/new!
+    let cmd = std.sys.command(command)
+    for arg in args { cmd.args.push(arg.clone()) }
+    let merged = Map.new<str, str>()
+    for (k, v) in std.sys.Env.vars() { merged.insert(k.clone(), v.clone()) }
+    for (k, v) in env_pairs { merged.insert(k.clone(), v.clone()) }
+    let child_env: Vec<str> = []
+    for k in merged.keys_view() {
+        if merged.get_view(k) is .Some(v) { child_env.push("$k=$v") }
+    }
+    cmd.env = .Some(move child_env)
+    cmd.timeout_ns = 0u64
+
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+    }) catch { std.sys.IoError { kind, .. } => return .Err("failed to spawn stdio MCP bridge: ${kind.message()}") }
+    let buf = std.bytes.Bytes.new()
+    let step_res: Result<(), str> = {
+        errdefer child.abort()
+        if script_write_child_line(mut child, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"scripted-stdio","version":"1"}}}"#) is .Err(e) {
+            child.abort(); return .Err(e)
+        }
+        let init_line = match script_read_child_line(mut child, mut buf) { .Ok(l) => l, .Err(e) => { child.abort(); return .Err(e) } }
+        if !init_line.contains("2025-11-25") { child.abort(); return .Err("stdio initialize bad response: $init_line") }
+
+        if script_write_child_line(mut child, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#) is .Err(e) {
+            child.abort(); return .Err(e)
+        }
+        if script_write_child_line(mut child, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#) is .Err(e) {
+            child.abort(); return .Err(e)
+        }
+        let list_line = match script_read_child_line(mut child, mut buf) { .Ok(l) => l, .Err(e) => { child.abort(); return .Err(e) } }
+        if !list_line.contains("\"message_user\"") || !list_line.contains("\"set_status\"") {
+            child.abort(); return .Err("stdio tools/list bad response: $list_line")
+        }
+
+        if script_write_child_line(mut child, r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"message_user","arguments":{"message":"Hello from live Stdio MCP!"}}}"#) is .Err(e) {
+            child.abort(); return .Err(e)
+        }
+        let call_line = match script_read_child_line(mut child, mut buf) { .Ok(l) => l, .Err(e) => { child.abort(); return .Err(e) } }
+        if call_line.contains("\"isError\":true") || !call_line.contains("Sent to the user") {
+            child.abort(); return .Err("stdio message_user failed: $call_line")
+        }
+        child.close_stdin()
+        let out = child.close() catch { std.sys.IoError { kind, .. } => return .Err("stdio MCP bridge close failed: ${kind.message()}") }
+        if out.status != (.Code { code: 0u8 }) {
+            return .Err("stdio MCP bridge exited non-zero (stderr: ${out.stderr})")
+        }
+        .Ok(())
+    }
+    match step_res {
+        .Ok(()) => .Ok("internal-stdio-mcp-secret")
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Host-capable reply entrypoint used by `scripted-agent` binary to execute live HTTP MCP
+/// and live Stdio MCP bridge flows when prompted with `mcp-http-e2e` or `mcp-stdio-e2e`.
+pub fn Script.reply_host(
+    mut a: Script,
+    frame: str,
+) -> Vec<str> needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Process } fails { acp.Error } {
+    if (try jsonrpc.parse_message(frame)) is .Ok(.Request { request }) && request.method == "session/prompt" {
+        let prompt_text: Option<str> = try {
+            std.json.Cursor.new(frame).field("params")?.field("prompt")?.index(0)?.field("text")?.as_str()?
+        }
+        if prompt_text is .Some(text) && (text.contains("mcp-http-e2e") || text.contains("mcp-stdio-e2e")) {
+            let outcome = if text.contains("mcp-http-e2e") {
+                script_run_http_mcp_e2e(a.captured_mcp_servers_json)
+            } else {
+                script_run_stdio_mcp_e2e(a.captured_mcp_servers_json)
+            }
+            let report = match outcome {
+                .Ok(ok_msg) => ok_msg
+                .Err(err_msg) => "mcp-e2e-FAIL: $err_msg"
+            }
+            let frames_opt: Option<Vec<str>> = try {
+                let fs: Vec<str> = []
+                if a.v2 { fs.push(answer(request.id.clone(), "{\"messageId\":\"user\"}")?) }
+                fs.push(chunk(report)?)
+                fs.push(a.stop(request.id.clone(), "end_turn")?)
+                fs
+            }
+            let .Some(fs) = frames_opt else { fail .Malformed }
+            return fs
+        }
+    }
+    a.reply(frame)?
+}
+
+pub struct ScriptOptions {
+    pub steering: bool = false
+    pub mcp_http: bool = false
+    pub launch_info: str = ""
+}
+
+pub fn Script.new(options: ScriptOptions = ScriptOptions {}) -> Script {
+    Script { steering: options.steering, mcp_http: options.mcp_http, launch_info: options.launch_info.clone() }
+}
 
 pub fn Script.background() -> Script { Script { bg: true, model: "m1" } }

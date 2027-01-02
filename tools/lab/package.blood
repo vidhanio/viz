@@ -1,17 +1,17 @@
 Package {
     name: "lab"
-    caps: [.Env, .Stdio, .Fs, .Clock, .Random]
-    test_caps: [.Net, .Process, .Scheduler]
+    caps: [.Env, .Stdio, .Fs, .Clock, .Random, .Net, .Process, .Scheduler]
+    test_caps: []
     test_deps: [
         Dep { name: "verify", source: .Blood }
         Dep { name: "discord" }
-        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "viz.runtime", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
     ]
     deps: [
         Dep { name: "acp" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "jsonrpc", source: .Blood }
         Dep { name: "viz.core" }
     ]

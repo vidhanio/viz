@@ -13,11 +13,26 @@ priv struct AgentArgs {
 
     @cli.Command(conflicts: "bg", help: "Advertise steering capability")
     steer: bool = false
+
+    @cli.Command(help: "Advertise ACP HTTP MCP capability")
+    mcp_http: bool = false
+
+    @cli.Command(help: "Test flag for verifying harness captain_args isolation")
+    captain_flag: bool = false
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemEnv, std.sys.SystemStdio } {
-        let parsed = match try cli.parse<AgentArgs>(std.os.args()) {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Dns.Live,
+    } {
+        let raw_args = std.os.args()
+        let parsed = match try cli.parse<AgentArgs>(raw_args) {
             .Ok(a) => a
             .Err(u) => {
                 if u.code == 0 {
@@ -29,14 +44,21 @@ pub fn main() -> u8 {
                 return u.code
             }
         }
+        let mcp_http = parsed.mcp_http || (std.sys.Env.var("VIZ_SCRIPT_MCP_HTTP") == .Some("1"))
+        let sandbox = std.sys.Env.var("VIZ_CAPTAIN_SANDBOX") ?? "<unset>"
+        let launch_info = "args=[${std.text.join(raw_args, ",")}] sandbox=$sandbox"
         let input = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: std.u64.MAX })
-        let script = if parsed.bg { lab.Script.background() } else { lab.Script.new(parsed.steer) }
+        let script = if parsed.bg {
+            lab.Script.background()
+        } else {
+            lab.Script.new(lab.ScriptOptions { steering: parsed.steer, mcp_http, launch_info })
+        }
         std.sys.Stdio.eprintln("scripted agent ready")
         loop {
             let read: Option<Option<str>> = try input.next_line()
             let .Some(line) = read else { return 1 }
             let .Some(frame) = line else { return 0 }
-            let .Ok(replies) = try script.reply(frame) else { return 1 }
+            let .Ok(replies) = try script.reply_host(frame) else { return 1 }
             for reply in replies {
                 if !write_line(reply) { return 1 }
             }

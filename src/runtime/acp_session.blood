@@ -792,7 +792,14 @@ pub fn AcpSession.receive_line(
     } catch {
         acp.Error.SessionLost => {
             s.binding = .None
-            s.clear_in_flight_steer()
+            if s.in_flight_steer is .Some(qid) {
+                s.clear_in_flight_steer(.Some(qid))
+                s.events.push(.SteerResult {
+                    id: qid,
+                    outcome: .Halted,
+                    note: "session lost while steering was in flight; outcome unknown",
+                })
+            }
             s.events.push(.SessionLost)
             return true
         }

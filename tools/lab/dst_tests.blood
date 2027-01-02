@@ -36,8 +36,10 @@ priv const DST_FAULT_COUNT: u64 = 10u64
 
 priv const DST_SEED: u64 = 0x4453_545F_2026u64
 priv const DST_TRIALS: u64 = 64u64
-priv const DST_STEPS: u64 = 72u64
-priv const DST_OP_COUNT: u64 = 30u64
+priv const DST_STEPS: u64 = 76u64
+priv const DST_OP_COUNT: u64 = 38u64
+
+priv const DST_NOT_CAPTAIN_REFUSAL: str = "This thread is not a captain. Reply normally; the user sees your regular messages."
 
 priv const DST_SIMDISK_SEED: u64 = 0x5344_5354_2026u64
 priv const DST_SIMDISK_TRIALS: u64 = 10u64
@@ -67,7 +69,7 @@ default_model = "b1"
 default_effort = "low"
 """
 
-priv const DST_MEM_SITES: [str; 37] = [
+priv const DST_MEM_SITES: [str; 49] = [
     "http_all_endpoints",
     "http_error_paths",
     "idempotent_retry_ok",
@@ -105,13 +107,26 @@ priv const DST_MEM_SITES: [str; 37] = [
     "watch_any_fired",
     "paused_wakeup_suppressed",
     "acp_pool_evicted_idle",
+    "captain_project_and_standalone",
+    "captain_quiet_and_history_visibility",
+    "mcp_legacy_and_modern_protocols",
+    "captain_unread_interlock",
+    "captain_ask_nonblocking_autoresolved",
+    "captain_antisilence_oneshot",
+    "captain_status_autoclear",
+    "captain_settle_and_escalate",
+    "captain_move_settle_coalesced",
+    "captain_direct_worker_said_notice",
+    "captain_crew_rules_reinjected",
+    "mcp_role_isolation_and_catalog",
 ]
 
-priv const DST_SD_SITES: [str; 4] = [
+priv const DST_SD_SITES: [str; 5] = [
     "simdisk_process_crash_recovered",
     "simdisk_power_loss_recovered",
     "simdisk_blobs_and_receipts_survived",
     "simdisk_boot2_fresh_mutations",
+    "simdisk_captain_state_survived",
 ]
 
 @derive(Copy, Eq)
@@ -122,6 +137,10 @@ priv enum DstMutant {
     CorruptReceiptReply
     CorruptPostCrashBlob
     MismatchTickProbe
+    BreakCaptainQuietTurn
+    BreakCaptainStatusAutoClear
+    BreakCrewRulesReinjection
+    BreakSettledDescendantEscalation
 }
 
 @derive(Eq)
@@ -477,6 +496,7 @@ priv struct DstAcpInner {
     priv steer_mode_next: DstSteerMode = .Confirm
     priv cancel_mode_next: DstCancelMode = .Succeed
     priv mutant: DstMutant = .None
+    priv crew_rules_injected_count: Map<viz.core.Target, u64>
     priv steer_wire_texts: Map<viz.core.Target, Vec<str>>
     priv all_prompts_by_target: Map<viz.core.Target, Vec<(str, str)>>
     priv did_delayed_steer_ack: bool = false
@@ -491,6 +511,7 @@ priv fn DstAcpState.new(mutant: DstMutant = .None) -> DstAcpState {
     DstAcpState {
         inner: std.sync.Shared.new_mutex(DstAcpInner {
             mutant,
+            crew_rules_injected_count: Map.new(),
             steer_wire_texts: Map.new(),
             all_prompts_by_target: Map.new(),
         }),
@@ -537,6 +558,24 @@ priv fn DstAcpState.last_prompt_for(s: DstAcpState, target: viz.core.Target) -> 
         let .Some(list) = st.all_prompts_by_target.get_view(target) else { return .None }
         if list.is_empty() { return .None }
         .Some(list[list.len() - 1u64].clone())
+    }
+}
+
+priv fn DstAcpState.prompts_for(s: DstAcpState, target: viz.core.Target) -> Vec<(str, str)> {
+    s.inner.with_mutex { st =>
+        match st.all_prompts_by_target.get_view(target) {
+            .Some(list) => list.to_owned()
+            .None => []
+        }
+    }
+}
+
+priv fn DstAcpState.prompt_count_for(s: DstAcpState, target: viz.core.Target) -> u64 {
+    s.inner.with_mutex { st =>
+        match st.all_prompts_by_target.get_view(target) {
+            .Some(list) => list.len()
+            .None => 0u64
+        }
     }
 }
 
@@ -762,8 +801,17 @@ priv layer DstAcpTransport(state: DstAcpState): viz.runtime.AcpTransport {
                     if dst_extract_prompt_text(line) is .Some(ptext) {
                         let tgt = st.procs[idx].target
                         let hname = st.procs[idx].harness.clone()
+                        let recorded_text = ptext
+                        if recorded_text.contains("## Crew Rules") {
+                            let prev_cnt = st.crew_rules_injected_count.lookup(tgt) ?? 0u64
+                            let next_cnt = prev_cnt + 1u64
+                            st.crew_rules_injected_count.insert(tgt, next_cnt)
+                            if st.mutant == .BreakCrewRulesReinjection && next_cnt >= 2u64 {
+                                recorded_text = recorded_text.replace("## Crew Rules", "## Stripped Rules")
+                            }
+                        }
                         let hist = st.all_prompts_by_target.remove(tgt) ?? []
-                        hist.push((hname, ptext))
+                        hist.push((hname, recorded_text))
                         st.all_prompts_by_target.insert(tgt, move hist)
                     }
                 }
@@ -856,6 +904,7 @@ priv linear struct DstRuntimeDriver {
     priv last_expired: Vec<viz.core.Target> = []
     priv last_fired_timers: Vec<(viz.core.Target, viz.core.TimerId)> = []
     priv last_woken_targets: Vec<viz.core.Target> = []
+    priv last_moved_captains: Vec<viz.core.Target> = []
     priv saw_concurrent_tool_term: bool = false
     priv saw_concurrent_v1_config_steer: bool = false
     priv saw_v1_config_done: bool = false
@@ -877,6 +926,28 @@ priv fn dst_verify_tick_probe(
     let actual_wakeup = (try sql"SELECT EXISTS(SELECT 1 FROM pending_wakeups pw JOIN threads t ON t.id = pw.subscriber_thread WHERE t.archived = 0 AND t.paused = 0 AND t.halted = 0)".scalar<u64>()).ok() ?? 99u64
     if (probe.has_wakeup != 0u64) != (actual_wakeup != 0u64) {
         return .Some(DstErr { kind: "tick_probe_mismatch", detail: "tick_probe.has_wakeup=${probe.has_wakeup} != sql=$actual_wakeup" })
+    }
+    let move_ready: u64 = if now_val >= viz.runtime.CAPTAIN_MOVE_SETTLE_NS { 1u64 } else { 0u64 }
+    let move_cutoff = now_val.saturating_sub(viz.runtime.CAPTAIN_MOVE_SETTLE_NS)
+    let actual_move = (try sql"""
+SELECT EXISTS(
+    SELECT 1 FROM captain_notices cn
+    JOIN threads c ON c.id = cn.captain_thread_id
+    WHERE $move_ready = 1
+      AND cn.told = 0
+      AND cn.kind = 'taken'
+      AND c.kind = 'captain'
+      AND c.archived = 0
+      AND c.paused = 0
+      AND c.halted = 0
+      AND NOT EXISTS (SELECT 1 FROM turns tu WHERE tu.pending = 1 AND tu.thread_id = c.id)
+      AND NOT EXISTS (SELECT 1 FROM queue q WHERE q.thread_id = c.id AND q.state IN ('waiting', 'steering'))
+    GROUP BY cn.captain_thread_id
+    HAVING MAX(cn.created_at) <= $move_cutoff
+)
+""".scalar<u64>()).ok() ?? 99u64
+    if (probe.has_settled_captain_move != 0u64) != (actual_move != 0u64) {
+        return .Some(DstErr { kind: "tick_probe_mismatch", detail: "tick_probe.has_settled_captain_move=${probe.has_settled_captain_move} != sql=$actual_move" })
     }
     let ready_q: Option<Vec<(viz.core.Target, viz.core.QueueId)>> = try { rt.with_store { s => s.ready_queued_work()? } }
     let .Some(rq) = ready_q else { return .Some(DstErr { kind: "tick_probe_sql", detail: "ready_queued_work failed" }) }
@@ -972,10 +1043,13 @@ priv fn dst_run_production_tick(
     if probe.has_wakeup != 0u64 {
         for tgt in rt.drain_wakeups(wall_now)? { drv.last_woken_targets.push(tgt) }
     }
+    if probe.has_settled_captain_move != 0u64 {
+        for tgt in rt.tick_captain_moves(wall_now)? { drv.last_moved_captains.push(tgt) }
+    }
     if probe.has_waiting_queue != 0u64 {
         let _ = rt.promote_ready_queued(wall_now)?
     }
-    if probe.has_unattempted_turn != 0u64 || probe.has_due_timer != 0u64 || probe.has_wakeup != 0u64 || probe.has_waiting_queue != 0u64 {
+    if probe.has_unattempted_turn != 0u64 || probe.has_due_timer != 0u64 || probe.has_wakeup != 0u64 || probe.has_settled_captain_move != 0u64 || probe.has_waiting_queue != 0u64 {
         if rt.pending_count()? > 0u64 {
             let _ = rt.dispatch(mut drv.pool, wall_now, mut drv.next_session_gen, mut drv.ops)?
         }
@@ -1127,12 +1201,13 @@ priv struct DstWorld {
     priv threads: Vec<viz.core.Target> = []
     priv projects: Vec<viz.core.Project> = []
     priv bots: Vec<viz.core.Target> = []
+    priv captains: Vec<viz.core.Target> = []
     priv blobs: Vec<(viz.core.BlobRef, Vec<u8>)> = []
     priv terminal_tasks: Map<DstTaskKey, viz.core.TaskStatus>
     priv tracked_steers: Map<viz.core.QueueId, DstTrackedSteer>
     priv pending_steer_checks: Vec<(viz.core.Target, viz.core.QueueId, viz.core.SteeringOutcome, str)> = []
     priv paused_threads: Set<viz.core.Thread>
-    priv resumed_just_now: Set<viz.core.Thread>
+    priv paused_at_rev: Map<viz.core.Thread, u64>
     priv watches: Vec<DstWatchTracker> = []
     priv recorded_cmds: Vec<(viz.core.Command, viz.core.Reply)> = []
     priv completed_turn_ops: Set<viz.core.Operation>
@@ -1141,6 +1216,17 @@ priv struct DstWorld {
     priv checked_aba_threads: Set<viz.core.Thread>
     priv expected_slash_bot: Option<viz.core.Target> = .None
     priv expected_posix_bot: Option<viz.core.Target> = .None
+    priv captain_msg_sent_turns: Set<viz.core.Operation>
+    priv captain_has_public_msg: Set<viz.core.Thread>
+    priv captain_hist_dirty: Set<viz.core.Thread>
+    priv captain_status_expect_cleared: Set<viz.core.Thread>
+    priv captain_expect_escalated: Set<viz.core.Thread>
+    priv expected_crew_checks: Vec<(viz.core.Target, u64, str)> = []
+    priv mcp_seq: u64 = 100u64
+    priv saw_mcp_legacy: bool = false
+    priv saw_mcp_modern: bool = false
+    priv saw_proj_captain_msg: bool = false
+    priv saw_standalone_captain_msg: bool = false
     priv prev_rev: u64 = 0u64
     priv prev_seq: u64 = 0u64
     priv hits: Set<str>
@@ -1158,14 +1244,118 @@ priv fn DstWorld.new(boot_id: u64 = 1u64, mutant: DstMutant = .None) -> DstWorld
         terminal_tasks: Map.new(),
         tracked_steers: Map.new(),
         paused_threads: Set.new(),
-        resumed_just_now: Set.new(),
+        paused_at_rev: Map.new(),
         completed_turn_ops: Set.new(),
         thread_wipe_gens: Map.new(),
         last_beta_prompt: Map.new(),
         checked_aba_threads: Set.new(),
+        captain_msg_sent_turns: Set.new(),
+        captain_has_public_msg: Set.new(),
+        captain_hist_dirty: Set.new(),
+        captain_status_expect_cleared: Set.new(),
+        captain_expect_escalated: Set.new(),
         hits: Set.new(),
         mutant,
     }
+}
+
+priv fn dst_mcp_post(
+    srv: http.TestServer,
+    body: str,
+    thread_id: Option<u64> = .None,
+    session_id: Option<str> = .None,
+    protocol_version: Option<str> = .None,
+    mcp_method: Option<str> = .None,
+    mcp_name: Option<str> = .None,
+) -> http.TestRes needs { http.Exchange } {
+    let req = http.TestReq.post("/mcp")
+        .host("127.0.0.1")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Content-Type", "application/json")
+        .body_json(body)
+    if thread_id is .Some(tid) { req = req.header("X-Viz-Thread", "$tid") }
+    if session_id is .Some(sid) { req = req.header("Mcp-Session-Id", sid) }
+    if protocol_version is .Some(ver) { req = req.header("MCP-Protocol-Version", ver) }
+    if mcp_method is .Some(m) { req = req.header("Mcp-Method", m) }
+    if mcp_name is .Some(n) { req = req.header("Mcp-Name", n) }
+    srv.call(req)
+}
+
+priv fn dst_mcp_legacy_init(srv: http.TestServer, thread_id: Option<u64>) -> Result<str, DstErr> needs { http.Exchange } {
+    let init_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"dst","version":"0.1"}}}"#
+    let res = dst_mcp_post(srv, init_body, thread_id)
+    if res.status != 200u16 {
+        return .Err(DstErr { kind: "mcp_init_status", detail: "MCP initialize -> ${res.status}" })
+    }
+    let .Some(sid_view) = res.header("Mcp-Session-Id") else {
+        return .Err(DstErr { kind: "mcp_init_sid", detail: "missing Mcp-Session-Id header" })
+    }
+    let sid = sid_view.to_owned()
+    let note = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+    let ack = dst_mcp_post(srv, note, thread_id, .Some(sid.clone()), .Some("2025-11-25"))
+    if ack.status != 202u16 {
+        return .Err(DstErr { kind: "mcp_init_ack", detail: "notifications/initialized -> ${ack.status}" })
+    }
+    .Ok(sid)
+}
+
+priv fn dst_mcp_call_modern(
+    mut w: DstWorld,
+    srv: http.TestServer,
+    tool: str,
+    args_json: str,
+    thread_id: Option<u64>,
+    drop_flaky: bool,
+) -> Result<str, DstErr> needs { http.Exchange, http.SseHub } {
+    let id = w.mcp_seq
+    w.mcp_seq += 1u64
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":${std.json.encode(tool)},\"arguments\":$args_json,\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}"
+    let res = dst_mcp_post(srv, body, thread_id, .None, .Some("2026-07-28"), .Some("tools/call"), .Some(tool.clone()))
+    if res.status != 200u16 {
+        return .Err(DstErr { kind: "mcp_call_status", detail: "modern /mcp $tool -> ${res.status}" })
+    }
+    let _ = dst_drain_sse(mut w, srv, drop_flaky)?
+    w.saw_mcp_modern = true
+    if w.saw_mcp_legacy && w.saw_mcp_modern { let _ = w.hits.insert("mcp_legacy_and_modern_protocols") }
+    match (try res.body_text()) {
+        .Ok(txt) => .Ok(txt)
+        .Err(_) => .Err(DstErr { kind: "mcp_call_utf8", detail: "non-UTF8 /mcp response" })
+    }
+}
+
+priv fn dst_mcp_call_legacy(
+    mut w: DstWorld,
+    srv: http.TestServer,
+    sid: str,
+    tool: str,
+    args_json: str,
+    thread_id: Option<u64>,
+    drop_flaky: bool,
+) -> Result<str, DstErr> needs { http.Exchange, http.SseHub } {
+    let id = w.mcp_seq
+    w.mcp_seq += 1u64
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":${std.json.encode(tool)},\"arguments\":$args_json}}"
+    let res = dst_mcp_post(srv, body, thread_id, .Some(sid.clone()), .Some("2025-11-25"))
+    if res.status != 200u16 {
+        return .Err(DstErr { kind: "mcp_call_status", detail: "legacy /mcp $tool -> ${res.status}" })
+    }
+    let _ = dst_drain_sse(mut w, srv, drop_flaky)?
+    w.saw_mcp_legacy = true
+    if w.saw_mcp_legacy && w.saw_mcp_modern { let _ = w.hits.insert("mcp_legacy_and_modern_protocols") }
+    match (try res.body_text()) {
+        .Ok(txt) => .Ok(txt)
+        .Err(_) => .Err(DstErr { kind: "mcp_call_utf8", detail: "non-UTF8 /mcp response" })
+    }
+}
+
+priv fn dst_mcp_result_is_error(raw: str) -> bool {
+    let parsed: Option<Option<bool>> = try { std.json.Cursor.new(raw).field("result")?.opt_bool("isError")? }
+    parsed == .Some(.Some(true))
+}
+
+priv fn dst_mcp_result_text(raw: str) -> str {
+    let parsed: Option<str> = try { std.json.Cursor.new(raw).field("result")?.field("content")?.index(0)?.field("text")?.as_str()? }
+    parsed ?? ""
 }
 
 priv fn dst_http_snapshot(srv: http.TestServer) -> Result<viz.core.Snapshot, DstErr> needs { http.Exchange } {
@@ -1648,11 +1838,16 @@ priv fn dst_check_invariants(
         if w.paused_threads.contains(wt.thread) {
             return .Some(DstErr { kind: "paused_wakeup_delivered", detail: "wakeup delivered to paused thread" })
         }
-        if w.resumed_just_now.contains(wt.thread) {
-            return .Some(DstErr { kind: "resumed_wakeup_flood", detail: "suppressed wakeup flooded resumed thread" })
+    }
+    for pt in w.paused_threads.items_view() {
+        if w.paused_at_rev.lookup(pt) is .Some(prev) {
+            let ptid = pt.value
+            let leaked = (try sql"SELECT COUNT(*) FROM pending_wakeups WHERE subscriber_thread=$ptid AND revision > $prev".scalar<u64>()).ok() ?? 1u64
+            if leaked != 0u64 {
+                return .Some(DstErr { kind: "paused_wakeup_leaked", detail: "wakeup was enqueued while thread #$ptid was paused" })
+            }
         }
     }
-    w.resumed_just_now.clear()
     for wt in mut w.watches {
         for sw in snap.watches {
             if sw.id == wt.id && !sw.active && wt.fired_count == 0u64 {
@@ -1672,6 +1867,119 @@ priv fn dst_check_invariants(
             }
         }
     }
+
+    // Invariant 9: Captain quiet-turn, history visibility, anti-silence no-loop, status auto-clear,
+    // settled_at / descendant-question escalation, and Crew Rules delivery & re-injection!
+    for op_id in w.captain_msg_sent_turns.items_view() {
+        let s = "${op_id.session.value}"
+        let q = "${op_id.sequence}"
+        if (try sql"SELECT quiet FROM turns WHERE session=$s AND sequence=$q".scalar_opt<u64>()).ok() is .Some(.Some(qv)) {
+            if qv != 0u64 {
+                return .Some(DstErr { kind: "captain_quiet_not_cleared", detail: "Captain turn (${op_id.session.value}:${op_id.sequence}) remained quiet=1 after message_user" })
+            }
+        }
+    }
+
+    for conv in snap.catalog.threads {
+        if !conv.kind.is_captain() { continue }
+        let tid = conv.target.thread.value
+
+        // 9a. History visibility: include_activity=false hides raw Assistant entries & shows CaptainMessage;
+        //     include_activity=true exposes raw Assistant entries!
+        if w.captain_has_public_msg.contains(conv.target.thread) && w.captain_hist_dirty.remove(conv.target.thread) {
+            let q_def = srv.post_json("/v1/history", viz.core.Query {
+                scope: .Thread(conv.target.thread),
+                kind: .Page { direction: .Before, cursor: viz.core.Cursor { value: 0u64 } },
+                limit: 500u64,
+                include_activity: false,
+            })
+            let def_opt: Option<viz.core.Page> = try q_def.json<viz.core.Page>()
+            let .Some(def_page) = def_opt else {
+                return .Some(DstErr { kind: "captain_history_err", detail: "default history query failed for Captain #$tid" })
+            }
+            if def_page.entries.any({ e => e.kind == .Assistant }) {
+                return .Some(DstErr { kind: "captain_history_leaked_assistant", detail: "Captain #$tid leaked Assistant entry with include_activity=false" })
+            }
+            if !def_page.entries.any({ e => e.kind == .CaptainMessage }) {
+                return .Some(DstErr { kind: "captain_history_missing_msg", detail: "Captain #$tid missing CaptainMessage on default Query" })
+            }
+            let q_act = srv.post_json("/v1/history", viz.core.Query {
+                scope: .Thread(conv.target.thread),
+                kind: .Page { direction: .Before, cursor: viz.core.Cursor { value: 0u64 } },
+                limit: 500u64,
+                include_activity: true,
+            })
+            let act_opt: Option<viz.core.Page> = try q_act.json<viz.core.Page>()
+            if act_opt is .Some(act_page) && act_page.entries.any({ e => e.kind == .Assistant }) {
+                let _ = w.hits.insert("captain_quiet_and_history_visibility")
+            }
+        }
+
+        // 9b. One-shot anti-silence no-loop invariant: never two consecutive UNANSWERED_PROMPT turns!
+        let rem_prompt = viz.runtime.UNANSWERED_PROMPT
+        let prev_was_rem = false
+        if (try sql"SELECT origin, prompt FROM turns WHERE thread_id=$tid ORDER BY revision ASC".query_as<DstTurnOriginRow>()) is .Ok(trows) {
+            for trow in trows {
+                let is_rem = trow.origin == "system" && trow.prompt == rem_prompt
+                if is_rem && prev_was_rem {
+                    return .Some(DstErr { kind: "captain_antisilence_loop", detail: "Captain #$tid triggered consecutive UNANSWERED_PROMPT turns" })
+                }
+                prev_was_rem = is_rem
+            }
+        }
+
+        // 9c. Status auto-clear invariant after .Cancelled / .Interrupted
+        if w.captain_status_expect_cleared.contains(conv.target.thread) {
+            let db_st = (try sql"SELECT status_text FROM threads WHERE id=$tid".scalar<str>()).ok() ?? ""
+            if conv.status_text.is_some() || !db_st.is_empty() {
+                return .Some(DstErr { kind: "captain_status_not_cleared", detail: "Captain #$tid retained status_text '$db_st' after cancel/interrupt" })
+            }
+        }
+
+        // 9d. Settled vs descendant-question / CaptainMessage escalation invariant
+        let sub_targets = snap.catalog.subtree(.Thread(conv.target.thread))
+        let sub_qs = snap.questions.filter { q => sub_targets.contains(q.target) }
+        if conv.settled_at is .Some(st) {
+            for q in sub_qs {
+                if q.created_at > st {
+                    return .Some(DstErr { kind: "captain_settled_missed_escalation", detail: "Captain #$tid remained settled despite descendant question #${q.id.value}" })
+                }
+            }
+            if conv.last_news_at < st && !sub_qs.any({ q => q.created_at >= st }) {
+                if conv.needs_attention(sub_qs.view_of()) {
+                    return .Some(DstErr { kind: "captain_settled_false_attention", detail: "settled Captain #$tid falsely reported needs_attention=true" })
+                }
+            }
+        }
+        if w.captain_expect_escalated.contains(conv.target.thread) {
+            let db_settled = (try sql"SELECT settled_at FROM threads WHERE id=$tid".scalar_opt<u64>()).ok() ?? .None
+            if conv.settled_at.is_some() || db_settled.is_some() || !conv.needs_attention(sub_qs.view_of()) {
+                return .Some(DstErr { kind: "captain_settled_missed_escalation", detail: "Captain #$tid failed to unsettle or raise needs_attention on news/descendant question" })
+            }
+        }
+    }
+
+    // 9e. Crew Rules delivery & re-injection check on child worker ACP wire prompts
+    let still_pending_crew: Vec<(viz.core.Target, u64, str)> = []
+    for (wt, min_idx, rule_needle) in std.mem.replace(mut w.expected_crew_checks, []) {
+        let prompts = acp_state.prompts_for(wt)
+        if prompts.len() > min_idx {
+            let found_rule = false
+            for pi in min_idx..prompts.len() {
+                if prompts[pi].1.contains("## Crew Rules") && prompts[pi].1.contains(rule_needle) {
+                    found_rule = true
+                    break
+                }
+            }
+            if !found_rule {
+                return .Some(DstErr { kind: "crew_rules_missing", detail: "worker #${wt.thread.value} missed '## Crew Rules' containing '$rule_needle'" })
+            }
+        } else {
+            still_pending_crew.push((wt, min_idx, rule_needle.clone()))
+        }
+    }
+    w.expected_crew_checks = still_pending_crew
+
     .None
 }
 
@@ -1741,6 +2049,12 @@ PRAGMA foreign_keys = ON;
 """)?
 }
 
+@derive(sql.Row)
+priv struct DstTurnOriginRow {
+    priv origin: str
+    priv prompt: str
+}
+
 priv fn dst_pick_thread(w: DstWorld, draw: u64) -> Option<viz.core.Target> {
     if w.threads.is_empty() { .None } else { .Some(w.threads[draw % w.threads.len()]) }
 }
@@ -1799,6 +2113,26 @@ priv fn dst_pump_steps(
     .Ok(())
 }
 
+priv fn dst_pump_until_idle(
+    target: viz.core.Target,
+    max_ticks: u64,
+    state: viz.runtime.VizServerState,
+    drv: std.sync.Shared<std.sync.Mutex<DstRuntimeDriver>>,
+    acp_state: DstAcpState,
+    mut w: DstWorld,
+    srv: http.TestServer,
+    drop_flaky: bool,
+) -> Result<(), DstErr> needs { viz.runtime.AcpTransport, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Env, std.Log, http.SseHub, http.Exchange } {
+    for _ in 0u64..max_ticks {
+        dst_step_production_and_publish(state, drv, acp_state, mut w, srv, drop_flaky)?
+        let snap = dst_http_snapshot(srv)?
+        if !snap.turns.any({ tr => tr.target == target && (tr.status is .Accepted | .Running | .Stopping) }) {
+            return .Ok(())
+        }
+    }
+    .Ok(())
+}
+
 priv fn dst_execute_op(
     op: u64,
     step_idx: u64,
@@ -1835,12 +2169,18 @@ priv fn dst_execute_op(
                 match rep.allocated {
                     .Some(.Thread(th)) => {
                         w.threads.push(th)
-                        if kind_draw == 1u64 && w.bots.is_empty() { w.bots.push(th) }
+                        if kind_draw == 1u64 && w.bots.is_empty() {
+                            w.bots.push(th)
+                            w.captains.push(th)
+                        }
                     }
                     .Some(.Project(pid)) => {
                         w.projects.push(pid)
                         for conv in dst_http_snapshot(srv)?.catalog.threads {
-                            if conv.target.project == .Some(pid) && !w.threads.contains(conv.target) { w.threads.push(conv.target) }
+                            if conv.target.project == .Some(pid) {
+                                if !w.threads.contains(conv.target) { w.threads.push(conv.target) }
+                                if conv.kind.is_captain() && !w.captains.contains(conv.target) { w.captains.push(conv.target) }
+                            }
                         }
                     }
                     _ => {}
@@ -1929,8 +2269,19 @@ priv fn dst_execute_op(
                 if sent_slash && !w.hits.contains("posix_path_delivers_instructions") {
                     dst_pump_steps(5u64, state, drv, acp_state, mut w, srv, drop_flaky)?
                     if dst_check_invariants(mut w, srv, drv, acp_state) is .Some(e) { return .Err(e) }
-                    w.expected_posix_bot = .Some(bot)
-                    let _ = dst_issue(mut w, srv, .Send { thread: bot.thread, prompt: "/tmp/path/report.txt" }, false, false, drop_flaky)?
+                    let still_undelivered = drv.with_mutex { d =>
+                        match d.pool.find_index(bot) {
+                            .Some(idx) => d.pool.runner_view(idx).core.brief_rev == 0u64
+                            .None => true
+                        }
+                    } && match (try viz.runtime.previous(bot, bot_harness, bot_cwd)).ok().unwrap_or(.None) {
+                        .Some(b) => b.brief_rev == 0u64
+                        .None => true
+                    }
+                    if still_undelivered {
+                        w.expected_posix_bot = .Some(bot)
+                        let _ = dst_issue(mut w, srv, .Send { thread: bot.thread, prompt: "/tmp/path/report.txt" }, false, false, drop_flaky)?
+                    }
                 }
             }
         }
@@ -2043,7 +2394,7 @@ priv fn dst_execute_op(
         }
         9u64 => {
             let qsnap = dst_http_snapshot(srv)?
-            if qsnap.questions.is_empty() && !w.hits.contains("question_answered") {
+            if !qsnap.questions.any({ q => q.blocking }) && !w.hits.contains("question_answered") {
                 for c in qsnap.catalog.threads {
                     if !c.archived && !qsnap.turns.any({ tr => tr.target == c.target && (tr.status is .Accepted | .Running | .Stopping) }) {
                         let _ = dst_issue(mut w, srv, .Send { thread: c.target.thread, prompt: "dst-ask-$step_idx" }, false, false, drop_flaky)?
@@ -2052,6 +2403,7 @@ priv fn dst_execute_op(
                 }
             } else {
                 for q in qsnap.questions {
+                    if !q.blocking { continue }
                     if w.c_live.answer(q.target, q.id, .AllowOption("yes")) is .Some(cmd) {
                         let rep = dst_http_submit(mut w, srv, cmd, check_retry, false, drop_flaky)?
                         w.c_live.receive(rep.clone())
@@ -2073,7 +2425,7 @@ priv fn dst_execute_op(
             }
             if withdrew {
                 dst_pump_steps(2u64, state, drv, acp_state, mut w, srv, drop_flaky)?
-                if dst_http_snapshot(srv)?.questions.is_empty() {
+                if !dst_http_snapshot(srv)?.questions.any({ q => q.blocking }) {
                     let _ = w.hits.insert("question_withdrawn")
                 }
             }
@@ -2190,9 +2542,21 @@ priv fn dst_execute_op(
             if dst_pick_thread(w, t.pick(8u64)) is .Some(target) {
                 let is_p = w.paused_threads.contains(target.thread)
                 let rep = dst_issue(mut w, srv, if is_p { .Resume(target.thread) } else { .Pause(target.thread) }, false, false, drop_flaky)?
-                if rep.result is .Accepted(_) {
-                    if is_p { let _ = w.paused_threads.remove(target.thread); let _ = w.resumed_just_now.insert(target.thread) }
-                    else { let _ = w.paused_threads.insert(target.thread) }
+                if rep.result is .Accepted(acc_rev) {
+                    if is_p {
+                        let _ = w.paused_threads.remove(target.thread)
+                        if w.paused_at_rev.remove(target.thread) is .Some(prev) {
+                            let ptid = target.thread.value
+                            let rrev = acc_rev.value
+                            let leaked = (try sql"SELECT COUNT(*) FROM pending_wakeups WHERE subscriber_thread=$ptid AND revision > $prev AND revision < $rrev".scalar<u64>()).ok() ?? 1u64
+                            if leaked != 0u64 {
+                                return .Err(DstErr { kind: "resumed_wakeup_flood", detail: "suppressed wakeup queued while paused flooded resumed thread #$ptid" })
+                            }
+                        }
+                    } else {
+                        let _ = w.paused_threads.insert(target.thread)
+                        w.paused_at_rev.insert(target.thread, acc_rev.value)
+                    }
                 }
             }
         }
@@ -2225,6 +2589,9 @@ priv fn dst_execute_op(
                 let rep = dst_issue(mut w, srv, .Wipe(target.thread), false, false, drop_flaky)?
                 if rep.result is .Accepted(_) {
                     let _ = w.last_beta_prompt.remove(target.thread)
+                    let _ = w.captain_has_public_msg.remove(target.thread)
+                    let _ = w.captain_status_expect_cleared.remove(target.thread)
+                    let _ = w.captain_expect_escalated.remove(target.thread)
                 }
             }
         }
@@ -2235,7 +2602,12 @@ priv fn dst_execute_op(
                 if rep.result is .Accepted(_) {
                     w.threads = w.threads.filter { x => x != target }
                     w.bots = w.bots.filter { x => x != target }
+                    w.captains = w.captains.filter { x => x != target }
                     let _ = w.paused_threads.remove(target.thread)
+                    let _ = w.paused_at_rev.remove(target.thread)
+                    let _ = w.captain_has_public_msg.remove(target.thread)
+                    let _ = w.captain_status_expect_cleared.remove(target.thread)
+                    let _ = w.captain_expect_escalated.remove(target.thread)
                 }
             }
         }
@@ -2342,8 +2714,410 @@ priv fn dst_execute_op(
                 let _ = dst_drain_sse(mut w, srv, false)?
                 let post = dst_http_snapshot(srv)?
                 let chunks = (try sql"SELECT COUNT(*) FROM turn_chunks".scalar<u64>()).ok() ?? 1u64
-                if !post.questions.is_empty() || chunks != 0u64 || post.queue.any({ q => q.state == .Steering }) {
+                if post.questions.any({ q => q.blocking }) || chunks != 0u64 || post.queue.any({ q => q.state == .Steering }) {
                     return .Err(DstErr { kind: "recover_dirty", detail: "Runtime.recover left dirty state" })
+                }
+            }
+        }
+        29u64 => {
+            // Op 29: Captain message_user via real /mcp (legacy 2025-11-25 & modern 2026-07-28),
+            // unread-user interlock (refuses once with unread text, then retry succeeds & clears quiet=1),
+            // non-blocking CaptainAsk attached + auto-resolved on regular human .Send!
+            let cap_opt: Option<viz.core.Target> = if w.captains.is_empty() {
+                let .Ok(lbl) = try viz.core.Label.parse("Cap-$step_idx") else { return .Err(DstErr { kind: "label", detail: "bad cap label" }) }
+                let rep = dst_issue(mut w, srv, .CreateCaptain { project: .None, title: lbl, cwd: .Some("/dst"), instructions: "Always follow DST rules." }, false, false, drop_flaky)?
+                match rep.allocated {
+                    .Some(.Thread(th)) => {
+                        w.threads.push(th)
+                        if w.bots.is_empty() { w.bots.push(th) }
+                        w.captains.push(th)
+                        .Some(th)
+                    }
+                    _ => .None
+                }
+            } else {
+                .Some(w.captains[t.pick(w.captains.len())])
+            }
+            if cap_opt is .Some(cap) {
+                let snap = dst_http_snapshot(srv)?
+                let cap_conv: Option<viz.core.Conversation> = for c in snap.catalog.threads { if c.target == cap { break .Some(c.clone()) } } else { .None }
+                if cap_conv is .Some(cc) && !cc.archived && !cc.paused {
+                    let busy = snap.turns.any({ tr => tr.target == cap && (tr.status is .Accepted | .Running | .Stopping) })
+                    if !busy {
+                        // Start a held User turn so we can exercise unread-user interlock + message_user while active!
+                        let srep = dst_issue(mut w, srv, .Send { thread: cap.thread, prompt: "dst-hold-cap-$step_idx" }, false, false, drop_flaky)?
+                        if srep.disposition is .Some(.Started(turn_op)) {
+                            dst_pump_steps(4u64, state, drv, acp_state, mut w, srv, drop_flaky)?
+                            // Queue an unread user message while Captain turn is running!
+                            let unread_text = "unread-followup-$step_idx"
+                            let _ = dst_issue(mut w, srv, .Queue { thread: cap.thread, prompt: unread_text.clone() }, false, false, drop_flaky)?
+                            let use_legacy = !w.saw_mcp_legacy || (w.saw_mcp_modern && t.pick(2u64) == 0u64)
+                            let leg_sid = if use_legacy { dst_mcp_legacy_init(srv, .Some(cap.thread.value))? } else { "" }
+                            // First message_user MUST be refused with unread_user text and keep turn quiet=1!
+                            let r1 = if use_legacy {
+                                dst_mcp_call_legacy(mut w, srv, leg_sid, "message_user", "{\"message\":\"draft-$step_idx\"}", .Some(cap.thread.value), drop_flaky)?
+                            } else {
+                                dst_mcp_call_modern(mut w, srv, "message_user", "{\"message\":\"draft-$step_idx\"}", .Some(cap.thread.value), drop_flaky)?
+                            }
+                            if !dst_mcp_result_is_error(r1) || !dst_mcp_result_text(r1).contains(unread_text) {
+                                return .Err(DstErr { kind: "captain_unread_interlock_violation", detail: "first message_user did not refuse with unread user text" })
+                            }
+                            // Verify turn is STILL quiet == 1 in SQLite!
+                            let s_str = "${turn_op.session.value}"; let q_str = "${turn_op.sequence}"
+                            let q_still = (try sql"SELECT quiet FROM turns WHERE session=$s_str AND sequence=$q_str".scalar_opt<u64>()).ok() ?? .None
+                            if q_still != .Some(1u64) {
+                                return .Err(DstErr { kind: "captain_quiet_premature_clear", detail: "refused message_user prematurely cleared quiet flag" })
+                            }
+                            let _ = w.hits.insert("captain_unread_interlock")
+
+                            // Second message_user (with non-blocking CaptainAsk question) MUST succeed & clear quiet=0!
+                            let r2 = if use_legacy {
+                                dst_mcp_call_legacy(mut w, srv, leg_sid, "message_user", "{\"message\":\"public-$step_idx\",\"question\":{\"text\":\"Proceed-$step_idx?\",\"choices\":[\"Yes\",\"No\"]}}", .Some(cap.thread.value), drop_flaky)?
+                            } else {
+                                dst_mcp_call_modern(mut w, srv, "message_user", "{\"message\":\"public-$step_idx\",\"question\":{\"text\":\"Proceed-$step_idx?\",\"choices\":[\"Yes\",\"No\"]}}", .Some(cap.thread.value), drop_flaky)?
+                            }
+                            if dst_mcp_result_is_error(r2) {
+                                return .Err(DstErr { kind: "captain_msg_retry_failed", detail: "retry message_user failed: ${dst_mcp_result_text(r2)}" })
+                            }
+                            if use_legacy {
+                                let del_req = http.TestReq.delete("/mcp")
+                                    .host("127.0.0.1")
+                                    .header("Mcp-Session-Id", leg_sid)
+                                    .header("MCP-Protocol-Version", "2025-11-25")
+                                    .header("X-Viz-Thread", "${cap.thread.value}")
+                                let _ = srv.call(del_req)
+                            }
+                            let _ = w.captain_msg_sent_turns.insert(turn_op)
+                            let _ = w.captain_has_public_msg.insert(cap.thread)
+                            let _ = w.captain_hist_dirty.insert(cap.thread)
+                            if cap.project.is_some() { w.saw_proj_captain_msg = true } else { w.saw_standalone_captain_msg = true }
+                            if w.saw_proj_captain_msg && w.saw_standalone_captain_msg {
+                                let _ = w.hits.insert("captain_project_and_standalone")
+                            }
+                            // Verify non-blocking CaptainAsk is open in snapshot!
+                            let post_ask = dst_http_snapshot(srv)?
+                            if !post_ask.questions.any({ q => q.target == cap && !q.blocking && (q.kind is .CaptainAsk { .. }) }) {
+                                return .Err(DstErr { kind: "captain_ask_missing", detail: "non-blocking CaptainAsk missing after message_user" })
+                            }
+                            // Complete the held turn (turn is non-quiet so NO anti-silence reminder fires),
+                            // then human Send resolves the non-blocking CaptainAsk!
+                            let _ = acp_state.complete_all_held(" cap-internal")
+                            dst_pump_steps(6u64, state, drv, acp_state, mut w, srv, drop_flaky)?
+                            let _ = dst_issue(mut w, srv, .Send { thread: cap.thread, prompt: "yes-proceed-$step_idx" }, false, false, drop_flaky)?
+                            let post_resolve = dst_http_snapshot(srv)?
+                            if post_resolve.questions.any({ q => q.target == cap && !q.blocking }) {
+                                return .Err(DstErr { kind: "captain_ask_not_autoresolved", detail: "human Send did not auto-resolve CaptainAsk" })
+                            }
+                            let _ = w.hits.insert("captain_ask_nonblocking_autoresolved")
+                        }
+                    }
+                }
+            }
+        }
+        30u64 => {
+            // Op 30: One-shot anti-silence UNANSWERED_PROMPT on quiet User completion,
+            // and verify subsequent quiet System completion does NOT re-trigger!
+            if !w.captains.is_empty() {
+                let cap = w.captains[t.pick(w.captains.len())]
+                let snap = dst_http_snapshot(srv)?
+                let ok_idle = snap.catalog.threads.any({ c => c.target == cap && !c.archived && !c.paused && !c.halted })
+                    && !snap.turns.any({ tr => tr.target == cap && (tr.status is .Accepted | .Running | .Stopping) })
+                    && !snap.queue.any({ qi => qi.target == cap })
+                if ok_idle {
+                    let srep = dst_issue(mut w, srv, .Send { thread: cap.thread, prompt: "quiet-user-$step_idx" }, false, false, drop_flaky)?
+                    if srep.disposition is .Some(.Started(_)) {
+                        // Pump enough steps for quiet User turn to complete AND fire ONE System UNANSWERED_PROMPT AND complete it quietly!
+                        dst_pump_steps(10u64, state, drv, acp_state, mut w, srv, drop_flaky)?
+                        let post = dst_http_snapshot(srv)?
+                        let last_turn_is_rem = post.turns.any({ tr =>
+                            tr.target == cap && tr.status == .Completed && tr.origin == .System && tr.prompt == viz.runtime.UNANSWERED_PROMPT
+                        })
+                        let still_running = post.turns.any({ tr => tr.target == cap && (tr.status is .Accepted | .Running | .Stopping) })
+                        if last_turn_is_rem && !still_running {
+                            let _ = w.hits.insert("captain_antisilence_oneshot")
+                        }
+                    }
+                }
+            }
+        }
+        31u64 => {
+            // Op 31: set_status via /mcp + automatic status_text clear on .Cancelled / .Interrupted
+            if !w.captains.is_empty() {
+                let cap = w.captains[t.pick(w.captains.len())]
+                let snap = dst_http_snapshot(srv)?
+                let ok_idle = snap.catalog.threads.any({ c => c.target == cap && !c.archived && !c.paused && !c.halted })
+                    && !snap.turns.any({ tr => tr.target == cap && (tr.status is .Accepted | .Running | .Stopping) })
+                if ok_idle {
+                    let _ = w.captain_status_expect_cleared.remove(cap.thread)
+                    let r_st = dst_mcp_call_modern(mut w, srv, "set_status", "{\"status\":\"Working $step_idx\"}", .Some(cap.thread.value), drop_flaky)?
+                    if dst_mcp_result_is_error(r_st) {
+                        return .Err(DstErr { kind: "captain_set_status_failed", detail: "set_status failed: ${dst_mcp_result_text(r_st)}" })
+                    }
+                    let _ = dst_issue(mut w, srv, .Send { thread: cap.thread, prompt: "dst-hold-status-$step_idx" }, false, false, drop_flaky)?
+                    dst_pump_steps(4u64, state, drv, acp_state, mut w, srv, drop_flaky)?
+                    let _ = dst_issue(mut w, srv, .Stop { thread: cap.thread }, false, false, drop_flaky)?
+                    dst_pump_steps(4u64, state, drv, acp_state, mut w, srv, drop_flaky)?
+                    let _ = w.captain_status_expect_cleared.insert(cap.thread)
+                    let post = dst_http_snapshot(srv)?
+                    if post.catalog.threads.any({ c => c.target == cap && c.status_text.is_none() }) {
+                        let _ = w.hits.insert("captain_status_autoclear")
+                    }
+                }
+            }
+        }
+        32u64 => {
+            // Op 32: SettleThread + quiet turn stays needs_attention=false + descendant worker question unsettles!
+            if !w.captains.is_empty() {
+                let cap = w.captains[t.pick(w.captains.len())]
+                let snap = dst_http_snapshot(srv)?
+                let ok_cap = snap.catalog.threads.any({ c => c.target == cap && !c.archived && !c.paused })
+                if ok_cap {
+                    // Ensure a child worker under `cap`
+                    let child_opt: Option<viz.core.Target> = for c in snap.catalog.threads {
+                        if c.parent == .Some(cap.thread) && !c.kind.is_captain() && !c.archived
+                            && !snap.turns.any({ tr => tr.target == c.target && (tr.status is .Accepted | .Running | .Stopping) }) {
+                            break .Some(c.target)
+                        }
+                    } else { .None }
+                    if child_opt.is_none() && w.threads.len() < 10u64 {
+                        let crep = dst_issue(mut w, srv, .StartThread { project: cap.project, title: "CapChild-$step_idx", parent: .Some(cap.thread), cwd: .Some("/dst") }, false, false, drop_flaky)?
+                        if crep.allocated is .Some(.Thread(ch)) {
+                            w.threads.push(ch)
+                            child_opt = .Some(ch)
+                        }
+                    }
+                    if child_opt is .Some(child) {
+                        std.sim.ClockCtrl.advance(DST_SEC_NS)
+                        let _ = w.captain_expect_escalated.remove(cap.thread)
+                        let srep = dst_issue(mut w, srv, .SettleThread { thread: cap.thread, settled: true }, false, false, drop_flaky)?
+                        if srep.result is .Accepted(_) {
+                            let settled_snap = dst_http_snapshot(srv)?
+                            let sub_t = settled_snap.catalog.subtree(.Thread(cap.thread))
+                            let sub_q = settled_snap.questions.filter { q => sub_t.contains(q.target) }
+                            if sub_q.is_empty() {
+                                for c in settled_snap.catalog.threads {
+                                    if c.target == cap && c.needs_attention(sub_q.view_of()) {
+                                        return .Err(DstErr { kind: "captain_settled_false_attention", detail: "freshly settled Captain reported needs_attention=true" })
+                                    }
+                                }
+                            }
+                            std.sim.ClockCtrl.advance(DST_SEC_NS)
+                            // Child worker opens a blocking question -> MUST unsettle Captain & raise needs_attention!
+                            let _ = dst_issue(mut w, srv, .Send { thread: child.thread, prompt: "dst-ask-desc-$step_idx" }, false, false, drop_flaky)?
+                            dst_pump_steps(5u64, state, drv, acp_state, mut w, srv, drop_flaky)?
+                            let esc_snap = dst_http_snapshot(srv)?
+                            if esc_snap.questions.any({ q => q.target == child }) {
+                                let _ = w.captain_expect_escalated.insert(cap.thread)
+                                // Also verify /mcp pending_questions (no thread filter) returns descendant question!
+                                let pq_raw = dst_mcp_call_modern(mut w, srv, "pending_questions", r#"{"action":"list"}"#, .Some(cap.thread.value), drop_flaky)?
+                                if !dst_mcp_result_is_error(pq_raw) && dst_mcp_result_text(pq_raw).contains("Approve op?") {
+                                    let _ = w.hits.insert("captain_settle_and_escalate")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        33u64 => {
+            // Op 33: captain_thread (take_over / give_back) + user ReparentThread + 1s move-settle MOVED_PROMPT
+            // coalescing (tick_captain_moves) + direct-to-worker `said` notice piggyback onto Captain!
+            if !w.captains.is_empty() {
+                let cap = w.captains[t.pick(w.captains.len())]
+                let snap = dst_http_snapshot(srv)?
+                let cap_idle = snap.catalog.threads.any({ c => c.target == cap && !c.archived && !c.paused && !c.halted })
+                    && !snap.turns.any({ tr => tr.target == cap && (tr.status is .Accepted | .Running | .Stopping) })
+                    && !snap.queue.any({ qi => qi.target == cap })
+                if cap_idle {
+                    // Find or create a top-level regular worker thread
+                    let worker_opt: Option<viz.core.Target> = for c in snap.catalog.threads {
+                        if !c.kind.is_captain() && c.parent.is_none() && !c.archived
+                            && !snap.turns.any({ tr => tr.target == c.target && (tr.status is .Accepted | .Running | .Stopping) }) {
+                            break .Some(c.target)
+                        }
+                    } else { .None }
+                    if worker_opt.is_none() && w.threads.len() < 10u64 {
+                        let wr = dst_issue(mut w, srv, .StartThread { title: "MoveW-$step_idx", cwd: .Some("/dst") }, false, false, drop_flaky)?
+                        if wr.allocated is .Some(.Thread(wt)) { w.threads.push(wt); worker_opt = .Some(wt) }
+                    }
+                    if worker_opt is .Some(worker) {
+                        // 1. MCP captain_thread take_over then give_back (by_captain=true -> no move wakeup)
+                        let r_to = dst_mcp_call_modern(mut w, srv, "captain_thread", "{\"thread\":${worker.thread.value},\"action\":\"take_over\"}", .Some(cap.thread.value), drop_flaky)?
+                        if dst_mcp_result_is_error(r_to) {
+                            return .Err(DstErr { kind: "captain_take_over_failed", detail: "captain_thread take_over failed: ${dst_mcp_result_text(r_to)}" })
+                        }
+                        let r_gb = dst_mcp_call_modern(mut w, srv, "captain_thread", "{\"thread\":${worker.thread.value},\"action\":\"give_back\"}", .Some(cap.thread.value), drop_flaky)?
+                        if dst_mcp_result_is_error(r_gb) {
+                            return .Err(DstErr { kind: "captain_give_back_failed", detail: "captain_thread give_back failed: ${dst_mcp_result_text(r_gb)}" })
+                        }
+
+                        // 2. User ReparentThread (by_captain=false) -> 500ms does NOT wake, >=1s wakes ONCE with MOVED_PROMPT!
+                        let pcount_before = acp_state.prompt_count_for(cap)
+                        let _ = dst_issue(mut w, srv, .ReparentThread { thread: worker.thread, parent: .Some(cap.thread), by_captain: false }, false, false, drop_flaky)?
+                        std.sim.ClockCtrl.advance(500_000_000u64)
+                        dst_step_production_and_publish(state, drv, acp_state, mut w, srv, drop_flaky)?
+                        if acp_state.prompt_count_for(cap) != pcount_before {
+                            return .Err(DstErr { kind: "captain_move_premature", detail: "MOVED_PROMPT fired before 1s settle window" })
+                        }
+                        std.sim.ClockCtrl.advance(600_000_000u64)
+                        dst_pump_until_idle(cap, 350u64, state, drv, acp_state, mut w, srv, drop_flaky)?
+                        let cap_prompts = acp_state.prompts_for(cap)
+                        let saw_moved = false
+                        for pi in pcount_before..cap_prompts.len() {
+                            if cap_prompts[pi].1.contains("The user handed you these threads to manage:") && cap_prompts[pi].1.contains(viz.runtime.MOVED_PROMPT) {
+                                saw_moved = true
+                                break
+                            }
+                        }
+                        if !saw_moved {
+                            return .Err(DstErr { kind: "captain_move_not_delivered", detail: "MOVED_PROMPT + taken notice not delivered after 1s settle" })
+                        }
+                        let _ = w.hits.insert("captain_move_settle_coalesced")
+
+                        // 3. Direct-to-worker user chat (`said` notice) piggybacks onto Captain's next prompt!
+                        let said_msg = "direct-worker-chat-$step_idx"
+                        let wrep = dst_issue(mut w, srv, .Send { thread: worker.thread, prompt: said_msg.clone() }, false, false, drop_flaky)?
+                        if wrep.result is .Accepted(_) {
+                            let cap_p_before_said = acp_state.prompt_count_for(cap)
+                            let crep_s = dst_issue(mut w, srv, .Send { thread: cap.thread, prompt: "check-crew-$step_idx" }, false, false, drop_flaky)?
+                            if crep_s.disposition is .Some(.Started(_)) {
+                                dst_pump_until_idle(cap, 350u64, state, drv, acp_state, mut w, srv, drop_flaky)?
+                                let cap_prompts2 = acp_state.prompts_for(cap)
+                                let saw_said = false
+                                for pi in cap_p_before_said..cap_prompts2.len() {
+                                    if cap_prompts2[pi].1.contains("The user wrote directly to your worker threads:") && cap_prompts2[pi].1.contains(said_msg) {
+                                        saw_said = true
+                                        break
+                                    }
+                                }
+                                if !saw_said {
+                                    return .Err(DstErr { kind: "captain_said_notice_missing", detail: "direct worker chat 'said' notice did not piggyback onto Captain prompt" })
+                                }
+                                let _ = w.hits.insert("captain_direct_worker_said_notice")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        34u64 => {
+            // Op 34: crew_rules via /mcp (set -> get) + child worker receives ## Crew Rules AND
+            // re-receives updated rules on the same warm session when crew_instructions_rev bumps!
+            if !w.captains.is_empty() {
+                let cap = w.captains[t.pick(w.captains.len())]
+                let snap = dst_http_snapshot(srv)?
+                if snap.catalog.threads.any({ c => c.target == cap && !c.archived }) {
+                    let child_opt: Option<viz.core.Target> = for c in snap.catalog.threads {
+                        if c.parent == .Some(cap.thread) && !c.kind.is_captain() && !c.archived
+                            && !snap.turns.any({ tr => tr.target == c.target && (tr.status is .Accepted | .Running | .Stopping) }) {
+                            break .Some(c.target)
+                        }
+                    } else { .None }
+                    if child_opt.is_none() && w.threads.len() < 10u64 {
+                        let crep = dst_issue(mut w, srv, .StartThread { project: cap.project, title: "CrewW-$step_idx", parent: .Some(cap.thread), cwd: .Some("/dst") }, false, false, drop_flaky)?
+                        if crep.allocated is .Some(.Thread(ch)) { w.threads.push(ch); child_opt = .Some(ch) }
+                    }
+                    if child_opt is .Some(child) {
+                        let rule_v1 = "CREW-RULE-V1-$step_idx"
+                        let r_set1 = dst_mcp_call_modern(mut w, srv, "crew_rules", "{\"action\":\"set\",\"instructions\":\"$rule_v1\"}", .Some(cap.thread.value), drop_flaky)?
+                        if dst_mcp_result_is_error(r_set1) {
+                            return .Err(DstErr { kind: "crew_rules_set_err", detail: "crew_rules set v1 failed" })
+                        }
+                        let r_get1 = dst_mcp_call_modern(mut w, srv, "crew_rules", r#"{"action":"get"}"#, .Some(cap.thread.value), drop_flaky)?
+                        if !r_get1.contains(rule_v1) {
+                            return .Err(DstErr { kind: "crew_rules_get_err", detail: "crew_rules get did not return v1" })
+                        }
+                        let idx1 = acp_state.prompt_count_for(child)
+                        w.expected_crew_checks.push((child, idx1, rule_v1.clone()))
+                        let _ = dst_issue(mut w, srv, .Send { thread: child.thread, prompt: "crew-task-1-$step_idx" }, false, false, drop_flaky)?
+                        dst_pump_steps(5u64, state, drv, acp_state, mut w, srv, drop_flaky)?
+                        if dst_check_invariants(mut w, srv, drv, acp_state) is .Some(e) { return .Err(e) }
+
+                        // Now bump crew_instructions_rev via UpdateCaptain or /mcp crew_rules and verify re-injection!
+                        let rule_v2 = "CREW-RULE-V2-$step_idx"
+                        if t.pick(2u64) == 0u64 {
+                            let _ = dst_issue(mut w, srv, .UpdateCaptain { thread: cap.thread, crew_instructions: .Some(rule_v2.clone()) }, false, false, drop_flaky)?
+                        } else {
+                            let r_set2 = dst_mcp_call_modern(mut w, srv, "crew_rules", "{\"action\":\"set\",\"instructions\":\"$rule_v2\"}", .Some(cap.thread.value), drop_flaky)?
+                            if dst_mcp_result_is_error(r_set2) {
+                                return .Err(DstErr { kind: "crew_rules_set_err", detail: "crew_rules set v2 failed" })
+                            }
+                        }
+                        let idx2 = acp_state.prompt_count_for(child)
+                        w.expected_crew_checks.push((child, idx2, rule_v2.clone()))
+                        let _ = dst_issue(mut w, srv, .Send { thread: child.thread, prompt: "crew-task-2-$step_idx" }, false, false, drop_flaky)?
+                        dst_pump_steps(5u64, state, drv, acp_state, mut w, srv, drop_flaky)?
+                        if dst_check_invariants(mut w, srv, drv, acp_state) is .Some(e) { return .Err(e) }
+                        let _ = w.hits.insert("captain_crew_rules_reinjected")
+                    }
+                }
+            }
+        }
+        35u64 => {
+            // Op 35: Worker-role /mcp refusal of Captain-only tools + Captain-role catalog verification
+            let snap = dst_http_snapshot(srv)?
+            let cap_tid: Option<u64> = for c in snap.catalog.threads {
+                if c.kind.is_captain() && !c.archived { break .Some(c.target.thread.value) }
+            } else { .None }
+            let wrk_tid: Option<u64> = for c in snap.catalog.threads {
+                if !c.kind.is_captain() && !c.archived { break .Some(c.target.thread.value) }
+            } else { .None }
+            if cap_tid is .Some(ctid) && wrk_tid is .Some(wtid) {
+                let list_body = r#"{"jsonrpc":"2.0","id":901,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#
+                let cap_res = dst_mcp_post(srv, list_body, .Some(ctid), .None, .Some("2026-07-28"), .Some("tools/list"))
+                let wrk_res = dst_mcp_post(srv, list_body, .Some(wtid), .None, .Some("2026-07-28"), .Some("tools/list"))
+                let cap_txt = (try cap_res.body_text()).ok() ?? ""
+                let wrk_txt = (try wrk_res.body_text()).ok() ?? ""
+                if cap_res.status != 200u16 || wrk_res.status != 200u16
+                    || !cap_txt.contains("\"message_user\"")
+                    || !cap_txt.contains("\"readOnlyHint\":true")
+                    || !cap_txt.contains("\"anthropic/alwaysLoad\":true")
+                    || wrk_txt.contains("\"message_user\"")
+                    || wrk_txt.contains("\"set_status\"")
+                    || wrk_txt.contains("\"captain_thread\"")
+                    || wrk_txt.contains("\"crew_rules\"") {
+                    return .Err(DstErr { kind: "mcp_catalog_isolation_failed", detail: "MCP role catalog mismatch" })
+                }
+                for (tool, args) in [
+                    ("message_user", r#"{"message":"illegal"}"#),
+                    ("set_status", r#"{"status":"illegal"}"#),
+                    ("captain_thread", "{\"thread\":$wtid,\"action\":\"give_back\"}"),
+                    ("crew_rules", r#"{"action":"get"}"#),
+                ] {
+                    let ref_raw = dst_mcp_call_modern(mut w, srv, tool, args, .Some(wtid), drop_flaky)?
+                    if !dst_mcp_result_is_error(ref_raw) || dst_mcp_result_text(ref_raw) != DST_NOT_CAPTAIN_REFUSAL {
+                        return .Err(DstErr { kind: "mcp_worker_cap_not_refused", detail: "worker call to $tool was not refused" })
+                    }
+                }
+                let _ = w.hits.insert("mcp_role_isolation_and_catalog")
+            }
+        }
+        36u64 => {
+            // Op 36: Ensure a project default Captain exists and exercises message_user alongside standalone Captains!
+            if w.projects.is_empty() {
+                let rep = dst_issue(mut w, srv, .NewProject { name: "CapProj-$step_idx", cwd: "/dst" }, false, false, drop_flaky)?
+                if rep.allocated is .Some(.Project(pid)) {
+                    w.projects.push(pid)
+                    for conv in dst_http_snapshot(srv)?.catalog.threads {
+                        if conv.target.project == .Some(pid) {
+                            if !w.threads.contains(conv.target) { w.threads.push(conv.target) }
+                            if conv.kind.is_captain() && !w.captains.contains(conv.target) { w.captains.push(conv.target) }
+                        }
+                    }
+                }
+            }
+            for cap in w.captains {
+                if cap.project.is_some() {
+                    let r = dst_mcp_call_modern(mut w, srv, "message_user", "{\"message\":\"proj-cap-$step_idx\"}", .Some(cap.thread.value), drop_flaky)?
+                    if !dst_mcp_result_is_error(r) {
+                        let _ = w.captain_has_public_msg.insert(cap.thread)
+                        let _ = w.captain_hist_dirty.insert(cap.thread)
+                        w.saw_proj_captain_msg = true
+                        if w.saw_proj_captain_msg && w.saw_standalone_captain_msg {
+                            let _ = w.hits.insert("captain_project_and_standalone")
+                        }
+                    }
+                    break
                 }
             }
         }
@@ -2373,12 +3147,17 @@ priv fn dst_heal_and_drain(
         let _ = dst_issue(mut w, srv, .CancelTimer { thread: tm.target.thread, id: tm.id }, false, false, false)?
     }
 
-    for _ in 0u64..12u64 {
+    for _ in 0u64..16u64 {
         let snap = dst_http_snapshot(srv)?
         for q in snap.questions {
-            if w.c_live.answer(q.target, q.id, .AllowOption("yes")) is .Some(cmd) {
-                let rep = dst_http_submit(mut w, srv, cmd, false, false, false)?
-                w.c_live.receive(rep)
+            if q.blocking {
+                if w.c_live.answer(q.target, q.id, .AllowOption("yes")) is .Some(cmd) {
+                    let rep = dst_http_submit(mut w, srv, cmd, false, false, false)?
+                    w.c_live.receive(rep)
+                }
+            } else {
+                // Non-blocking CaptainAsk: resolved by regular human Send!
+                let _ = dst_issue(mut w, srv, .Send { thread: q.target.thread, prompt: "heal-captain-ask" }, false, false, false)?
             }
         }
         let _ = acp_state.complete_all_held(" heal-done")
@@ -2390,6 +3169,9 @@ priv fn dst_heal_and_drain(
         std.sim.ClockCtrl.advance(6u64 * DST_SEC_NS)
     }
 
+    for ctid in w.captain_has_public_msg.items_view() {
+        let _ = w.captain_hist_dirty.insert(ctid)
+    }
     if dst_check_invariants(mut w, srv, drv, acp_state) is .Some(err) { return .Err(err) }
 
     // Advance past idle TTL and verify clean AcpPool eviction!
@@ -2398,6 +3180,9 @@ priv fn dst_heal_and_drain(
     let remaining = drv.with_mutex { d => d.pool.len() }
     if remaining != 0u64 {
         return .Err(DstErr { kind: "heal_eviction_leaked", detail: "AcpPool retained $remaining idle runner(s) past TTL after heal-and-drain" })
+    }
+    for ctid in w.captain_has_public_msg.items_view() {
+        let _ = w.captain_hist_dirty.insert(ctid)
     }
     if dst_check_invariants(mut w, srv, drv, acp_state) is .Some(err) { return .Err(err) }
     .Ok(())
@@ -2474,16 +3259,93 @@ priv fn dst_run_memory_tape(
             // For targeted mutants, seed minimal deterministic scenario so mutant always executes cleanly.
             if mutant != .None {
                 let seed_res: Result<(), DstErr> = try {
-                    let rep_t = dst_issue(mut w, srv, .StartThread {
-                        title: "MutBeta", cwd: .Some("/dst"),
-                        selection: .Some(viz.core.AgentSelection { harness: (try viz.core.HarnessName.parse("beta")).ok() }),
-                    }, true, false, false)?
-                    let .Some(.Thread(tb)) = rep_t.allocated else { fail DstErr { kind: "seed_alloc", detail: "no thread allocated" } }
-                    w.threads.push(tb)
-                    let _ = dst_issue(mut w, srv, .Send { thread: tb.thread, prompt: "dst-hold-mut" }, true, false, false)?
-                    dst_pump_steps(4u64, state, drv, acp_state, mut w, srv, false)?
-                    let _ = dst_issue(mut w, srv, .Send { thread: tb.thread, prompt: "mut-steer-1" }, true, false, false)?
-                    dst_pump_steps(4u64, state, drv, acp_state, mut w, srv, false)?
+                    match mutant {
+                        .BreakCaptainQuietTurn => {
+                            let lbl = viz.core.Label.parse("MutQuietCap") catch { _ => fail DstErr { kind: "seed_label", detail: "bad label" } }
+                            let rc = dst_issue(mut w, srv, .CreateCaptain { project: .None, title: lbl, cwd: .Some("/dst") })?
+                            let .Some(.Thread(cap)) = rc.allocated else { fail DstErr { kind: "seed_alloc", detail: "no cap" } }
+                            w.threads.push(cap); w.captains.push(cap)
+                            let rs = dst_issue(mut w, srv, .Send { thread: cap.thread, prompt: "dst-hold-mut-quiet" })?
+                            let .Some(.Started(turn_op)) = rs.disposition else { fail DstErr { kind: "seed_disp", detail: "no turn started" } }
+                            dst_pump_steps(4u64, state, drv, acp_state, mut w, srv, false)?
+                            let _ = dst_mcp_call_modern(mut w, srv, "message_user", r#"{"message":"mut-public"}"#, .Some(cap.thread.value), false)?
+                            let _ = w.captain_msg_sent_turns.insert(turn_op)
+                            // Mutant: revert turns.quiet back to 1 in SQLite and sync clients to broken server state!
+                            let ms = "${turn_op.session.value}"; let mq = "${turn_op.sequence}"
+                            let _ = try sql"UPDATE turns SET quiet=1 WHERE session=$ms AND sequence=$mq".exec()
+                            let broken_snap = dst_http_snapshot(srv)?
+                            w.c_live.observe(broken_snap.clone()); w.c_flaky.observe(broken_snap)
+                        }
+                        .BreakCaptainStatusAutoClear => {
+                            let lbl = viz.core.Label.parse("MutStatusCap") catch { _ => fail DstErr { kind: "seed_label", detail: "bad label" } }
+                            let rc = dst_issue(mut w, srv, .CreateCaptain { project: .None, title: lbl, cwd: .Some("/dst") })?
+                            let .Some(.Thread(cap)) = rc.allocated else { fail DstErr { kind: "seed_alloc", detail: "no cap" } }
+                            w.threads.push(cap); w.captains.push(cap)
+                            let _ = dst_mcp_call_modern(mut w, srv, "set_status", r#"{"status":"Active mut"}"#, .Some(cap.thread.value), false)?
+                            let _ = dst_issue(mut w, srv, .Send { thread: cap.thread, prompt: "dst-hold-mut-status" })?
+                            dst_pump_steps(4u64, state, drv, acp_state, mut w, srv, false)?
+                            let _ = dst_issue(mut w, srv, .Stop { thread: cap.thread })?
+                            dst_pump_steps(4u64, state, drv, acp_state, mut w, srv, false)?
+                            let _ = w.captain_status_expect_cleared.insert(cap.thread)
+                            // Mutant: restore stale status_text in SQLite after cancel and sync clients!
+                            let ctid = cap.thread.value
+                            let _ = try sql"UPDATE threads SET status_text='Stale mut status' WHERE id=$ctid".exec()
+                            let broken_snap = dst_http_snapshot(srv)?
+                            w.c_live.observe(broken_snap.clone()); w.c_flaky.observe(broken_snap)
+                        }
+                        .BreakCrewRulesReinjection => {
+                            let lbl = viz.core.Label.parse("MutCrewCap") catch { _ => fail DstErr { kind: "seed_label", detail: "bad label" } }
+                            let rc = dst_issue(mut w, srv, .CreateCaptain { project: .None, title: lbl, cwd: .Some("/dst") })?
+                            let .Some(.Thread(cap)) = rc.allocated else { fail DstErr { kind: "seed_alloc", detail: "no cap" } }
+                            w.threads.push(cap); w.captains.push(cap)
+                            let rw = dst_issue(mut w, srv, .StartThread { title: "MutCrewW", parent: .Some(cap.thread), cwd: .Some("/dst") })?
+                            let .Some(.Thread(wrk)) = rw.allocated else { fail DstErr { kind: "seed_alloc", detail: "no worker" } }
+                            w.threads.push(wrk)
+                            let _ = dst_mcp_call_modern(mut w, srv, "crew_rules", r#"{"action":"set","instructions":"RULE-MUT-V1"}"#, .Some(cap.thread.value), false)?
+                            let i1 = acp_state.prompt_count_for(wrk)
+                            w.expected_crew_checks.push((wrk, i1, "RULE-MUT-V1"))
+                            let _ = dst_issue(mut w, srv, .Send { thread: wrk.thread, prompt: "mut-crew-1" })?
+                            dst_pump_steps(5u64, state, drv, acp_state, mut w, srv, false)?
+                            let _ = dst_mcp_call_modern(mut w, srv, "crew_rules", r#"{"action":"set","instructions":"RULE-MUT-V2"}"#, .Some(cap.thread.value), false)?
+                            let i2 = acp_state.prompt_count_for(wrk)
+                            w.expected_crew_checks.push((wrk, i2, "RULE-MUT-V2"))
+                            let _ = dst_issue(mut w, srv, .Send { thread: wrk.thread, prompt: "mut-crew-2" })?
+                            dst_pump_steps(5u64, state, drv, acp_state, mut w, srv, false)?
+                        }
+                        .BreakSettledDescendantEscalation => {
+                            let lbl = viz.core.Label.parse("MutSettleCap") catch { _ => fail DstErr { kind: "seed_label", detail: "bad label" } }
+                            let rc = dst_issue(mut w, srv, .CreateCaptain { project: .None, title: lbl, cwd: .Some("/dst") })?
+                            let .Some(.Thread(cap)) = rc.allocated else { fail DstErr { kind: "seed_alloc", detail: "no cap" } }
+                            w.threads.push(cap); w.captains.push(cap)
+                            let rw = dst_issue(mut w, srv, .StartThread { title: "MutSubW", parent: .Some(cap.thread), cwd: .Some("/dst") })?
+                            let .Some(.Thread(wrk)) = rw.allocated else { fail DstErr { kind: "seed_alloc", detail: "no worker" } }
+                            w.threads.push(wrk)
+                            std.sim.ClockCtrl.advance(DST_SEC_NS)
+                            let settle_ts = dst_wall_ts().value
+                            let _ = dst_issue(mut w, srv, .SettleThread { thread: cap.thread, settled: true })?
+                            std.sim.ClockCtrl.advance(DST_SEC_NS)
+                            let _ = dst_issue(mut w, srv, .Send { thread: wrk.thread, prompt: "dst-ask-mut-sub" })?
+                            dst_pump_steps(5u64, state, drv, acp_state, mut w, srv, false)?
+                            let _ = w.captain_expect_escalated.insert(cap.thread)
+                            // Mutant: restore settled_at on Captain after descendant question and sync clients!
+                            let ctid = cap.thread.value
+                            let _ = try sql"UPDATE threads SET settled_at=$settle_ts WHERE id=$ctid".exec()
+                            let broken_snap = dst_http_snapshot(srv)?
+                            w.c_live.observe(broken_snap.clone()); w.c_flaky.observe(broken_snap)
+                        }
+                        _ => {
+                            let rep_t = dst_issue(mut w, srv, .StartThread {
+                                title: "MutBeta", cwd: .Some("/dst"),
+                                selection: .Some(viz.core.AgentSelection { harness: (try viz.core.HarnessName.parse("beta")).ok() }),
+                            }, true, false, false)?
+                            let .Some(.Thread(tb)) = rep_t.allocated else { fail DstErr { kind: "seed_alloc", detail: "no thread allocated" } }
+                            w.threads.push(tb)
+                            let _ = dst_issue(mut w, srv, .Send { thread: tb.thread, prompt: "dst-hold-mut" }, true, false, false)?
+                            dst_pump_steps(4u64, state, drv, acp_state, mut w, srv, false)?
+                            let _ = dst_issue(mut w, srv, .Send { thread: tb.thread, prompt: "mut-steer-1" }, true, false, false)?
+                            dst_pump_steps(4u64, state, drv, acp_state, mut w, srv, false)?
+                        }
+                    }
                 }
                 if seed_res is .Err(err) { return dst_fail(mut rt, err.kind, err.detail) }
                 if dst_check_invariants(mut w, srv, drv, acp_state) is .Some(err) { return dst_fail(mut rt, err.kind, err.detail) }
@@ -2527,6 +3389,10 @@ priv struct DstPreCrashExpectations {
     priv timer_ids: Vec<viz.core.TimerId>
     priv watch_ids: Vec<viz.core.SubscriptionId>
     priv had_pending_questions: bool
+    priv captain_ask_ids: Vec<viz.core.QuestionId>
+    priv captain_target: Option<viz.core.Target>
+    priv captain_status: Option<viz.core.StatusText>
+    priv captain_crew_rules: str
     priv blobs: Vec<(viz.core.BlobRef, Vec<u8>)>
     priv receipts: Vec<(viz.core.Command, viz.core.Reply)>
     priv sessions_count: u64
@@ -2541,7 +3407,30 @@ priv fn dst_verify_simdisk_post_crash(
     if post_store_id != pre.store_id {
         return .Some(DstErr { kind: "sd_store_id_changed", detail: "StoreId changed across crash/restart" })
     }
-    if !post_snap.questions.is_empty() { return .Some(DstErr { kind: "sd_questions_survived", detail: "pending questions survived recovery" }) }
+    if post_snap.questions.any({ q => q.blocking }) { return .Some(DstErr { kind: "sd_questions_survived", detail: "blocking pending questions survived recovery" }) }
+    for qid in pre.captain_ask_ids {
+        if !post_snap.questions.any({ q => q.id == qid && !q.blocking }) {
+            return .Some(DstErr { kind: "sd_captain_ask_lost", detail: "non-blocking CaptainAsk #${qid.value} lost across crash recovery" })
+        }
+    }
+    if pre.captain_target is .Some(cap_t) {
+        let cap_ok = post_snap.catalog.threads.any({ c =>
+            c.target == cap_t && c.kind.is_captain() && c.status_text == pre.captain_status && c.crew_instructions == pre.captain_crew_rules
+        })
+        if !cap_ok {
+            return .Some(DstErr { kind: "sd_captain_state_lost", detail: "Captain status_text or crew_instructions lost across crash" })
+        }
+        let h_res = srv2.post_json("/v1/history", viz.core.Query {
+            scope: .Thread(cap_t.thread),
+            kind: .Page { direction: .Before, cursor: viz.core.Cursor { value: 0u64 } },
+            limit: 20u64,
+            include_activity: false,
+        })
+        let h_opt: Option<viz.core.Page> = try h_res.json<viz.core.Page>()
+        if !(h_opt is .Some(pg) && pg.entries.any({ e => e.kind == .CaptainMessage && e.text == "sd-captain-public" })) {
+            return .Some(DstErr { kind: "sd_captain_msg_lost", detail: "CaptainMessage entry lost across crash" })
+        }
+    }
     let leftover = (try sql"SELECT COUNT(*) FROM turn_chunks".scalar<u64>()).ok() ?? 1u64
     if leftover != 0u64 { return .Some(DstErr { kind: "sd_leftover_chunks", detail: "turn_chunks not flushed" }) }
     if post_snap.queue.any({ q => q.state == .Steering }) { return .Some(DstErr { kind: "sd_steering_leftover", detail: "steering item not halted" }) }
@@ -2740,6 +3629,23 @@ priv fn dst_run_simdisk_tape(
                         if dst_issue(mut w, srv, .AddTimerOnce { thread: w.threads[0].thread, due_at: due, prompt: "sd-timer" }) is .Err(e) { return dst_fail(mut rt, e.kind, e.detail) }
                         if dst_issue(mut w, srv, .AddWatch { subscriber: w.threads[0].thread, mode: .All, targets: [hold_t.thread, ask_t.thread] }) is .Err(e) { return dst_fail(mut rt, e.kind, e.detail) }
 
+                        // Also persist a Captain with status_text, crew_rules, CaptainMessage, and non-blocking CaptainAsk
+                        // right before crash/power-loss to prove Captain durability!
+                        let sd_cap_lbl = viz.core.Label.parse("SD-Cap") catch { std.Malformed { .. } => return dst_fail(mut rt, "sd_cap_lbl", "bad label") }
+                        let sd_cap: Option<viz.core.Target> = match dst_issue(mut w, srv, .CreateCaptain { project: .None, title: sd_cap_lbl, cwd: .Some("/dst"), crew_instructions: "SD-CREW-RULE" }) {
+                            .Ok(rep) => match rep.allocated { .Some(.Thread(th)) => .Some(th), _ => .None }
+                            .Err(e) => return dst_fail(mut rt, e.kind, e.detail)
+                        }
+                        if sd_cap is .Some(ct) {
+                            w.threads.push(ct); w.captains.push(ct)
+                            if dst_mcp_call_modern(mut w, srv, "set_status", r#"{"status":"Durable status"}"#, .Some(ct.thread.value), false) is .Err(e) {
+                                return dst_fail(mut rt, e.kind, e.detail)
+                            }
+                            if dst_mcp_call_modern(mut w, srv, "message_user", r#"{"message":"sd-captain-public","question":{"text":"Keep after reboot?","choices":["Yes"]}}"#, .Some(ct.thread.value), false) is .Err(e) {
+                                return dst_fail(mut rt, e.kind, e.detail)
+                            }
+                        }
+
                         // Ensure newly created DB/WAL/config directory entries are synced before power loss.
                         dst_sync_simdisk_dirs(state_dir)
                         let .Ok(pre_snap) = dst_http_snapshot(srv) else { return dst_fail(mut rt, "sd_pre_snap", "pre snapshot failed") }
@@ -2751,6 +3657,12 @@ priv fn dst_run_simdisk_tape(
                         }
                         let ns_q: Vec<viz.core.QueueId> = []; let st_q: Vec<viz.core.QueueId> = []
                         for qi in pre_snap.queue { if qi.state == .Steering { st_q.push(qi.id) } else { ns_q.push(qi.id) } }
+                        let cap_asks: Vec<viz.core.QuestionId> = []
+                        for q in pre_snap.questions { if !q.blocking { cap_asks.push(q.id) } }
+                        let cap_st_pre: Option<viz.core.StatusText> = match sd_cap {
+                            .Some(ct) => for c in pre_snap.catalog.threads { if c.target == ct { break c.status_text.clone() } } else { .None }
+                            .None => .None
+                        }
                         pre_opt = .Some(DstPreCrashExpectations {
                             store_id,
                             completed_turns: comp,
@@ -2759,7 +3671,11 @@ priv fn dst_run_simdisk_tape(
                             steering_queue_ids: st_q,
                             timer_ids: [tm.id for tm in pre_snap.timers],
                             watch_ids: [wt.id for wt in pre_snap.watches],
-                            had_pending_questions: !pre_snap.questions.is_empty(),
+                            had_pending_questions: pre_snap.questions.any({ q => q.blocking }),
+                            captain_ask_ids: cap_asks,
+                            captain_target: sd_cap,
+                            captain_status: cap_st_pre,
+                            captain_crew_rules: "SD-CREW-RULE",
                             blobs: w.blobs.clone(),
                             receipts: w.recorded_cmds.clone(),
                             sessions_count: (try sql"SELECT COUNT(*) FROM sessions".scalar<u64>()).ok() ?? 0u64,
@@ -2885,6 +3801,7 @@ priv fn dst_run_simdisk_tape(
     let _ = rt.sometimes("simdisk_power_loss_recovered", did_disk_crash)
     let _ = rt.sometimes("simdisk_blobs_and_receipts_survived", !pre.blobs.is_empty() && !pre.receipts.is_empty())
     let _ = rt.sometimes("simdisk_boot2_fresh_mutations", boot2_did_fresh_mutation)
+    let _ = rt.sometimes("simdisk_captain_state_survived", pre.captain_target.is_some() && !pre.captain_ask_ids.is_empty())
     .Pass
 }
 
@@ -2894,7 +3811,9 @@ priv fn dst_run_simdisk_tape(
 
 test "DST pinned regressions: delayed steer, premature Ended, complete agent_message, incarnation resync, mid-turn Select, AcpPool busy-idle, SimDisk crash" {
     let fixed_env = std.sys.EnvMap.from([("PATH", "/usr/bin")])?
-    provide { std.Log.Null, std.sim.SimClockStore(), std.sim.SimClock, std.sys.Random.Fixed, std.sys.MemFs, std.sys.Env.Fixed(fixed_env.clone()), sql.sqlite.Memory } {
+    let pin_mem_rng = std.sync.Shared.new_mutex<u64>(1u64)
+    defer std.sync.Shared.release_mutex(move pin_mem_rng)
+    provide { std.Log.Null, std.sim.SimClockStore(), std.sim.SimClock, DstRandom(pin_mem_rng), std.sys.MemFs, std.sys.Env.Fixed(fixed_env.clone()), sql.sqlite.Memory } {
         std.sim.ClockCtrl.reset()
         std.sim.ClockCtrl.set_wall_base(DST_BASE_WALL_NS)
         std.sim.ClockCtrl.set_mono(DST_BASE_MONO_NS)
@@ -3028,6 +3947,105 @@ test "DST pinned regressions: delayed steer, premature Ended, complete agent_mes
                 assert dst_pump_steps(2u64, state, drv, acp_state, mut w, srv, false).is_ok()
                 assert drv.with_mutex { d => d.pool.find_index(ta).is_none() }
                 assert dst_check_invariants(mut w, srv, drv, acp_state).is_none()
+
+                // Regression 8: Captain unread-user interlock refuses ONCE with exact unread text,
+                // then retry succeeds with non-blocking CaptainAsk and marks turn non-quiet;
+                // human .Send auto-resolves CaptainAsk!
+                let .Ok(r_cap) = dst_issue(mut w, srv, .CreateCaptain {
+                    project: .None,
+                    title: viz.core.Label.parse("PinCaptain")?,
+                    cwd: .Some("/dst"),
+                    instructions: "PIN-CAP-RULES",
+                }) else { assert false; return }
+                let .Some(.Thread(tcap)) = r_cap.allocated else { assert false; return }
+                w.threads.push(tcap); w.captains.push(tcap)
+                let .Ok(r_cap_s) = dst_issue(mut w, srv, .Send { thread: tcap.thread, prompt: "dst-hold-cap-pin" }) else { assert false; return }
+                let .Some(.Started(cap_op)) = r_cap_s.disposition else { assert false; return }
+                assert dst_pump_steps(4u64, state, drv, acp_state, mut w, srv, false).is_ok()
+                assert dst_issue(mut w, srv, .Queue { thread: tcap.thread, prompt: "pin-unread-msg" }).is_ok()
+                let .Ok(leg_sid) = dst_mcp_legacy_init(srv, .Some(tcap.thread.value)) else { assert false; return }
+                let .Ok(ref1) = dst_mcp_call_legacy(mut w, srv, leg_sid, "message_user", r#"{"message":"draft"}"#, .Some(tcap.thread.value), false) else { assert false; return }
+                assert dst_mcp_result_is_error(ref1) && dst_mcp_result_text(ref1).contains("pin-unread-msg")
+                let .Ok(ok2) = dst_mcp_call_legacy(mut w, srv, leg_sid, "message_user", r#"{"message":"final-reply","question":{"text":"Confirm?","choices":["Yes","No"]}}"#, .Some(tcap.thread.value), false) else { assert false; return }
+                assert !dst_mcp_result_is_error(ok2)
+                let _ = w.captain_msg_sent_turns.insert(cap_op)
+                let _ = w.captain_has_public_msg.insert(tcap.thread)
+                let _ = w.captain_hist_dirty.insert(tcap.thread)
+                assert dst_check_invariants(mut w, srv, drv, acp_state).is_none()
+                let _ = acp_state.complete_all_held(" cap-hidden")
+                assert dst_pump_steps(6u64, state, drv, acp_state, mut w, srv, false).is_ok()
+                let _ = w.captain_hist_dirty.insert(tcap.thread)
+                assert dst_check_invariants(mut w, srv, drv, acp_state).is_none()
+                // Human Send auto-resolves non-blocking CaptainAsk!
+                assert dst_issue(mut w, srv, .Send { thread: tcap.thread, prompt: "pin-human-reply" }).is_ok()
+                let .Ok(s_after_ask) = dst_http_snapshot(srv) else { assert false; return }
+                assert !s_after_ask.questions.any({ q => q.target == tcap })
+                // Regression 9: One-shot anti-silence UNANSWERED_PROMPT fires once on quiet User completion
+                // and does NOT loop when the System reminder completes quietly!
+                assert dst_pump_steps(10u64, state, drv, acp_state, mut w, srv, false).is_ok()
+                let .Ok(s_rem) = dst_http_snapshot(srv) else { assert false; return }
+                assert s_rem.turns.any({ tr => tr.target == tcap && tr.status == .Completed && tr.origin == .System && tr.prompt == viz.runtime.UNANSWERED_PROMPT })
+                assert !s_rem.turns.any({ tr => tr.target == tcap && (tr.status is .Accepted | .Running | .Stopping) })
+                assert dst_check_invariants(mut w, srv, drv, acp_state).is_none()
+
+                // Regression 10: Status auto-clear on BOTH .Cancelled AND .Interrupted!
+                assert dst_mcp_call_modern(mut w, srv, "set_status", r#"{"status":"Before cancel"}"#, .Some(tcap.thread.value), false).is_ok()
+                assert dst_issue(mut w, srv, .Send { thread: tcap.thread, prompt: "dst-hold-pin-cancel" }).is_ok()
+                assert dst_pump_steps(4u64, state, drv, acp_state, mut w, srv, false).is_ok()
+                assert dst_issue(mut w, srv, .Stop { thread: tcap.thread }).is_ok()
+                assert dst_pump_steps(4u64, state, drv, acp_state, mut w, srv, false).is_ok()
+                let _ = w.captain_status_expect_cleared.insert(tcap.thread)
+                assert dst_check_invariants(mut w, srv, drv, acp_state).is_none()
+
+                let _ = w.captain_status_expect_cleared.remove(tcap.thread)
+                assert dst_mcp_call_modern(mut w, srv, "set_status", r#"{"status":"Before interrupt"}"#, .Some(tcap.thread.value), false).is_ok()
+                assert dst_issue(mut w, srv, .Send { thread: tcap.thread, prompt: "dst-hold-pin-int" }).is_ok()
+                assert dst_pump_steps(4u64, state, drv, acp_state, mut w, srv, false).is_ok()
+                // Force EOF/crash on the Captain's ACP runner -> turn ends .Interrupted and auto-clears status_text!
+                acp_state.inner.with_mutex { mut st =>
+                    for p in mut st.procs { if p.target == tcap { p.closed = true } }
+                }
+                assert dst_pump_steps(4u64, state, drv, acp_state, mut w, srv, false).is_ok()
+                let _ = w.captain_status_expect_cleared.insert(tcap.thread)
+                assert dst_check_invariants(mut w, srv, drv, acp_state).is_none()
+
+                // Regression 11: SettleThread keeps quiet turns needs_attention=false, while descendant
+                // worker question immediately clears settled_at and raises needs_attention=true!
+                let .Ok(r_cw) = dst_issue(mut w, srv, .StartThread { title: "PinCrewW", parent: .Some(tcap.thread), cwd: .Some("/dst") }) else { assert false; return }
+                let .Some(.Thread(tcw)) = r_cw.allocated else { assert false; return }
+                w.threads.push(tcw)
+                std.sim.ClockCtrl.advance(DST_SEC_NS)
+                assert dst_issue(mut w, srv, .SettleThread { thread: tcap.thread, settled: true }).is_ok()
+                std.sim.ClockCtrl.advance(DST_SEC_NS)
+                assert dst_issue(mut w, srv, .Send { thread: tcw.thread, prompt: "dst-ask-pin-desc" }).is_ok()
+                assert dst_pump_steps(5u64, state, drv, acp_state, mut w, srv, false).is_ok()
+                let _ = w.captain_expect_escalated.insert(tcap.thread)
+                assert dst_check_invariants(mut w, srv, drv, acp_state).is_none()
+                // Answer descendant question so worker returns to idle.
+                let .Ok(sq_pin) = dst_http_snapshot(srv) else { assert false; return }
+                for q in sq_pin.questions {
+                    if q.target == tcw && q.blocking {
+                        if w.c_live.answer(q.target, q.id, .AllowOption("yes")) is .Some(acmd) {
+                            let .Ok(arep) = dst_http_submit(mut w, srv, acmd, false, false, false) else { assert false; return }
+                            w.c_live.receive(arep)
+                        }
+                    }
+                }
+                assert dst_pump_steps(4u64, state, drv, acp_state, mut w, srv, false).is_ok()
+
+                // Regression 12: crew_rules initial injection + warm-session re-injection on rev bump!
+                assert dst_mcp_call_modern(mut w, srv, "crew_rules", r#"{"action":"set","instructions":"PIN-CREW-V1"}"#, .Some(tcap.thread.value), false).is_ok()
+                let p_i1 = acp_state.prompt_count_for(tcw)
+                w.expected_crew_checks.push((tcw, p_i1, "PIN-CREW-V1"))
+                assert dst_issue(mut w, srv, .Send { thread: tcw.thread, prompt: "pin-crew-turn-1" }).is_ok()
+                assert dst_pump_steps(5u64, state, drv, acp_state, mut w, srv, false).is_ok()
+                assert dst_check_invariants(mut w, srv, drv, acp_state).is_none()
+                assert dst_mcp_call_modern(mut w, srv, "crew_rules", r#"{"action":"set","instructions":"PIN-CREW-V2"}"#, .Some(tcap.thread.value), false).is_ok()
+                let p_i2 = acp_state.prompt_count_for(tcw)
+                w.expected_crew_checks.push((tcw, p_i2, "PIN-CREW-V2"))
+                assert dst_issue(mut w, srv, .Send { thread: tcw.thread, prompt: "pin-crew-turn-2" }).is_ok()
+                assert dst_pump_steps(5u64, state, drv, acp_state, mut w, srv, false).is_ok()
+                assert dst_check_invariants(mut w, srv, drv, acp_state).is_none()
             }
         }
     }
@@ -3050,14 +4068,16 @@ test "DST pinned regressions: delayed steer, premature Ended, complete agent_mes
 }
 
 // ============================================================================
-// Test 2: Mutation Gate (`verify.breaks` + `verify.all_break` across 5 mutants)
+// Test 2: Mutation Gate (`verify.breaks` + `verify.all_break` across 9 mutants)
 // ============================================================================
 
-test "DST mutation gate: 5 intentional mutants caught by verify.breaks + verify.all_break" {
+test "DST mutation gate: 9 intentional mutants caught by verify.breaks + verify.all_break" {
     let fixed_env = std.sys.EnvMap.from([("PATH", "/usr/bin")])?
     let checks: Vec<verify.BreakVerdict> = []
 
-    provide { std.Log.Null, std.sim.SimClockStore(), std.sim.SimClock, std.sys.Random.Fixed, std.sys.MemFs, std.sys.Env.Fixed(fixed_env.clone()), sql.sqlite.Memory } {
+    let mut_rng = std.sync.Shared.new_mutex<u64>(10u64)
+    defer std.sync.Shared.release_mutex(move mut_rng)
+    provide { std.Log.Null, std.sim.SimClockStore(), std.sim.SimClock, DstRandom(mut_rng), std.sys.MemFs, std.sys.Env.Fixed(fixed_env.clone()), sql.sqlite.Memory } {
         let m1_rt = verify.ReachTracker.new()
         let p1 = verify.simulate_with(
             "mutant_drop_live_delta",
@@ -3093,6 +4113,42 @@ test "DST mutation gate: 5 intentional mutants caught by verify.breaks + verify.
             { mut t, mut rt => dst_run_memory_tape(mut t, mut rt, .MismatchTickProbe) },
         )
         checks.push(verify.breaks("mismatch_tick_probe", p4, verify.BreakOptions { op: .Some("tick_probe_mismatch"), kind: .None }))
+
+        let m6_rt = verify.ReachTracker.new()
+        let p6 = verify.simulate_with(
+            "mutant_break_captain_quiet",
+            verify.CampaignOptions { seed: 66u64, trials: 4u64, max_steps: 12u64, shrink_replays: 4u64 },
+            mut m6_rt,
+            { mut t, mut rt => dst_run_memory_tape(mut t, mut rt, .BreakCaptainQuietTurn) },
+        )
+        checks.push(verify.breaks("break_captain_quiet_turn", p6, verify.BreakOptions { op: .Some("captain_quiet_not_cleared"), kind: .None }))
+
+        let m7_rt = verify.ReachTracker.new()
+        let p7 = verify.simulate_with(
+            "mutant_break_captain_status_clear",
+            verify.CampaignOptions { seed: 77u64, trials: 4u64, max_steps: 12u64, shrink_replays: 4u64 },
+            mut m7_rt,
+            { mut t, mut rt => dst_run_memory_tape(mut t, mut rt, .BreakCaptainStatusAutoClear) },
+        )
+        checks.push(verify.breaks("break_captain_status_autoclear", p7, verify.BreakOptions { op: .Some("captain_status_not_cleared"), kind: .None }))
+
+        let m8_rt = verify.ReachTracker.new()
+        let p8 = verify.simulate_with(
+            "mutant_break_crew_rules_reinject",
+            verify.CampaignOptions { seed: 88u64, trials: 4u64, max_steps: 12u64, shrink_replays: 4u64 },
+            mut m8_rt,
+            { mut t, mut rt => dst_run_memory_tape(mut t, mut rt, .BreakCrewRulesReinjection) },
+        )
+        checks.push(verify.breaks("break_crew_rules_reinjection", p8, verify.BreakOptions { op: .Some("crew_rules_missing"), kind: .None }))
+
+        let m9_rt = verify.ReachTracker.new()
+        let p9 = verify.simulate_with(
+            "mutant_break_settled_escalation",
+            verify.CampaignOptions { seed: 99u64, trials: 4u64, max_steps: 12u64, shrink_replays: 4u64 },
+            mut m9_rt,
+            { mut t, mut rt => dst_run_memory_tape(mut t, mut rt, .BreakSettledDescendantEscalation) },
+        )
+        checks.push(verify.breaks("break_settled_descendant_escalation", p9, verify.BreakOptions { op: .Some("captain_settled_missed_escalation"), kind: .None }))
     }
 
     // Mutant 5: post-crash SimDisk blob corruption proves SimDisk durability oracle is non-vacuous!
@@ -3112,7 +4168,7 @@ test "DST mutation gate: 5 intentional mutants caught by verify.breaks + verify.
     }
 
     match verify.all_break(checks) {
-        .Ok(caught) => assert caught == 5u64
+        .Ok(caught) => assert caught == 9u64
         .Err(why) => std.r#test.fail_msg("DST mutation gate failed: $why")
     }
 }
@@ -3126,7 +4182,9 @@ test "DST: full-system deterministic simulator (production Runtime + AcpPool + A
     let seed = provide { std.sys.SystemEnv } { dst_env_seed(DST_SEED) }
     let replay_tok = provide { std.sys.SystemEnv } { std.sys.Env.var("VIZ_DST_REPLAY") ?? "" }
     let fixed_env = std.sys.EnvMap.from([("PATH", "/usr/bin")])?
-    provide { std.Log.Null, std.sim.SimClockStore(), std.sim.SimClock, std.sys.Random.Fixed, std.sys.MemFs, std.sys.Env.Fixed(move fixed_env), sql.sqlite.Memory } {
+    let mem_rng = std.sync.Shared.new_mutex<u64>(seed)
+    defer std.sync.Shared.release_mutex(move mem_rng)
+    provide { std.Log.Null, std.sim.SimClockStore(), std.sim.SimClock, DstRandom(mem_rng), std.sys.MemFs, std.sys.Env.Fixed(move fixed_env), sql.sqlite.Memory } {
         if !replay_tok.is_empty() {
             let rrt = verify.ReachTracker.new()
             match verify.replay_simulate(replay_tok, mut rrt, { mut t, mut rt => dst_run_memory_tape(mut t, mut rt) }) {

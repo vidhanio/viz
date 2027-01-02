@@ -526,12 +526,14 @@ pub fn Store.advance(
                 watch_deltas.push(.WatchUpsert { revision: rev, watch: move w })
             }
             // One-shot anti-silence safety net for Captains: when a non-slash user-origin Captain turn
-            // completes without calling CaptainMessage (`quiet == 1`), atomically enqueue ONE
-            // `origin = .System` reminder turn (never triggers a second reminder).
+            // completes without calling CaptainMessage (`quiet == 1`) and no queued work is already
+            // waiting to wake the Captain, atomically start ONE `origin = .System` reminder turn.
             if change is .Completed && row.kind == "captain" && row.origin == "user" && row.quiet == 1 && !is_literal_slash_command(row.prompt) {
-                let reminder_deltas = dispatch_synthetic_tx(mut tx, owner.target, UNANSWERED_PROMPT, rev, now, .System)?
-                for d in move reminder_deltas {
-                    extra_deltas.push(move d)
+                if !has_queue_state_tx(mut tx, tid, "waiting")? {
+                    let reminder_deltas = dispatch_synthetic_tx(mut tx, owner.target, UNANSWERED_PROMPT, rev, now, .System)?
+                    for d in move reminder_deltas {
+                        extra_deltas.push(move d)
+                    }
                 }
             }
         }
