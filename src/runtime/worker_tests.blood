@@ -398,3 +398,26 @@ test "encode_form_fields_json emits native JSON numbers, booleans, and strings" 
     assert c.field("enabled")?.as_bool()? == true
     assert c.field("note")?.as_str()? == "hi \"there\""
 }
+
+test "ConfigSyncState.observe_offers preserves untouched option on partial updates" {
+    let s = ConfigSyncState {}
+    s.observe_offers(.Some("model"), .Some("effort"), .Some("m1"), .Some("low"))
+    assert s.model_opt_id == .Some("model")
+    assert s.current_model == .Some("m1")
+    assert s.effort_opt_id == .Some("effort")
+    assert s.current_effort == .Some("low")
+
+    // Model-only update must leave effort intact.
+    s.observe_offers(.Some("model"), .None, .Some("m2"), .None)
+    assert s.model_opt_id == .Some("model")
+    assert s.current_model == .Some("m2")
+    assert s.effort_opt_id == .Some("effort")
+    assert s.current_effort == .Some("low")
+
+    // Effort-only update must leave model intact.
+    s.observe_offers(.None, .Some("thought_level"), .None, .Some("high"))
+    assert s.model_opt_id == .Some("model")
+    assert s.current_model == .Some("m2")
+    assert s.effort_opt_id == .Some("thought_level")
+    assert s.current_effort == .Some("high")
+}

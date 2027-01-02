@@ -524,7 +524,7 @@ priv layer FailRemoveFs(blocked: str): std.sys.Fs needs { std.sys.Fs } {
 }
 
 @tag("host")
-test "P1-9: blob cleanup retains metadata on failed unlink and recovers on retry" {
+test "P1-9: blob cleanup deletes SQLite metadata first and sweeps failed-unlink orphan on retry" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live } {
         let dir = std.r#test.TempDir.with_prefix("viz-blob-gc-retry-")?
         defer std.r#test.TempDir.close(move dir)?
@@ -548,17 +548,17 @@ test "P1-9: blob cleanup retains metadata on failed unlink and recovers on retry
             }
             let stuck_path = r.blobs.blob_path(stuck_ref.digest)
 
-            // First GC: `stuck_path` fails unlink with EIO; `ok_ref` unlinks and deletes metadata,
-            // while `stuck_ref` keeps its SQLite row so retry can recover it!
+            // First GC: SQLite rows are deleted FIRST (no dangling DB row), `ok_ref` unlinks,
+            // and `stuck_path` fails unlink with EIO returning `.Refused(.Io)` while file stays on disk.
             provide { FailRemoveFs(stuck_path) } {
                 assert(r.cleanup_blobs(0u64, rt_blob_ts(20))? == .Refused(.Io))
             }
             assert(std.sys.Fs.exists(stuck_path)?)
             assert(!(std.sys.Fs.exists(r.blobs.blob_path(ok_ref.digest))?))
-            assert(load_blob_metadata(stuck_ref.digest)?.is_some())
+            assert(load_blob_metadata(stuck_ref.digest)?.is_none())
             assert(load_blob_metadata(ok_ref.digest)?.is_none())
 
-            // Second GC after transient FS error clears: unlinks `stuck_path` and cleans metadata!
+            // Second GC after transient FS error clears: sweeps orphan `stuck_path` via sweep_orphan_files!
             let .BlobsCleaned { removed, retained } = r.cleanup_blobs(0u64, rt_blob_ts(30))? else {
                 assert(false)
                 return

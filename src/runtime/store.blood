@@ -91,7 +91,7 @@ priv fn save_blob_metadata(info: viz.core.BlobRef, created_at: viz.core.Timestam
         let m = info.mime
         let fn_name = info.filename
         let ts = created_at.value
-        let _ = tx.exec(sql"INSERT OR IGNORE INTO blobs(digest, size, mime, filename, created_at) VALUES($d,$sz,$m,$fn_name,$ts)")?
+        let _ = tx.exec(sql"INSERT INTO blobs(digest, size, mime, filename, created_at) VALUES($d,$sz,$m,$fn_name,$ts) ON CONFLICT(digest) DO UPDATE SET created_at = excluded.created_at")?
         let .Some(row) = tx.query_opt<BlobMetaRow>(sql"SELECT digest, size, mime, filename, created_at FROM blobs WHERE digest=$d")? else { fail .Decode }
         let .Ok(parsed) = try viz.core.BlobDigest.parse(row.digest) else { fail .Decode }
         viz.core.BlobRef {

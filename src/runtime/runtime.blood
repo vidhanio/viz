@@ -235,6 +235,15 @@ pub fn Runtime.probe_parked_peer(mut r: Runtime, id: viz.runtime.wire.PeerId) ->
     r.listener.probe_parked_peer(id)
 }
 
+pub fn Runtime.flush_parked_peer(mut r: Runtime, id: viz.runtime.wire.PeerId, now_ns: u64) -> bool needs { std.sys.Net } {
+    if r.listener.flush_peer(id, now_ns) {
+        true
+    } else {
+        r.drop_peer(id)
+        false
+    }
+}
+
 priv fn Runtime.clear_pending_next(mut r: Runtime, id: viz.runtime.wire.PeerId) {
     if r.pending_next.is_empty() { return }
     r.pending_next = r.pending_next.filter { p => p.peer != id }
@@ -356,10 +365,18 @@ pub fn Runtime.accept(mut r: Runtime, now_ns: u64 = 0u64) -> viz.runtime.wire.Pe
     r.listener.accept(now_ns)?
 }
 
-pub fn Runtime.sweep_stalled_peers(mut r: Runtime, now_ns: u64) -> Vec<viz.runtime.wire.PeerId> needs { std.sys.Net } {
-    // Keep peers currently waiting in long-poll `.Next` from being treated as idle zombies.
+pub fn Runtime.sweep_stalled_peers(
+    mut r: Runtime,
+    now_ns: u64,
+    extra_parked: [viz.runtime.wire.PeerId] = [],
+) -> Vec<viz.runtime.wire.PeerId> needs { std.sys.Net } {
+    // Keep peers currently waiting in long-poll `.Next` or in-flight connector RPCs
+    // from being treated as idle zombies.
     for p in r.pending_next {
         r.listener.touch_peer(p.peer, now_ns)
+    }
+    for pid in extra_parked {
+        r.listener.touch_peer(pid, now_ns)
     }
     let dropped = r.listener.sweep_stalled(now_ns)
     for id in dropped {
@@ -382,6 +399,10 @@ pub fn Runtime.work(r: Runtime, id: viz.core.Operation) -> viz.core.Command fail
 
 pub fn Runtime.pending_count(r: Runtime) -> u64 {
     r.store.state.pending_count()
+}
+
+pub fn Runtime.has_pending(r: Runtime, id: viz.core.Operation) -> bool {
+    r.store.state.has_pending(id)
 }
 
 pub fn Runtime.attempted(r: Runtime, id: viz.core.Operation) -> bool {
@@ -470,23 +491,24 @@ fn Runtime.cleanup_blobs(
 ) -> viz.runtime.wire.Response needs { sql.Db, std.sys.Fs } fails { Error } {
     let referenced = r.store.state.referenced_blobs()
     let .Ok((eligible, _)) = try list_eligible_unreferenced_blobs(referenced, retention_ns, now) else { fail .Storage }
-    let unlinked_digests: Vec<viz.core.BlobDigest> = []
+    // Delete SQLite metadata FIRST so a crash mid-GC never leaves a dangling `blobs` row
+    // pointing to a missing file; any failed unlink becomes an orphan swept on the next GC.
+    if (try delete_blob_metadata_rows(eligible.view_of())).is_err() { fail .Storage }
+    let .Ok(known) = try load_all_blob_digests() else { fail .Storage }
+    let unlinked: u64 = 0u64
     let had_io_error = false
     for digest in move eligible {
+        if known.contains(digest) { continue }
         let path = r.blobs.blob_path(digest)
-        // Continue on error so one unreadable/locked file does not abort GC for the rest,
-        // and retain SQLite metadata for any digest whose unlink failed so the next GC retries it.
         match (try std.sys.Fs.remove(path)) {
-            .Ok(_) | .Err(std.sys.IoError { kind: .NotFound, .. }) => unlinked_digests.push(move digest)
+            .Ok(_) | .Err(std.sys.IoError { kind: .NotFound, .. }) => unlinked += 1u64
             .Err(_) => had_io_error = true
         }
     }
-    if (try delete_blob_metadata_rows(unlinked_digests.view_of())).is_err() { fail .Storage }
-    let .Ok(known) = try load_all_blob_digests() else { fail .Storage }
     let orphans_swept = r.blobs.sweep_orphan_files(known)
     let _ = r.blobs.sweep_temp_files()
     if had_io_error { return .Refused(.Io) }
-    .BlobsCleaned { removed: unlinked_digests.len() + orphans_swept, retained: known.len() }
+    .BlobsCleaned { removed: unlinked + orphans_swept, retained: known.len() }
 }
 
 priv fn Runtime.poll_next_response(r: Runtime, since: viz.core.SyncSeq) -> viz.runtime.wire.Response {

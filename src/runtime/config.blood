@@ -199,13 +199,17 @@ pub struct LoadedConfig {
 }
 
 fn LoadedConfig.resolve_endpoint(c: LoadedConfig, sel: viz.core.AgentSelection) -> HarnessEndpoint fails { Error } {
-    if sel.harness is .Some(explicit) {
-        let .Some(ep) = c.endpoints.lookup(explicit) else { fail .Unavailable }
-        return ep
+    let target_name = if sel.harness is .Some(explicit) {
+        explicit
+    } else {
+        let .Some(def_name) = c.agents.default_harness else { fail .Unavailable }
+        def_name
     }
-    let .Some(def_name) = c.agents.default_harness else { fail .Unavailable }
-    let .Some(def_ep) = c.endpoints.lookup(def_name) else { fail .Unavailable }
-    def_ep
+    if c.agents.find_harness(target_name) is .Some(spec) && !spec.available {
+        fail .Unavailable
+    }
+    let .Some(ep) = c.endpoints.lookup(target_name) else { fail .Unavailable }
+    ep
 }
 
 priv fn parse_acp_version(section: str, raw: u64) -> acp.Version fails { ConfigError } {
@@ -230,17 +234,7 @@ priv fn read_harness_env(table: toml.Value, section: str) -> Vec<(str, str)> fai
     pairs
 }
 
-/// Parses and validates an entire `config.toml` document in a single `toml.parse` pass.
-pub fn LoadedConfig.from_toml(raw_toml: str, source_name: str = "config.toml") -> LoadedConfig fails { ConfigError } {
-    let root = toml_parse_root(raw_toml, source_name)?
-    let root_entries = toml_expect_table(root, "root", "root")?
-    toml_check_allowed_keys(root_entries, "root", [
-        "machine_id", "harness", "acp_version", "default_harness",
-        "sessions", "harnesses", "presets", "connectors", "machines",
-    ])?
-    let machine = parse_local_machine_id(root)?
-    let idle_timeout_ns = parse_sessions_idle_timeout(root)?
-    let discord = parse_discord_configs_value(root)?
+priv fn validate_machines(root: toml.Value, machine: viz.core.Machine) -> Vec<RemoteMachineConfig> fails { ConfigError } {
     let machines = parse_machines_from_value(root)?
     for m in machines {
         if m.id == machine {
@@ -258,6 +252,21 @@ pub fn LoadedConfig.from_toml(raw_toml: str, source_name: str = "config.toml") -
             }
         }
     }
+    machines
+}
+
+/// Parses and validates an entire `config.toml` document in a single `toml.parse` pass.
+pub fn LoadedConfig.from_toml(raw_toml: str, source_name: str = "config.toml") -> LoadedConfig fails { ConfigError } {
+    let root = toml_parse_root(raw_toml, source_name)?
+    let root_entries = toml_expect_table(root, "root", "root")?
+    toml_check_allowed_keys(root_entries, "root", [
+        "machine_id", "harness", "acp_version", "default_harness",
+        "sessions", "harnesses", "presets", "connectors", "machines",
+    ])?
+    let machine = parse_local_machine_id(root)?
+    let idle_timeout_ns = parse_sessions_idle_timeout(root)?
+    let discord = parse_discord_configs_value(root)?
+    let machines = validate_machines(root, machine)?
     let harness_entries: Vec<toml.Entry> = match root.get("harnesses") {
         .Some(val) => toml_expect_table(val, "harnesses", "harnesses")?.to_vec()
         .None => []
@@ -397,7 +406,7 @@ pub fn LoadedConfig.from_toml(raw_toml: str, source_name: str = "config.toml") -
         })
         endpoints.insert(name, HarnessEndpoint { program, args, env, version })
     }
-    let default_harness = match toml_opt_non_empty_str(root, "root", "default_harness")? {
+    let default_harness: Option<viz.core.HarnessName> = match toml_opt_non_empty_str(root, "root", "default_harness")? {
         .Some(dh) => {
             let name = viz.core.HarnessName.parse(dh) catch {
                 std.Malformed { .. } => fail .InvalidField { section: "root", field: "default_harness", detail: "invalid harness name" }
@@ -405,12 +414,16 @@ pub fn LoadedConfig.from_toml(raw_toml: str, source_name: str = "config.toml") -
             if !endpoints.contains(name) {
                 fail .InvalidField { section: "root", field: "default_harness", detail: "references unknown harness" }
             }
-            name
+            .Some(name)
         }
-        .None => harnesses[0].name.clone()
+        .None => for h in harnesses {
+            if h.available { break .Some(h.name.clone()) }
+        } else {
+            .None
+        }
     }
     let agents = viz.core.AgentCatalog {
-        default_harness: .Some(default_harness.clone())
+        default_harness: default_harness.clone()
         harnesses
         presets: []
     }
@@ -470,13 +483,13 @@ pub fn LoadedConfig.from_toml(raw_toml: str, source_name: str = "config.toml") -
             selection: sel
         })
     }
-    if !endpoints.contains(default_harness) {
+    if default_harness is .Some(dh) && !endpoints.contains(dh) {
         fail .InvalidField { section: "root", field: "default_harness", detail: "missing endpoint for default harness" }
     }
     LoadedConfig { source: source_name.clone(), machine, idle_timeout_ns, agents, endpoints, discord, machines }
 }
 
-pub fn LoadedConfig.from_file(path: str) -> LoadedConfig needs { std.sys.Fs } fails { ConfigError } {
+priv fn read_config_text(path: str) -> str needs { std.sys.Fs } fails { ConfigError } {
     // Follow legitimate config symlinks (e.g. Home Manager ~/.config/viz/config.toml -> /nix/store/...),
     // while atomically rejecting FIFOs/devices via `read_regular_bounded` with no artificial size ceiling.
     let raw = std.sys.Fs.read_regular_bounded(path, std.u64.MAX) catch {
@@ -485,18 +498,22 @@ pub fn LoadedConfig.from_file(path: str) -> LoadedConfig needs { std.sys.Fs } fa
             detail: "unable to read configuration file",
         }
     }
-    let text = std.text.from_utf8(std.bytes.Bytes.into_vec(raw)) catch {
+    std.text.from_utf8(std.bytes.Bytes.into_vec(raw)) catch {
         std.Malformed { .. } => fail .InvalidToml {
             source: path.clone(),
             detail: "configuration file is not valid UTF-8",
         }
     }
+}
+
+pub fn LoadedConfig.from_file(path: str) -> LoadedConfig needs { std.sys.Fs } fails { ConfigError } {
+    let text = read_config_text(path)?
     LoadedConfig.from_toml(text, path)?
 }
 
 /// Loads the configured local `Machine` ID and `[machines.*]` entries from `config_path`.
-/// Returns `(Machine { value: 1 }, [])` when `config_path` is empty or does not exist so
-/// zero-config local CLI invocations continue working seamlessly.
+/// Supports client-only configs without `[harnesses.*]`, and returns `(Machine { value: 1 }, [])`
+/// when `config_path` is empty or does not exist so zero-config local CLI invocations work seamlessly.
 pub fn load_configured_machines(
     config_path: str,
 ) -> (viz.core.Machine, Vec<RemoteMachineConfig>) needs { std.sys.Fs } fails { ConfigError } {
@@ -512,6 +529,10 @@ pub fn load_configured_machines(
     if !exists {
         return (viz.core.Machine { value: 1u64 }, [])
     }
-    let cfg = LoadedConfig.from_file(config_path)?
-    (cfg.machine, cfg.machines)
+    let text = read_config_text(config_path)?
+    let root = toml_parse_root(text, config_path)?
+    let _ = toml_expect_table(root, "root", "root")?
+    let machine = parse_local_machine_id(root)?
+    let machines = validate_machines(root, machine)?
+    (machine, machines)
 }

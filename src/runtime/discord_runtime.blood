@@ -907,6 +907,7 @@ priv fn DiscordDriver.handle_rest_error(
     mut r: Runtime,
     ops: ServerOps,
     now_ns: u64,
+    bucket: Option<str> = .None,
 ) -> Option<RpcOp> needs { DiscordTransport, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Net } {
     let bot_idx = op.bot_idx
     let name = d.bots[bot_idx].config.name.clone()
@@ -915,7 +916,7 @@ priv fn DiscordDriver.handle_rest_error(
     if err is .RateLimited { retry_after_ms, scope, .. } {
         let attempt = if op.attempts > 0u64 { op.attempts - 1u64 } else { 0u64 }
         let decision = match move permit_opt {
-            .Some(permit) => d.bots[bot_idx].buckets.rate_limited(move permit, retry_after_ms.to_i64(), scope, attempt, now_ns)
+            .Some(permit) => d.bots[bot_idx].buckets.rate_limited(move permit, retry_after_ms.to_i64(), scope, attempt, now_ns, bucket)
             .None => discord.RetryDecision.Exhausted
         }
         match decision {
@@ -996,6 +997,7 @@ priv fn DiscordDriver.complete_rpc(
     }
     // 429 responses consume the linear permit via `rate_limited` in `handle_rest_error`;
     // non-429 responses consume it here via `complete`.
+    let rl_bucket: Option<str> = if resp.status == 429u16 { resp.rate_limit_headers().bucket } else { .None }
     let remaining_permit: Option<discord.Permit> = if resp.status != 429u16 {
         if move permit_opt is .Some(p) {
             d.bots[bot_idx].buckets.complete(move p, resp.rate_limit_headers(), now_ns)
@@ -1007,7 +1009,7 @@ priv fn DiscordDriver.complete_rpc(
     if op.resolving_dm {
         let body = match (try discord.classify_response(resp)) {
             .Ok(b) => b
-            .Err(err) => return d.handle_rest_error(move op, move remaining_permit, err, mut r, ops, now_ns)
+            .Err(err) => return d.handle_rest_error(move op, move remaining_permit, err, mut r, ops, now_ns, rl_bucket)
         }
         if move remaining_permit is .Some(p) { d.bots[bot_idx].buckets.cancel(move p) }
         let ch = op.channel_id
@@ -1097,7 +1099,7 @@ priv fn DiscordDriver.complete_rpc(
                 }
                 .None
             }
-            .Err(err) => d.handle_rest_error(move op, move remaining_permit, err, mut r, ops, now_ns)
+            .Err(err) => d.handle_rest_error(move op, move remaining_permit, err, mut r, ops, now_ns, rl_bucket)
         }
         .Read { channel_id: req_ch, limit: req_limit, .. } => match (try discord.decode_history_response(resp)) {
             .Ok(raw_msgs) => {
@@ -1123,7 +1125,7 @@ priv fn DiscordDriver.complete_rpc(
                 }
                 .None
             }
-            .Err(err) => d.handle_rest_error(move op, move remaining_permit, err, mut r, ops, now_ns)
+            .Err(err) => d.handle_rest_error(move op, move remaining_permit, err, mut r, ops, now_ns, rl_bucket)
         }
         .React { .. } => match (try discord.decode_empty_response(resp)) {
             .Ok(_) => {
@@ -1134,7 +1136,7 @@ priv fn DiscordDriver.complete_rpc(
                 if !peer_gone { r.write_peer_response(peer, .Connector(.Discord(.Reacted)), now_ns) }
                 .None
             }
-            .Err(err) => d.handle_rest_error(move op, move remaining_permit, err, mut r, ops, now_ns)
+            .Err(err) => d.handle_rest_error(move op, move remaining_permit, err, mut r, ops, now_ns, rl_bucket)
         }
     }
 }

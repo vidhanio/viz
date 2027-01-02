@@ -441,5 +441,67 @@ user = "ops"
         assert loaded_remotes[0].name == "remote"
         assert loaded_remotes[0].id == viz.core.Machine { value: 4u64 }
         assert loaded_remotes[0].ssh.destination() == "ops@remote.test"
+
+        // Client-only config with [machines.*] and NO [harnesses.*] loads cleanly.
+        std.sys.write_text("/etc/viz/client-only.toml", """
+machine_id = 5
+
+[machines.builder]
+id = 6
+host = "builder.test"
+""")?
+        let (co_m, co_remotes) = load_configured_machines("/etc/viz/client-only.toml")?
+        assert co_m == viz.core.Machine { value: 5u64 }
+        assert co_remotes.len() == 1
+        assert co_remotes[0].name == "builder"
+        assert co_remotes[0].id == viz.core.Machine { value: 6u64 }
     }
+}
+
+test "available = false harnesses are never auto-picked as default and refused by resolve_endpoint" {
+    let first_disabled = LoadedConfig.from_toml("""
+[harnesses.disabled]
+program = "/bin/disabled"
+available = false
+
+[harnesses.enabled]
+program = "/bin/enabled"
+available = true
+""")?
+    assert first_disabled.agents.default_harness == .Some(viz.core.HarnessName.parse("enabled")?)
+    assert first_disabled.resolve_endpoint(viz.core.AgentSelection {})?.program == "/bin/enabled"
+    assert (try first_disabled.resolve_endpoint(viz.core.AgentSelection {
+        harness: .Some(viz.core.HarnessName.parse("disabled")?)
+    })) is .Err(.Unavailable)
+
+    let all_disabled = LoadedConfig.from_toml("""
+[harnesses.one]
+program = "/bin/one"
+available = false
+
+[harnesses.two]
+program = "/bin/two"
+available = false
+""")?
+    assert all_disabled.agents.default_harness.is_none()
+    assert (try all_disabled.resolve_endpoint(viz.core.AgentSelection {})) is .Err(.Unavailable)
+    assert (try all_disabled.resolve_endpoint(viz.core.AgentSelection {
+        harness: .Some(viz.core.HarnessName.parse("one")?)
+    })) is .Err(.Unavailable)
+
+    let explicit_disabled_default = LoadedConfig.from_toml("""
+default_harness = "off"
+
+[harnesses.off]
+program = "/bin/off"
+available = false
+
+[harnesses.on]
+program = "/bin/on"
+available = true
+""")?
+    assert (try explicit_disabled_default.resolve_endpoint(viz.core.AgentSelection {})) is .Err(.Unavailable)
+    assert explicit_disabled_default.resolve_endpoint(viz.core.AgentSelection {
+        harness: .Some(viz.core.HarnessName.parse("on")?)
+    })?.program == "/bin/on"
 }

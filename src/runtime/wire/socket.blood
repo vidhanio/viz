@@ -59,6 +59,7 @@ pub fn Stream.send_within(
     let off: u64 = 0u64
     while off < frame.len() {
         let wrote = std.sys.Net.send_from(s.fd, frame, off) catch {
+            std.sys.IoError { kind: .Other { code }, .. } if code == std.os.EINTR => continue
             std.sys.IoError { kind: .WouldBlock, .. } => {
                 let now = std.sys.Clock.now()
                 if now >= deadline {
@@ -254,7 +255,8 @@ priv fn Peer.flush_output(mut p: Peer) -> bool needs { std.sys.Net } fails { std
         let done = true
         while offset < output.len() {
             let sent = try { std.sys.Net.send_from(p.fd, output, offset)? } catch {
-                std.sys.IoError { kind: .WouldBlock, .. } => {
+                std.sys.IoError { kind: .Other { code }, .. } if code == std.os.EINTR => continue
+            std.sys.IoError { kind: .WouldBlock, .. } => {
                     done = false
                     break
                 }
@@ -314,6 +316,7 @@ pub fn Listener.probe_parked_peer(mut l: Listener, id: PeerId) -> bool needs { s
         loop {
             let chunk = std.bytes.Bytes.new()
             let count = try { std.sys.Net.recv_upto(l.peers[i].fd, mut chunk, 4096u64)? } catch {
+                std.sys.IoError { kind: .Other { code }, .. } if code == std.os.EINTR => continue
                 std.sys.IoError { kind: .WouldBlock, .. } => break
                 std.sys.IoError { .. } => {
                     alive = false
@@ -328,6 +331,37 @@ pub fn Listener.probe_parked_peer(mut l: Listener, id: PeerId) -> bool needs { s
         }
         l.peers[i].decoder = move dec
         return alive
+    }
+    false
+}
+
+/// Flushes any pending outbound bytes for peer `id`. Returns `true` if the peer remains
+/// live (fully drained or still waiting for socket writability) and `false` if a fatal write
+/// error occurred or the peer is missing so the caller can drop it.
+pub fn Listener.flush_peer(mut l: Listener, id: PeerId, now_ns: u64) -> bool needs { std.sys.Net } {
+    for i in 0..l.peers.len_linear() {
+        if l.peers[i].id != id { continue }
+        let prev_off = l.peers[i].output_offset
+        let flushed = try l.peers[i].flush_output()
+        match flushed {
+            .Ok(true) => {
+                l.peers[i].flush_stalled_since_ns = 0u64
+                if now_ns > 0u64 { l.peers[i].last_activity_ns = now_ns }
+                return true
+            }
+            .Ok(false) => {
+                if now_ns > 0u64 {
+                    if l.peers[i].output_offset > prev_off {
+                        l.peers[i].flush_stalled_since_ns = now_ns
+                        l.peers[i].last_activity_ns = now_ns
+                    } else if l.peers[i].flush_stalled_since_ns == 0u64 {
+                        l.peers[i].flush_stalled_since_ns = now_ns
+                    }
+                }
+                return true
+            }
+            .Err(_) => return false
+        }
     }
     false
 }

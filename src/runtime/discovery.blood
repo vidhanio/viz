@@ -116,10 +116,14 @@ pub fn ConfigSyncState.observe_offers(
     current_model: Option<str>,
     current_effort: Option<str>,
 ) {
-    s.model_opt_id = model_opt_id.clone()
-    s.effort_opt_id = effort_opt_id.clone()
-    s.current_model = current_model.clone()
-    s.current_effort = current_effort.clone()
+    if model_opt_id.is_some() {
+        s.model_opt_id = model_opt_id.clone()
+        s.current_model = current_model.clone()
+    }
+    if effort_opt_id.is_some() {
+        s.effort_opt_id = effort_opt_id.clone()
+        s.current_effort = current_effort.clone()
+    }
 }
 
 pub fn ConfigSyncState.next_action(mut s: ConfigSyncState) -> ConfigSyncAction {

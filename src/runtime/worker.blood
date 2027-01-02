@@ -131,6 +131,9 @@ priv linear struct Worker {
     priv wire_blob_bytes: Map<viz.core.BlobDigest, Vec<u8>> = Map.new()
     priv active_tickets: Vec<(viz.core.QuestionId, acp.Ticket)> = []
     priv cancelling_task: Option<(viz.core.TaskId, viz.core.TaskKind, acp.RequestId)> = .None
+    priv cancel_task_deadline: u64 = 0u64
+    priv evict_after_turn: bool = false
+    priv needs_binding_save: bool = false
     priv caps_steering: bool = false
     priv caps_image: bool = false
     priv steering: Option<(viz.core.QueueId, acp.RequestId)> = .None
@@ -544,13 +547,14 @@ fn Worker.decline_ticket(mut w: Worker, ticket: acp.Ticket) fails { acp.Error } 
     w.queue(frame)
 }
 
-fn Worker.cancel_task(mut w: Worker, task_id: viz.core.TaskId, kind: viz.core.TaskKind) fails { acp.Error } {
+fn Worker.cancel_task(mut w: Worker, task_id: viz.core.TaskId, kind: viz.core.TaskKind, now: u64 = 0u64) fails { acp.Error } {
     let ctrl: acp.Control = match kind {
         .Tool => .CancelTool(acp.ToolId { value: task_id.value.clone() })
         .Terminal => .CancelTerminal(acp.TerminalId { value: task_id.value.clone() })
     }
     let call = w.protocol.control(ctrl)?
     w.cancelling_task = .Some((task_id.clone(), kind, call.id))
+    w.cancel_task_deadline = now + std.time.seconds(5).ns.to_u64()
     w.queue(call.frame)
 }
 
@@ -653,6 +657,17 @@ fn Worker.reopen_fresh(
     w.wire_blob_bytes = move blob_bytes
     w.binding = .None
     w.opened_fresh = true
+    w.request = .None
+    w.active_tickets.clear()
+    w.steering = .None
+    w.steer_deadline = 0u64
+    w.cancelling_task = .None
+    w.cancel_task_deadline = 0u64
+    w.evict_after_turn = false
+    w.ready = false
+    w.stopping = false
+    w.cancel_sent = false
+    w.needs_binding_save = true
     w.config_req = .None
     w.config_sync = ConfigSyncState {}
     w.config_sync.begin_turn(w.model_name.clone(), w.effort_name.clone())
@@ -714,6 +729,23 @@ priv fn Worker.step_once(
     if w.steering is .Some((qid, _)) && now > w.steer_deadline {
         w.steering = .None
         w.events.push(.SteerResult { id: qid, outcome: .Halted, note: "steering timed out; outcome unknown" })
+        if w.protocol.has_side_pending() {
+            w.evict_after_turn = true
+            if turn_status.is_none() {
+                fail acp.Error.Transport
+            }
+        }
+    }
+    if w.cancelling_task is .Some((task_id, kind, _)) && now > w.cancel_task_deadline {
+        let id_copy = task_id.clone()
+        let kind_copy = kind
+        w.cancelling_task = .None
+        w.cancel_task_deadline = 0u64
+        w.events.push(.TaskCancelResult { kind: kind_copy, id: id_copy, succeeded: false })
+        w.evict_after_turn = true
+        if turn_status.is_none() {
+            fail acp.Error.Transport
+        }
     }
     if turn_status is .Some(status) {
         if status == .Stopping && w.begin_stopping(now) {
@@ -841,6 +873,7 @@ priv fn Worker.step_once(
         .Background(change) => w.record_change(change, true)
         .Controlled(req_id, .Configured(opts)) => {
             let snap = extract_config_snapshot(opts.view_of())
+            w.events.push(.ConfigOptions(opts.clone()))
             if w.config_req == .Some(req_id) {
                 w.config_req = .None
                 let action = w.config_sync.on_configured(snap.model_id, snap.effort_id, snap.current_model, snap.current_effort)
@@ -871,6 +904,7 @@ priv fn Worker.step_once(
                 let id_copy = task_id.clone()
                 let kind_copy = kind
                 w.cancelling_task = .None
+                w.cancel_task_deadline = 0u64
                 w.events.push(.TaskCancelResult { kind: kind_copy, id: id_copy, succeeded: true })
             }
         }
@@ -894,6 +928,7 @@ priv fn Worker.step_once(
                 let id_copy = task_id.clone()
                 let kind_copy = kind
                 w.cancelling_task = .None
+                w.cancel_task_deadline = 0u64
                 w.events.push(.TaskCancelResult { kind: kind_copy, id: id_copy, succeeded: false })
                 return (false, did_read)
             }

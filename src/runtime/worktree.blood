@@ -380,16 +380,10 @@ pub fn create_unadmitted_worktree(
     }
     if !(add_out.status is .Code { code: 0u8 }) {
         let stderr = add_out.stderr.trim()
-        let lower_err = std.text.ascii_lower_str(stderr)
-        let indicates_existing = lower_err.contains("already exists")
-            || lower_err.contains("already used")
-            || lower_err.contains("already checked out")
         // Only roll back if WE created `target_path`, `branch` did not exist before,
-        // stderr does not indicate a concurrent/existing branch or worktree conflict,
         // AND git actually registered OUR `target_path` as a linked worktree on `branch`
         // (e.g., failing post-checkout hook). Otherwise only remove our own empty dir.
         let registered_ours = !preexisting_branch
-            && !indicates_existing
             && repo_root.owns_worktree(target_path, branch) == .Ok(true)
         if registered_ours {
             if (try rollback_worktree_inner(repo_root, target_path, branch, base_oid)) is .Err(rb_err) {

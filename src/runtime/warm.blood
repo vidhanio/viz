@@ -40,11 +40,17 @@ pub fn WarmPool.next_expiry_ns(p: WarmPool) -> Option<u64> {
     earliest
 }
 
-pub fn WarmPool.sweep(mut p: WarmPool, now_ns: u64) -> Vec<Retired> {
+pub fn WarmPool.sweep(mut p: WarmPool, now_ns: u64, busy: [viz.core.Target] = []) -> Vec<Retired> {
     let retired: Vec<Retired> = []
     if p.idle_ttl_ns == 0u64 || p.idle.is_empty() { return retired }
     let expired: Vec<viz.core.Target> = []
     for target in p.idle.keys_view() {
+        let is_busy = for b in busy {
+            if b == target { break true }
+        } else {
+            false
+        }
+        if is_busy { continue }
         if p.idle.lookup(target) is .Some(last_ns) {
             if now_ns.saturating_sub(last_ns) >= p.idle_ttl_ns {
                 expired.push(target)

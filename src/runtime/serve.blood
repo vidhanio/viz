@@ -443,6 +443,7 @@ priv enum WorkerCompat {
 
 priv fn Worker.compatibility(
     w: Worker,
+    cwd: str,
     harness_name: str,
     program: str,
     pinned: Option<acp.Version>,
@@ -450,6 +451,9 @@ priv fn Worker.compatibility(
     model_name: Option<str>,
     effort_name: Option<str>,
 ) -> WorkerCompat {
+    if w.cwd != cwd {
+        return .Evict("moved")
+    }
     let version_mismatch = if pinned is .Some(pv) { w.version != pv } else { false }
     let instructions_changed = w.instructions != instructions
     let model_cleared = w.model_name.is_some() && model_name.is_none()
@@ -522,7 +526,7 @@ fn Runtime.dispatch(
         for turn in s.turns {
             if seen_targets.contains(turn.target) { continue }
             if !(turn.status is .Accepted | .Running | .Stopping) { continue }
-            if (try r.work(turn.id)).is_err() { continue }
+            if !r.has_pending(turn.id) { continue }
             let _ = seen_targets.insert(turn.target)
             if r.attempted(turn.id) { continue }
             pending_by_target.insert(turn.target, (turn.id, turn.revision))
@@ -584,7 +588,7 @@ fn Runtime.dispatch(
         }
         if index < workers.len_linear() {
             if Worker.compatibility(
-                workers[index], item.harness_name, item.program, item.pinned,
+                workers[index], item.cwd, item.harness_name, item.program, item.pinned,
                 item.instructions, item.model_name, item.effort_name,
             ) is .Reuse { .. } {
                 if workers[index].cancelling_task.is_some() || workers[index].protocol.has_side_pending() {
@@ -607,7 +611,7 @@ fn Runtime.dispatch(
         let session_switched = false
         if index < workers.len_linear() {
             match Worker.compatibility(
-                workers[index], item.harness_name, item.program, item.pinned,
+                workers[index], item.cwd, item.harness_name, item.program, item.pinned,
                 item.instructions, item.model_name, item.effort_name,
             ) {
                 .Evict(reason) => {
@@ -617,10 +621,8 @@ fn Runtime.dispatch(
                 }
                 .Reuse { model_changed, effort_changed } => {
                     if model_changed {
-                        session_switched = true
                         let old_gen = workers[index].session_gen
                         r.store.state.retire_session_tasks(item.target, old_gen, wall_now)
-                        r.store.state.clear_commands(item.target)
                         workers[index].session_gen = viz.core.SessionGen { value: next_session_gen }
                         next_session_gen += 1
                     }
@@ -805,11 +807,11 @@ priv fn Runtime.drive_worker_controls(
             }
         }
     }
-    if !worker.has_pending_write() && worker.cancelling_task.is_none() && worker.steering.is_none() && worker.ready {
+    if !worker.has_pending_write() && worker.cancelling_task.is_none() && worker.steering.is_none() && !worker.protocol.has_side_pending() && worker.ready {
         if r.take_pending_cancel_for(dest) is .Some((task_id, kind, cancel_gen)) {
             did_work = true
             if worker.session_gen == cancel_gen {
-                if (try Worker.cancel_task(mut worker, task_id, kind)).is_err() {
+                if (try Worker.cancel_task(mut worker, task_id, kind, now)).is_err() {
                     r.store.state.resolve_task_cancel(dest, kind, task_id, cancel_gen, .Reverted { cancellable: worker.version == .V2 }, wall_now)
                     r.store.state.record_notice(viz.core.NoticeEntry {
                         target: dest,
@@ -837,7 +839,7 @@ priv fn Runtime.drive_worker_controls(
             }
         }
     }
-    if active.is_some() && !worker.stopping && worker.steering.is_none() && !worker.has_pending_write() && worker.ready {
+    if active.is_some() && !worker.stopping && worker.steering.is_none() && !worker.protocol.has_side_pending() && !worker.has_pending_write() && worker.ready {
         if r.store.state.next_steering_work(dest) is .Some(item) {
             did_work = true
             if worker.caps_steering {
@@ -915,7 +917,7 @@ fn Runtime.drive(
                             let expected_model: Option<str> = eff.model.clone().map { move m => m.value }
                             let expected_effort: Option<str> = eff.effort.clone().map { move e => e.value }
                             if Worker.compatibility(
-                                workers[index], expected_harness, ep.program, ep.version,
+                                workers[index], r.store.thread_directory(dest), expected_harness, ep.program, ep.version,
                                 expected_instructions, expected_model, expected_effort,
                             ) is .Evict(_) {
                                 retire_reason = .Some(.Stopped)
@@ -961,7 +963,37 @@ fn Runtime.drive(
         // acknowledgements, final token usage, notices, and task updates are never lost.
         for ev in move events {
             match move ev {
-                .SessionOpened => r.store.state.clear_commands(dest)
+                .SessionOpened => {
+                    r.store.state.clear_commands(dest)
+                    if workers[index].needs_binding_save {
+                        if workers[index].binding is .Some(binding) {
+                            let current_instr = for conv in r.snapshot_view().catalog.threads {
+                                if conv.target == dest { break if conv.kind is .Bot | .Lead { conv.instructions.trim().clone() } else { "" } }
+                            } else {
+                                ""
+                            }
+                            if current_instr == workers[index].instructions {
+                                let save_binding = Binding {
+                                    program: binding.program.clone(),
+                                    cwd: binding.cwd.clone(),
+                                    version: binding.version,
+                                    session: binding.session.clone(),
+                                    harness: binding.harness.clone(),
+                                    last_turn: workers[index].session_last_turn,
+                                    instructions_delivered: workers[index].instructions_delivered,
+                                }
+                                let ver = r.store.state.version()
+                                let saved: Result<(), sql.Error> = try {
+                                    sql.tx_write(|mut tx: sql.Tx| {
+                                        save_session(mut tx, dest, save_binding, ver)?
+                                    })?
+                                }
+                                if saved.is_err() { fail .Storage }
+                                workers[index].needs_binding_save = false
+                            }
+                        }
+                    }
+                }
                 .DiscoveredCaps { version, steering } => {
                     r.record_discovered_version(harness_tag, protocol_number(version), steering, [])
                 }
@@ -1193,6 +1225,7 @@ fn Runtime.drive(
                     .None
                 }
                 r.progress(job, change, wall_now, save_binding, .Some(dispatched_sel))?
+                if save_binding.is_some() { workers[index].needs_binding_save = false }
                 r.record_discovered_version(workers[index].harness_name, discovered_ver, workers[index].caps_steering, [])
                 ops.log_turn_started(dest, job.id, harness_tag)
             } else {
@@ -1212,20 +1245,24 @@ fn Runtime.drive(
                     ""
                 }
                 let instructions_stale = current_instr != workers[index].instructions
+                let cwd_changed = r.store.thread_directory(dest) != workers[index].cwd
                 let has_unresolved_side = workers[index].steering.is_some()
                     || workers[index].cancelling_task.is_some()
                     || workers[index].protocol.has_side_pending()
                     || workers[index].config_sync.is_waiting()
                     || workers[index].config_req.is_some()
-                if !workers[index].ready || has_unresolved_side || instructions_stale {
+                if !workers[index].ready || has_unresolved_side || instructions_stale || cwd_changed || workers[index].evict_after_turn {
+                    let evict_retire: RetireReason = if cwd_changed { .Moved } else { .Stopped }
                     let evict_reason = if !workers[index].ready {
                         "cancelled_unready"
+                    } else if cwd_changed {
+                        "moved"
                     } else if instructions_stale {
                         "instructions_changed"
                     } else {
                         "unresolved_side_rpc"
                     }
-                    r.evict_worker(mut workers, mut pool, mut ops, index, .Stopped, evict_reason, wall_now)?
+                    r.evict_worker(mut workers, mut pool, mut ops, index, evict_retire, evict_reason, wall_now)?
                 } else {
                     for retired in pool.mark_idle(dest, now) { to_close.push(retired) }
                 }
@@ -1617,13 +1654,23 @@ priv fn run_serve_loop(
         let now = std.sys.Clock.now()
         if now >= next_stall_sweep_ns {
             next_stall_sweep_ns = now.saturating_add(PEER_STALL_SWEEP_INTERVAL_NS)
-            let stalled = r.sweep_stalled_peers(now)
+            let parked_rpc = connectors.pending_rpc_peers()
+            let stalled = r.sweep_stalled_peers(now, parked_rpc.view_of())
             if !stalled.is_empty() { did_work = true }
         }
         if ops.next_watchdog_deadline_ns() is .Some(due_ns) && now >= due_ns {
             let _ = ops.tick_watchdog(now)
         }
-        let swept = pool.sweep(now)
+        let busy_idle_targets: Vec<viz.core.Target> = []
+        for i in 0..workers.len_linear() {
+            if !workers[i].active_tickets.is_empty()
+                || workers[i].cancelling_task.is_some()
+                || workers[i].protocol.has_side_pending()
+            {
+                busy_idle_targets.push(workers[i].target)
+            }
+        }
+        let swept = pool.sweep(now, busy_idle_targets.view_of())
         if !swept.is_empty() {
             did_work = true
             r.close_retired(mut workers, mut pool, swept.view_of(), mut ops, wall_now)?
@@ -1708,7 +1755,7 @@ priv fn run_serve_loop(
                 if ev.hangup || ev.error || (ev.readable && !r.probe_parked_peer(pid)) {
                     r.drop_peer(pid)
                 } else if ev.writable {
-                    let _ = ready_peers.insert(pid)
+                    let _ = r.flush_parked_peer(pid, std.sys.Clock.now())
                 }
                 continue
             }
@@ -1801,6 +1848,8 @@ pub fn serve(state: str, config: str) needs { std.tasks.Tasks, std.sys.Clock, st
         keep: 0u8,
         create_parent_dir: true,
     }
+    let lock = StoreLock.acquire(db_path)?
+    defer StoreLock.release(move lock)
     provide { std.Log.Null } {
         provide {
             log.File(move log_cfg),
@@ -1819,8 +1868,6 @@ pub fn serve(state: str, config: str) needs { std.tasks.Tasks, std.sys.Clock, st
                 let ws_worker = fork { live_ws_supervisor(ws_cmd_in, waker) }
                 let res: ServeExit = provide { LiveDiscordTransport(move bus) } {
                     try {
-                        let lock = StoreLock.acquire(db_path)?
-                        defer StoreLock.release(move lock)
                         open_store_and_serve(db_path, lock, sock_path, blob_dir, watch, mut ops, waker)?
                         .Ok
                     } catch {
@@ -1831,7 +1878,7 @@ pub fn serve(state: str, config: str) needs { std.tasks.Tasks, std.sys.Clock, st
                         std.sys.IoError { path, kind } => .Io(std.sys.IoError { path, kind })
                     }
                 }
-                // `StoreLock` is released and `LiveDiscordBus` is closed before joining background workers.
+                // `LiveDiscordBus` is closed before joining background workers; `StoreLock` releases on return.
                 std.tasks.Task.join_ok(move rest_worker)
                 std.tasks.Task.join_ok(move ws_worker)
                 res
