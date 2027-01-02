@@ -143,7 +143,7 @@ priv fn flush_turn(mut digests: Vec<TurnDigest>, rev: u64, prompt: str, reply: s
 // Reads the initial prompt (`original_goal`) and prior turns for `target` strictly before
 // `exclude_rev`, strictly after `after_rev`, and within active context (`entry >= context_since`)
 // in chronological order.
-fn load_turn_digests(
+pub fn load_turn_digests(
     target: viz.core.Target,
     exclude_rev: viz.core.Revision,
     context_since: viz.core.EntryPos = viz.core.EntryPos { value: 0 },

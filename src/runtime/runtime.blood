@@ -103,6 +103,15 @@ pub fn Runtime.sync_seq(r: Runtime) -> viz.core.SyncSeq { r.store.sync_seq() }
 pub fn Runtime.blobs_clone(r: Runtime) -> BlobStore { r.blobs.clone() }
 pub fn Runtime.agents_view(r: Runtime) -> view viz.core.AgentCatalog from { r } { r.store.agents_view() }
 
+@inline
+pub fn Runtime.with_store<T>(mut r: Runtime, body: |mut Store| -> T from { body } fails E) -> T fails E {
+    body(mut r.store)?
+}
+
+pub fn Runtime.take_pending_wipes(mut r: Runtime) -> Vec<viz.core.Target> {
+    std.mem.replace(mut r.pending_wipes, [])
+}
+
 pub fn Runtime.events_since(r: Runtime, since: viz.core.SyncSeq) -> Option<(viz.core.SyncSeq, Vec<viz.core.Delta>)> {
     r.store.events_since(since)
 }

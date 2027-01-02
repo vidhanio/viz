@@ -135,6 +135,16 @@ pub fn VizServerState.fatal_error(s: VizServerState) -> Option<Error> {
     s.inner.with_mutex { st => st.fatal_error }
 }
 
+/// Capability-bearing hook for running deterministic simulator steps directly against the
+/// live `Runtime` shared with `VizExchange` (zero overhead in production).
+pub service Hook {
+    fn run(mut rt: Runtime) fails { Error, sql.Error }
+}
+
+pub fn VizServerState.run_hook(s: VizServerState) needs { Hook } fails { Error, sql.Error } {
+    s.inner.with_mutex { mut st => Hook.run(mut st.rt)? }
+}
+
 /// Completes a pending turn inside the reactor state (for deterministic integration/VOPR tests).
 pub fn VizServerState.complete_turn(
     s: VizServerState,

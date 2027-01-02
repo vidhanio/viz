@@ -806,3 +806,116 @@ allowed_channels = ["300"]
         }
     }
 }
+
+@tag("process")
+test "Phase R5b: real-process SIGKILL daemon crash recovery (stale socket, flushed turn_chunks, cancelled question, durable queue/blob/timer/watch)" {
+    provide { ProcNetHost } {
+        let dir = std.r#test.TempDir.with_prefix("vsigk-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cfg = proc_make_env(dir.path())?
+        proc_write_machine_config(cfg, 1u64)?
+
+        let blob_src = std.path.join(cfg.root, "sigkill-blob.bin")
+        let blob_bytes = acc_binary_payload("sigkill-durable-attachment-payload")
+        let blob_digest = viz.core.BlobDigest.from_bytes(blob_bytes.view_of())
+        std.sys.Fs.write(blob_src, blob_bytes)?
+
+        let done_tid: u64 = 0u64
+        let stream_tid: u64 = 0u64
+        let ask_tid: u64 = 0u64
+        let watcher_tid: u64 = 0u64
+
+        // --- Boot 1: Seed completed turn + blob + streaming chunks + queue + timer + watch + open question, then SIGKILL! ---
+        {
+            let srv1 = proc_start_server(cfg)?
+            errdefer proc_abort_server(move srv1)
+
+            done_tid = std.json.Cursor.new(proc_cli(cfg, ["thread", "create", "DoneThread", "--json"])?).field("thread")?.as_u64()?
+            stream_tid = std.json.Cursor.new(proc_cli(cfg, ["thread", "create", "StreamThread", "--json"])?).field("thread")?.as_u64()?
+            ask_tid = std.json.Cursor.new(proc_cli(cfg, ["thread", "create", "AskThread", "--json"])?).field("thread")?.as_u64()?
+            watcher_tid = std.json.Cursor.new(proc_cli(cfg, ["thread", "create", "WatcherThread", "--json"])?).field("thread")?.as_u64()?
+
+            // 1. Completed turn with binary blob attachment; delete source file right after ingestion!
+            let _ = proc_cli(cfg, ["send", "$done_tid", "completed-before-sigkill", "--attach", blob_src.clone()])?
+            std.sys.Fs.remove(blob_src)?
+            assert(!std.sys.Fs.exists(blob_src)?)
+            proc_show_contains(cfg, "$done_tid", "started completed-before-sigkill")?
+            proc_show_contains(cfg, "$done_tid", "[completed]")?
+
+            // 2. Active thread streaming chunks ("started" written to turn_chunks) + two queued follow-ups!
+            let stream = proc_follow(cfg, "$stream_tid", "hold", "started")?
+            errdefer proc_abort_stream(move stream)
+            let _ = proc_cli(cfg, ["send", "$stream_tid", "hold", "--queue", "--detach"])?
+            let _ = proc_cli(cfg, ["send", "$stream_tid", "queued-survived-sigkill", "--queue", "--detach"])?
+            assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg, ["queue", "list", "$stream_tid", "--json"])?))? == 2u64)
+
+            // 3. Durable future one-shot timer and durable watch!
+            let _ = proc_cli(cfg, ["timer", "add", "$done_tid", "sigkill-reminder", "--in", "1h", "--json"])?
+            let _ = proc_cli(cfg, ["watch", "$stream_tid", "$ask_tid", "--all", "--from", "$watcher_tid", "--json"])?
+
+            // 4. Open pending permission question on ask_tid!
+            let _ = proc_cli(cfg, ["send", "$ask_tid", "permission", "--detach"])?
+            let qid = acc_wait_pending_question(cfg, ["questions", "$ask_tid", "--json"])?
+            assert(qid >= 1u64)
+
+            // 5. HARD KILL (`SIGKILL`) viz server run mid-flight! (NOT graceful SIGTERM!)
+            proc_abort_server(move srv1)
+            proc_abort_stream(move stream)
+        }
+
+        // Stale Unix socket MUST remain on disk after unclean SIGKILL exit!
+        assert(std.sys.Fs.exists(cfg.sock)?)
+
+        // --- Boot 2: Restart `viz server run` on exact same VIZ_STATE and verify full crash recovery ---
+        let srv2 = {
+            let s2 = proc_start_server(cfg)?
+            errdefer proc_abort_server(move s2)
+
+            // Wait for Boot 2 to clean up the stale ECONNREFUSED socket and begin serving requests!
+            let ready = std.r#test.wait_until(std.time.seconds(15), std.time.millis(15)) {
+                proc_cli_raw(cfg, ["list", "--json"])?.status == .Code { code: 0 }
+            }?
+            assert(ready)
+
+            // 1. Active streaming turn became .Interrupted with flushed `turn_chunks` ("started") readable in `viz show`!
+            let stream_show = proc_cli(cfg, ["show", "$stream_tid"])?
+            assert(stream_show.contains("started"))
+            assert(stream_show.contains("[interrupted]"))
+
+            // 2. Pending question was cancelled cleanly on crash recovery (0 pending questions)!
+            assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg, ["questions", "--json"])?))? == 0u64)
+
+            // 3. Queued follow-up survived intact (queue item #1 promoted into active hold, item #2 still queued)!
+            let q_after = proc_cli(cfg, ["queue", "list", "$stream_tid", "--json"])?
+            assert(q_after.contains("queued-survived-sigkill"))
+
+            // 4. Completed turn, blob bytes, timer, and watch all survived intact!
+            let done_show = proc_cli(cfg, ["show", "$done_tid"])?
+            assert(done_show.contains("started completed-before-sigkill") && done_show.contains("[completed]"))
+
+            let blob_out = std.path.join(cfg.root, "recovered-blob.bin")
+            let _ = proc_cli(cfg, ["blob", "get", blob_digest.value.clone(), "--out", blob_out.clone(), "--json"])?
+            assert(std.sys.Fs.read(blob_out)? == blob_bytes)
+
+            let timers_after = proc_cli(cfg, ["timer", "list", "--json"])?
+            assert(timers_after.contains("sigkill-reminder"))
+
+            let watches_after = proc_cli(cfg, ["watch", "list", "--json"])?
+            assert(proc_json_count(std.json.Cursor.new(watches_after))? == 1u64)
+
+            // 5. Fresh CLI commands (`viz list`, `viz send`, `viz show`, `viz blob get`) work cleanly after recovery!
+            let list_after = proc_cli(cfg, ["list", "--json"])?
+            assert(list_after.contains("DoneThread") && list_after.contains("StreamThread"))
+
+            let _ = proc_cli(cfg, ["send", "$done_tid", "fresh-after-sigkill"])?
+            proc_show_contains(cfg, "$done_tid", "started fresh-after-sigkill\n[completed]")?
+
+            let blob_out2 = std.path.join(cfg.root, "recovered-blob-2.bin")
+            let _ = proc_cli(cfg, ["blob", "get", blob_digest.value.clone(), "--out", blob_out2.clone(), "--json"])?
+            assert(std.sys.Fs.read(blob_out2)? == blob_bytes)
+
+            s2
+        }
+        proc_shutdown_server(move srv2, cfg)?
+    }
+}

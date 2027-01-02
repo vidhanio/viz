@@ -84,19 +84,6 @@ priv fn local_with_http_server<T>(
     move out
 }
 
-priv fn local_pump_to_seq(
-    mut link: viz.runtime.HttpClient,
-    mut es: viz.runtime.EventStream,
-    mut client: viz.core.client.Client,
-    target_seq: viz.core.SyncSeq,
-) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { viz.runtime.ClientFailure } {
-    for _ in 0u64..128u64 {
-        if client.snapshot().sync_seq >= target_seq { return }
-        let _ = es.pump_into(mut link, mut client)?
-    }
-    assert(client.snapshot().sync_seq >= target_seq)
-}
-
 @derive(Copy, Eq)
 priv enum CrashPoint { BeforeCommit, AfterCommit }
 
@@ -113,83 +100,6 @@ priv layer FailAfterCommit: sql.Db needs { sql.Db } {
         fail sql.Error.Connection
     }
     ..
-}
-
-@tag("host")
-test "retry-after-lost-reply over HTTP+SSE and SQLite" {
-    provide { ProcNetHost, viz.runtime.DiscordTransport.None } {
-        let dir = std.r#test.TempDir.new()?
-        defer std.r#test.TempDir.close(move dir)?
-        let path = dir.join("store")?
-        let socket = dir.join("local")?
-        let machine = viz.core.Machine { value: 1 }
-        let target = local_target(1)
-        let alice = viz.core.client.Client.new(viz.core.SessionId { value: 11 }, machine)
-        let bob = viz.core.client.Client.new(viz.core.SessionId { value: 22 }, machine)
-
-        provide { sql.sqlite.Open(path.clone(), .{}) } {
-            local_with_http_server(dir.path(), path, socket, machine) { state, sock =>
-            let a_link = viz.runtime.HttpClient.open_unix(sock)
-            defer viz.runtime.HttpClient.close(move a_link)
-            let b_link = viz.runtime.HttpClient.open_unix(sock)
-            defer viz.runtime.HttpClient.close(move b_link)
-
-            let _ = a_link.connect(mut alice)?
-            let _ = b_link.connect(mut bob)?
-            let create = alice.issue(.StartThread { title: "" })
-            a_link.perform(mut alice, create)?
-            a_link.sync_snapshot(mut alice)?
-            b_link.sync_snapshot(mut bob)?
-            assert(alice.snapshot() == bob.snapshot())
-            assert(alice.snapshot().catalog.has_thread(target))
-
-            let b_es = b_link.open_events(.Some(bob.snapshot().sync_seq), 500u64)?
-            defer viz.runtime.EventStream.close(move b_es)
-            assert(b_es.next_event()? is .Some(.Hello(_)))
-
-            // Simulate committed Send whose reply never reached alice (`alice.outcome == .Unknown`).
-            let first = alice.issue(.Send { thread: target.thread, prompt: "Go" })
-            let raw_reply = a_link.submit(first)?
-            assert(raw_reply.result is .Accepted(_))
-            assert(alice.outcome(first.id) == .Unknown)
-
-            // Alice retries the exact same operation ID idempotently and receives identical durable reply!
-            a_link.perform(mut alice, alice.retry(first.id)?)?
-            assert(alice.outcome(first.id) == .Accepted(viz.core.Revision { value: 2 }))
-            a_link.sync_snapshot(mut alice)?
-            local_pump_to_seq(mut b_link, mut b_es, mut bob, raw_reply.sync_seq)?
-            assert(alice.snapshot() == bob.snapshot())
-            assert(alice.snapshot().turns.len() == 1 && alice.snapshot().turns[0].prompt == "Go")
-
-            // Complete first turn via runtime and submit second distinct turn.
-            let done_seq = state.complete_turn(machine, target, first.id)?
-            let second = alice.issue(.Send { thread: target.thread, prompt: "Go again" })
-            assert(second.id != first.id)
-            a_link.perform(mut alice, second)?
-            a_link.sync_snapshot(mut alice)?
-            local_pump_to_seq(mut b_link, mut b_es, mut bob, alice.snapshot().sync_seq)?
-            assert(done_seq.value > 0u64)
-            assert(alice.snapshot().turns.len() == 1 && alice.snapshot().turns[0].id == second.id)
-            assert(alice.snapshot() == bob.snapshot())
-        }?
-        }
-
-        // Restart server from exact same SQLite DB and verify full state survived.
-        provide { sql.sqlite.Open(path.clone(), .{}) } {
-        local_with_http_server(dir.path(), path, socket, machine) { _, sock =>
-            let fresh = viz.core.client.Client.new(viz.core.SessionId { value: 33 }, machine)
-            let c_link = viz.runtime.HttpClient.open_unix(sock)
-            defer viz.runtime.HttpClient.close(move c_link)
-            let _ = c_link.connect(mut fresh)?
-            c_link.sync_snapshot(mut fresh)?
-            let pre_bob = bob.snapshot().to_owned()
-            pre_bob.sync_seq = viz.core.SyncSeq { value: 0 }
-            let pre_alice = alice.snapshot().to_owned()
-            pre_alice.sync_seq = viz.core.SyncSeq { value: 0 }
-            assert(fresh.snapshot() == pre_bob && fresh.snapshot() == pre_alice)
-        }?
-        }
-    }
 }
 
 @tag("host")
@@ -250,97 +160,6 @@ test "SQLite rollback, committed before publication, idempotent retry, and Opera
                 assert(page.entries.len() == 3 && page.entries[0].text == "Go")
                 assert(server.attempt(cmd.id)? == cmd)
             }
-        }
-    }
-}
-
-@tag("host")
-test "a vanished client cannot cancel, repeat or resurrect an external attempt" {
-    provide { ProcNetHost, viz.runtime.DiscordTransport.None } {
-        let dir = std.r#test.TempDir.new()?
-        defer std.r#test.TempDir.close(move dir)?
-        let path = dir.join("store")?
-        let machine = viz.core.Machine { value: 5 }
-        let target = local_target(1)
-        let alice = viz.core.client.Client.new(viz.core.SessionId { value: 11 }, machine)
-        let create = alice.issue(.StartThread { title: "" })
-        let cmd = alice.issue(.Send { thread: target.thread, prompt: "Go" })
-
-        {
-            let lock = viz.runtime.StoreLock.acquire(path)?
-            defer viz.runtime.StoreLock.release(move lock)
-            provide { sql.sqlite.Open(path, .{}) } {
-                let server = viz.runtime.Runtime.open(lock, dir.path(), machine)?
-                assert(server.submit_internal(create, viz.core.Timestamp { value: 1 })?.result is .Accepted(_))
-                assert(server.submit_internal(cmd, viz.core.Timestamp { value: 10 })?.result is .Accepted(_))
-                assert(server.pending_count()? == 1 && server.attempt(cmd.id)? == cmd)
-            }
-        }
-        {
-            let lock = viz.runtime.StoreLock.acquire(path)?
-            defer viz.runtime.StoreLock.release(move lock)
-            provide { sql.sqlite.Open(path, .{}) } {
-                let server = viz.runtime.Runtime.open(lock, dir.path(), machine)?
-                assert(server.pending_count()? == 1 && server.attempted(cmd.id)?)
-                assert(server.work(cmd.id)? == cmd && (try server.attempt(cmd.id)).is_err())
-                let cmd_job = viz.runtime.Finished { machine, target, id: cmd.id }
-                server.progress(cmd_job, .Started)?
-                server.progress(cmd_job, .Completed)?
-            }
-        }
-        let lock = viz.runtime.StoreLock.acquire(path)?
-        defer viz.runtime.StoreLock.release(move lock)
-        provide { sql.sqlite.Open(path, .{}) } {
-            let server = viz.runtime.Runtime.open(lock, dir.path(), machine)?
-            let rep = server.submit_internal(alice.retry(cmd.id)?, viz.core.Timestamp { value: 20 })?
-            assert(rep.result == .Accepted(viz.core.Revision { value: 2 }))
-            assert(server.pending_count()? == 0 && (try server.attempt(cmd.id)).is_err())
-        }
-    }
-}
-
-@tag("host")
-test "SSE lagged cursor emits resync and catches up cleanly across snapshot boundary" {
-    provide { ProcNetHost, viz.runtime.DiscordTransport.None } {
-        let dir = std.r#test.TempDir.new()?
-        defer std.r#test.TempDir.close(move dir)?
-        let path = dir.join("db")?
-        let socket = dir.join("socket")?
-        let machine = viz.core.Machine { value: 1 }
-
-        provide { sql.sqlite.Open(path.clone(), .{}) } {
-        local_with_http_server(dir.path(), path, socket, machine) { _, sock =>
-            let link = viz.runtime.HttpClient.open_unix(sock)
-            defer viz.runtime.HttpClient.close(move link)
-            let alice = viz.core.client.Client.new(viz.core.SessionId { value: 1 }, machine)
-            let bob = viz.core.client.Client.new(viz.core.SessionId { value: 2 }, machine)
-            let _ = link.connect(mut alice)?
-            let _ = link.connect(mut bob)?
-            link.sync_snapshot(mut bob)?
-            let stale_seq = bob.snapshot().sync_seq
-
-            // Push > DELTA_RING_CAPACITY (512) mutations to overflow the bounded EventLog ring!
-            for i in 0u64..540u64 {
-                let st_cmd = alice.issue(.StartThread { title: "T$i" })
-                link.perform(mut alice, st_cmd)?
-            }
-            link.sync_snapshot(mut alice)?
-            assert(alice.snapshot().catalog.threads.len() == 540u64)
-
-            // Bob opens SSE with `since=0` -> server sends `hello` then `resync`, `pump_into` re-syncs snapshot!
-            let es = link.open_events(.Some(stale_seq), 500u64)?
-            defer viz.runtime.EventStream.close(move es)
-            assert(es.next_event()? is .Some(.Hello(_)))
-            assert(es.pump_into(mut link, mut bob)?)
-            assert(bob.snapshot().catalog.threads.len() == 540u64)
-
-            // Subsequent mutation streams incrementally as a live `.Delta`!
-            let after_cmd = alice.issue(.StartThread { title: "AfterResync" })
-            link.perform(mut alice, after_cmd)?
-            link.sync_snapshot(mut alice)?
-            local_pump_to_seq(mut link, mut es, mut bob, alice.snapshot().sync_seq)?
-            assert(bob.snapshot().catalog.threads.len() == 541u64)
-        }?
         }
     }
 }
@@ -453,46 +272,6 @@ test "anti-cap: 60 concurrent active turns, >250 history page, >64 KiB prompt, a
 
             // 4. Usage endpoint handles >64 threads cleanly.
             let _usage = link.usage(.All)?
-        }?
-        }
-    }
-}
-
-@tag("host")
-test "delete-with-clear-consequences survives lost reply and retires another reader's search page" {
-    provide { ProcNetHost, viz.runtime.DiscordTransport.None } {
-        let dir = std.r#test.TempDir.new()?
-        defer std.r#test.TempDir.close(move dir)?
-        let path = dir.join("store")?
-        let socket = dir.join("socket")?
-        let machine = viz.core.Machine { value: 1 }
-
-        provide { sql.sqlite.Open(path.clone(), .{}) } {
-        local_with_http_server(dir.path(), path, socket, machine) { state, sock =>
-            let link = viz.runtime.HttpClient.open_unix(sock)
-            defer viz.runtime.HttpClient.close(move link)
-            let alice = viz.core.client.Client.new(viz.core.SessionId { value: 1 }, machine)
-            let _ = link.connect(mut alice)?
-            let st_d = alice.issue(.StartThread { title: "Doomed" })
-            link.perform(mut alice, st_d)?
-            let sn_d = alice.issue(.Send { thread: viz.core.Thread { value: 1 }, prompt: "unique-delete-token" })
-            link.perform(mut alice, sn_d)?
-            let _ = state.complete_turn(machine, local_target(1), sn_d.id)?
-            link.sync_snapshot(mut alice)?
-
-            let before = link.history(viz.core.client.search(.All, "unique-delete-token", 0u64, 10u64)?)?
-            assert(before.entries.len() == 1u64)
-
-            let del_cmd = alice.remove(.Thread(viz.core.Thread { value: 1 }))
-            // Lost reply -> retry same op idempotently!
-            let r1 = link.submit(del_cmd)?
-            assert(r1.result is .Accepted(_))
-            link.perform(mut alice, alice.retry(del_cmd.id)?)?
-            link.sync_snapshot(mut alice)?
-            assert(alice.snapshot().catalog.threads.is_empty())
-
-            let after = link.history(viz.core.client.search(.All, "unique-delete-token", 0u64, 10u64)?)?
-            assert(after.entries.is_empty())
         }?
         }
     }

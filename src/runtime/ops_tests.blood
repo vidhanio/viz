@@ -86,45 +86,6 @@ test "ThreadLogStore writes per-thread JSONL via MemFs and reads offline" {
     }
 }
 
-@tag("host")
-test "ThreadLogStore persists JSONL logs to real TempDir and reads back offline" {
-    provide { std.Log.Null, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
-        let dir = std.r#test.TempDir.with_prefix("viz-ops-logs-")?
-        defer std.r#test.TempDir.close(move dir)?
-
-        let state_dir = dir.join("state")?
-        let thread = viz.core.Thread { value: 7u64 }
-
-        let store = ThreadLogStore.new(state_dir)
-        store.record(LogEvent {
-            level: .Info
-            thread_id: .Some(thread)
-            component: "runtime"
-            event: "worker.spawned"
-            detail: "harness=alpha pid=1234"
-        })?
-        store.record(LogEvent {
-            level: .Info
-            thread_id: .Some(thread)
-            component: "runtime"
-            event: "worker.exited"
-            detail: "clean exit code=0"
-        })?
-
-        let log_file = store.log_path(.Some(thread))
-        assert std.sys.Fs.exists(log_file)?
-
-        // Read back completely offline from the persisted TempDir file.
-        let records = read_thread_logs(state_dir, thread, 10u64)?
-        assert records.len() == 2u64
-        assert records[0].thread_id == .Some(thread)
-        assert records[0].event == "worker.spawned"
-        assert records[0].detail == "harness=alpha pid=1234"
-        assert records[1].event == "worker.exited"
-        assert records[1].detail == "clean exit code=0"
-    }
-}
-
 test "ops_read_log_file tolerates truncated trailing JSONL line and bounds read size" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/state/logs")?

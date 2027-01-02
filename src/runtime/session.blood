@@ -25,7 +25,7 @@ priv struct SessionRow {
     priv instructions_delivered: u64
 }
 
-fn save_session(mut tx: sql.Tx, target: viz.core.Target, binding: Binding, version: u64) needs { sql.Db } fails { sql.Error } {
+pub fn save_session(mut tx: sql.Tx, target: viz.core.Target, binding: Binding, version: u64) needs { sql.Db } fails { sql.Error } {
     let tid = target.thread.value
     let harness = binding.harness
     let program = binding.program
@@ -48,7 +48,7 @@ ON CONFLICT(thread_id, harness) DO UPDATE SET
 """)?
 }
 
-fn previous(target: viz.core.Target, harness: str, cwd: str) -> Option<Binding> needs { sql.Db } fails { sql.Error } {
+pub fn previous(target: viz.core.Target, harness: str, cwd: str) -> Option<Binding> needs { sql.Db } fails { sql.Error } {
     let tid = target.thread.value
     let .Some(row) = sql"SELECT harness, program, cwd, acp_version, session_id, last_turn, instructions_delivered FROM sessions WHERE thread_id=$tid AND harness=$harness".query_opt<SessionRow>()? else { return .None }
     if row.cwd != cwd { return .None }
@@ -63,16 +63,16 @@ fn previous(target: viz.core.Target, harness: str, cwd: str) -> Option<Binding> 
     })
 }
 
-fn delete_session(target: viz.core.Target, harness: str) needs { sql.Db } fails { sql.Error } {
+pub fn delete_session(target: viz.core.Target, harness: str) needs { sql.Db } fails { sql.Error } {
     let tid = target.thread.value
     let _ = sql"DELETE FROM sessions WHERE thread_id=$tid AND harness=$harness".exec()?
 }
 
-fn latest_session_harness(target: viz.core.Target, exclude_harness: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+pub fn latest_session_harness(target: viz.core.Target, exclude_harness: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
     let tid = target.thread.value
     sql"SELECT harness FROM sessions WHERE thread_id=$tid AND harness<>$exclude_harness ORDER BY updated_version DESC LIMIT 1".scalar_opt<str>()?
 }
 
-fn protocol_number(version: acp.Version) -> u64 {
+pub fn protocol_number(version: acp.Version) -> u64 {
     match version { .V1 => 1, .V2 => 2 }
 }

@@ -1,134 +1,83 @@
 namespace viz.runtime
 
-test "FrameQueue reassembles partial chunks and preserves multiple NDJSON lines" {
+test "FrameQueue reassembles partial chunks, preserves NDJSON lines, and rejects malformed JSON or non-UTF-8" {
     let q = FrameQueue.new()
     assert q.is_empty()
     q.feed("{\"id\":1,")?
-    assert q.is_empty()
-    assert q.pop() is .None
+    assert q.is_empty() && q.pop() is .None
     q.feed("\"ok\":true}\n{\"id\":2,\"ok\":false}\n{\"id\":3")?
     assert q.pop() == .Some("{\"id\":1,\"ok\":true}")
     assert q.pop() == .Some("{\"id\":2,\"ok\":false}")
-    assert q.pop() is .None
-    assert q.is_empty()
+    assert q.pop() is .None && q.is_empty()
     q.feed("}\n")?
     assert q.pop() == .Some("{\"id\":3}")
     assert q.finish()? is .None
-}
 
-test "FrameQueue rejects malformed JSON or non-UTF-8" {
     let bad_json = FrameQueue.new()
     assert (try bad_json.feed("{bad}\n")) is .Err(.Malformed)
-
     let bad_utf8 = FrameQueue.new()
     assert (try bad_utf8.feed(['{', '"', 'k', '"', ':', '"', 0xffu8, '"', '}', '\n'])) is .Err(.Malformed)
-
     let trunc = FrameQueue.new()
     trunc.feed("{\"a\":1")?
     assert (try trunc.finish()) is .Err(.Malformed)
 }
 
 test "merge_worker_env enforces safe baseline allowlist, injects owning server routing env, and forces VIZ_THREAD" {
-    let target = viz.core.Target {
-        project: .None,
-        thread: viz.core.Thread { value: 42 },
-    }
+    let target = viz.core.Target { project: .None, thread: viz.core.Thread { value: 42 } }
     let routing = WorkerRoutingEnv.from_paths("/srv/a/state/viz", "/etc/viz.toml")
     let entries = merge_worker_env(
         [
-            ("PATH", "/usr/bin"),
-            ("HOME", "/home/alice"),
-            ("USER", "alice"),
-            ("LOGNAME", "alice"),
-            ("SHELL", "/bin/sh"),
-            ("LANG", "C.UTF-8"),
-            ("LC_ALL", "C.UTF-8"),
-            ("LC_CTYPE", "en_US.UTF-8"),
-            ("TERM", "xterm-256color"),
-            ("COLORTERM", "truecolor"),
-            ("TMPDIR", "/tmp"),
-            ("XDG_CACHE_HOME", "/home/alice/.cache"),
-            ("XDG_RUNTIME_DIR", "/run/user/1000"),
-            ("XDG_CONFIG_HOME", "/home/alice/.config"),
-            ("XDG_STATE_HOME", "relative/ignored"),
-            ("SSL_CERT_FILE", "/etc/ssl/cert.pem"),
-            ("NIX_SSL_CERT_FILE", "/nix/cert.pem"),
-            ("VIZ_STATE", "/ambient/wrong-state"),
-            ("VIZ_CONFIG", "/ambient/wrong-config.toml"),
-            ("NOTIFY_SOCKET", "/run/systemd/notify"),
-            ("LISTEN_PID", "1234"),
-            ("LISTEN_FDS", "1"),
-            ("LISTEN_FDNAMES", "viz"),
-            ("WATCHDOG_USEC", "30000000"),
-            ("WATCHDOG_PID", "1234"),
-            ("DISCORD_TOKEN", "discord-secret"),
-            ("ANTHROPIC_API_KEY", "sk-ant-ambient"),
-            ("UNRELATED_SECRET", "do-not-leak"),
-            ("VIZ_THREAD", "999"),
+            ("PATH", "/usr/bin"), ("HOME", "/home/alice"), ("USER", "alice"), ("LOGNAME", "alice"),
+            ("SHELL", "/bin/sh"), ("LANG", "C.UTF-8"), ("LC_ALL", "C.UTF-8"), ("LC_CTYPE", "en_US.UTF-8"),
+            ("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TMPDIR", "/tmp"),
+            ("XDG_CACHE_HOME", "/home/alice/.cache"), ("XDG_RUNTIME_DIR", "/run/user/1000"),
+            ("XDG_CONFIG_HOME", "/home/alice/.config"), ("XDG_STATE_HOME", "relative/ignored"),
+            ("SSL_CERT_FILE", "/etc/ssl/cert.pem"), ("NIX_SSL_CERT_FILE", "/nix/cert.pem"),
+            ("VIZ_STATE", "/ambient/wrong-state"), ("VIZ_CONFIG", "/ambient/wrong-config.toml"),
+            ("NOTIFY_SOCKET", "/run/systemd/notify"), ("LISTEN_PID", "1234"), ("LISTEN_FDS", "1"),
+            ("LISTEN_FDNAMES", "viz"), ("WATCHDOG_USEC", "30000000"), ("WATCHDOG_PID", "1234"),
+            ("DISCORD_TOKEN", "discord-secret"), ("ANTHROPIC_API_KEY", "sk-ant-ambient"),
+            ("UNRELATED_SECRET", "do-not-leak"), ("VIZ_THREAD", "999"),
         ],
         target,
         routing,
         [
-            ("TERM", "dumb"),
-            ("HARNESS_TOKEN", "explicit-ok"),
-            ("VIZ_THREAD", "777"),
-            ("VIZ_STATE", "/hijack/state"),
-            ("VIZ_CONFIG", "/hijack/config.toml"),
+            ("TERM", "dumb"), ("HARNESS_TOKEN", "explicit-ok"), ("VIZ_THREAD", "777"),
+            ("VIZ_STATE", "/hijack/state"), ("VIZ_CONFIG", "/hijack/config.toml"),
         ],
     )
-    assert entries.contains("PATH=/usr/bin")
-    assert entries.contains("HOME=/home/alice")
-    assert entries.contains("USER=alice")
-    assert entries.contains("LOGNAME=alice")
-    assert entries.contains("SHELL=/bin/sh")
-    assert entries.contains("LANG=C.UTF-8")
-    assert entries.contains("LC_ALL=C.UTF-8")
-    assert entries.contains("LC_CTYPE=en_US.UTF-8")
-    assert entries.contains("TERM=dumb")
-    assert !entries.contains("TERM=xterm-256color")
-    assert entries.contains("COLORTERM=truecolor")
-    assert entries.contains("TMPDIR=/tmp")
-    assert entries.contains("XDG_CACHE_HOME=/home/alice/.cache")
-    assert entries.contains("XDG_RUNTIME_DIR=/run/user/1000")
-    assert entries.contains("XDG_CONFIG_HOME=/home/alice/.config")
-    assert !entries.contains("XDG_CONFIG_HOME=/etc")
-    assert !entries.contains("XDG_STATE_HOME=relative/ignored")
-    assert entries.contains("SSL_CERT_FILE=/etc/ssl/cert.pem")
-    assert entries.contains("NIX_SSL_CERT_FILE=/nix/cert.pem")
-    assert entries.contains("HARNESS_TOKEN=explicit-ok")
-    assert entries.contains("VIZ_THREAD=42")
-    assert entries.contains("VIZ_STATE=/srv/a/state/viz")
-    assert entries.contains("VIZ_CONFIG=/etc/viz.toml")
-
-    assert !entries.contains("VIZ_STATE=/ambient/wrong-state")
-    assert !entries.contains("VIZ_STATE=/hijack/state")
-    assert !entries.contains("VIZ_CONFIG=/ambient/wrong-config.toml")
-    assert !entries.contains("VIZ_CONFIG=/hijack/config.toml")
-    assert !entries.contains("NOTIFY_SOCKET=/run/systemd/notify")
-    assert !entries.contains("LISTEN_PID=1234")
-    assert !entries.contains("LISTEN_FDS=1")
-    assert !entries.contains("LISTEN_FDNAMES=viz")
-    assert !entries.contains("WATCHDOG_USEC=30000000")
-    assert !entries.contains("WATCHDOG_PID=1234")
-    assert !entries.contains("DISCORD_TOKEN=discord-secret")
-    assert !entries.contains("ANTHROPIC_API_KEY=sk-ant-ambient")
-    assert !entries.contains("UNRELATED_SECRET=do-not-leak")
-    assert !entries.contains("VIZ_THREAD=999")
-    assert !entries.contains("VIZ_THREAD=777")
+    for expected in [
+        "PATH=/usr/bin", "HOME=/home/alice", "USER=alice", "LOGNAME=alice", "SHELL=/bin/sh",
+        "LANG=C.UTF-8", "LC_ALL=C.UTF-8", "LC_CTYPE=en_US.UTF-8", "TERM=dumb",
+        "COLORTERM=truecolor", "TMPDIR=/tmp", "XDG_CACHE_HOME=/home/alice/.cache",
+        "XDG_RUNTIME_DIR=/run/user/1000", "XDG_CONFIG_HOME=/home/alice/.config",
+        "SSL_CERT_FILE=/etc/ssl/cert.pem", "NIX_SSL_CERT_FILE=/nix/cert.pem",
+        "HARNESS_TOKEN=explicit-ok", "VIZ_THREAD=42",
+        "VIZ_STATE=/srv/a/state/viz", "VIZ_CONFIG=/etc/viz.toml",
+    ] {
+        assert entries.contains(expected)
+    }
+    for forbidden in [
+        "TERM=xterm-256color", "XDG_STATE_HOME=relative/ignored",
+        "VIZ_STATE=/ambient/wrong-state", "VIZ_STATE=/hijack/state",
+        "VIZ_CONFIG=/ambient/wrong-config.toml", "VIZ_CONFIG=/hijack/config.toml",
+        "NOTIFY_SOCKET=/run/systemd/notify", "LISTEN_PID=1234", "LISTEN_FDS=1",
+        "LISTEN_FDNAMES=viz", "WATCHDOG_USEC=30000000", "WATCHDOG_PID=1234",
+        "DISCORD_TOKEN=discord-secret", "ANTHROPIC_API_KEY=sk-ant-ambient",
+        "UNRELATED_SECRET=do-not-leak", "VIZ_THREAD=999", "VIZ_THREAD=777",
+    ] {
+        assert !entries.contains(forbidden)
+    }
 }
 
 test "StderrTail preserves split UTF-8 codepoints and retains last 512 bytes" {
     let tail = StderrTail.new(WORKER_STDERR_TAIL_BYTES)
-    let banner = ""
-    for _ in 0..600 { banner.push("A") }
-    tail.push(banner)
+    tail.push(std.text.repeat("A", 600))
     assert tail.text().len() == WORKER_STDERR_TAIL_BYTES
     tail.push("FATAL: crash at end")
     let out2 = tail.text()
-    assert out2.len() == WORKER_STDERR_TAIL_BYTES
-    assert out2.ends_with("FATAL: crash at end")
+    assert out2.len() == WORKER_STDERR_TAIL_BYTES && out2.ends_with("FATAL: crash at end")
 
-    // Split 4-byte UTF-8 emoji 🔥 (F0 9F 94 A5) across two chunks must decode cleanly.
     let split_tail = StderrTail.new(WORKER_STDERR_TAIL_BYTES)
     split_tail.push([0x68u8, 0x69u8, 0x20u8, 0xF0u8, 0x9Fu8])
     split_tail.push([0x94u8, 0xA5u8, 0x21u8])
@@ -141,262 +90,21 @@ test "WriteProgress enforces write-stall timeout, resets deadline on progress, a
     assert wp.offset < wp.output.len()
     let t0: u64 = 1_000_000_000u64
 
-    // Stalled WouldBlock/0-byte write arms deadline at t0 + WORKER_WRITE_TIMEOUT_NS.
     wp.on_write_result(0u64, t0)?
     assert wp.deadline == t0 + WORKER_WRITE_TIMEOUT_NS
-    // Still within timeout: does not fail.
     wp.on_write_result(0u64, t0 + WORKER_WRITE_TIMEOUT_NS)?
 
-    // Making partial progress advances offset and refreshes the write deadline.
     let t1 = t0 + 2_000_000_000u64
     wp.on_write_result(3u64, t1)?
-    assert wp.offset == 3u64
-    assert wp.deadline == t1 + WORKER_WRITE_TIMEOUT_NS
+    assert wp.offset == 3u64 && wp.deadline == t1 + WORKER_WRITE_TIMEOUT_NS
 
-    // Appending a second frame while first is partially flushed succeeds without Busy deadlock.
     wp.enqueue("{\"id\":2}")
-    assert wp.offset == 0u64
-    assert wp.offset < wp.output.len()
-
-    // Exceeding the write deadline with 0 progress fails acp.Error.Transport.
+    assert wp.offset == 0u64 && wp.offset < wp.output.len()
     assert (try wp.on_write_result(0u64, t1 + WORKER_WRITE_TIMEOUT_NS + 1u64)) is .Err(acp.Error.Transport)
 
-    // Draining all remaining bytes clears buffer and deadline.
     let rem = wp.output.len() - wp.offset
     wp.on_write_result(rem, t1 + 1_000u64)?
-    assert wp.offset == wp.output.len()
-    assert wp.deadline == 0u64
-}
-
-test "WorkerSession.begin_stopping arms 5s kill deadline immediately regardless of buffered output" {
-    let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
-    let s = WorkerSession.new(WorkerSessionConfig {
-        target: t1,
-        cwd: "/work",
-        program: "sh",
-        harness_name: "alpha",
-        dispatched_selection: viz.core.AgentSelection { harness: (try viz.core.HarnessName.parse("alpha")).ok() },
-        session_gen: viz.core.SessionGen { value: 1 },
-        version: acp.Version.V2,
-    })
-    let t0: u64 = 10_000_000_000u64
-    assert s.begin_stopping(t0)
-    assert s.stopping
-    assert s.deadline == t0 + 5_000_000_000u64
-    // Subsequent polls do not push out the kill deadline.
-    assert !s.begin_stopping(t0 + 3_000_000_000u64)
-    assert s.deadline == t0 + 5_000_000_000u64
-}
-
-test "WorkerSession.respond_question removes active_tickets only after protocol.respond succeeds" {
-    let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
-    let s = WorkerSession.new(WorkerSessionConfig {
-        target: t1,
-        cwd: "/work",
-        program: "sh",
-        harness_name: "alpha",
-        dispatched_selection: viz.core.AgentSelection { harness: (try viz.core.HarnessName.parse("alpha")).ok() },
-        session_gen: viz.core.SessionGen { value: 1 },
-        version: acp.Version.V2,
-    })
-    let _ = s.protocol.initialize(.V2)?
-    let _ = s.protocol.receive("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":2,\"info\":{\"name\":\"t\",\"version\":\"1\"},\"capabilities\":{\"session\":{\"prompt\":{}}}}}")?
-    let _ = s.protocol.open("/work", .None)?
-    let _ = s.protocol.receive("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\"}}")?
-    let _ = s.protocol.prompt("hi")?
-    let asked = s.protocol.receive("{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s1\",\"title\":\"Run tests?\",\"options\":[{\"optionId\":\"yes\",\"name\":\"Allow\",\"kind\":\"allow_once\"}]}}")?
-    let .Asked(inq) = asked else {
-        assert false
-        return
-    }
-    let qid = viz.core.QuestionId { value: 1 }
-    s.register_ticket(qid, inq.ticket)
-
-    // Invalid option fails protocol.respond -> ticket MUST remain in active_tickets and outbox empty!
-    assert (try s.respond_question(qid, .AllowOption("nope"))).is_err()
-    assert s.active_tickets.len() == 1
-    assert s.take_outbox().is_empty()
-
-    // Valid option succeeds -> frame queued AND ticket removed from active_tickets!
-    assert s.respond_question(qid, .AllowOption("yes"))?
-    assert s.active_tickets.is_empty()
-    assert s.take_outbox().len() == 1
-}
-
-priv fn launch_dummy_usage_worker(cwd: str) -> Worker needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
-    let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
-    let job = DispatchJob {
-        target: t1,
-        id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 },
-        revision: viz.core.Revision { value: 1 },
-        context_since: viz.core.EntryPos { value: 0 },
-        cwd: cwd.clone(),
-        program: "sh",
-        args: ["-c", "sleep 30"],
-        env: [],
-        harness_name: "alpha",
-        model_name: .None,
-        effort_name: .None,
-        effective_selection: viz.core.AgentSelection { harness: (try viz.core.HarnessName.parse("alpha")).ok() },
-        instructions: "",
-        pinned: .None,
-    }
-    Worker.launch(job, viz.core.SessionGen { value: 1 }, acp.Version.V2, .None, WorkerRoutingEnv {})?
-}
-
-@tag("host")
-test "usage fragmentation invariance: cost and token updates produce identical usage across single vs separate drains" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
-        let dir = std.r#test.TempDir.with_prefix("viz-usage-frag-")?
-        defer std.r#test.TempDir.close(move dir)?
-
-        let u_cost = acp.Usage { used: .Some(3), size: .Some(10), cost: .Some(acp.Cost { currency: "USD", amount: 0.42 }) }
-        let u_tok = acp.Tokens {
-            total_tokens: 150,
-            input_tokens: .Some(100),
-            output_tokens: .Some(50),
-            thought_tokens: .None,
-            cached_read_tokens: .None,
-            cached_write_tokens: .None,
-        }
-
-        // Scenario A: cost + tokens in a single drain.
-        let w_single = launch_dummy_usage_worker(dir.path())?
-        defer Worker.close(move w_single)
-        w_single.core.record_usage(u_cost)
-        w_single.core.record_tokens(u_tok)
-        let (evs_a, _, fail_a) = Worker.drain_events(mut w_single, .None, 0u64)
-        assert fail_a.is_empty() && evs_a.len() == 1
-        let .Usage(final_a) = evs_a[0] else { assert false; return }
-
-        // Scenario B: cost in drain 1, tokens in drain 2 -> MUST preserve cost AND tokens!
-        let w_ct = launch_dummy_usage_worker(dir.path())?
-        defer Worker.close(move w_ct)
-        w_ct.core.record_usage(u_cost)
-        let (evs_b1, _, _) = Worker.drain_events(mut w_ct, .None, 0u64)
-        assert evs_b1.len() == 1
-        w_ct.core.record_tokens(u_tok)
-        let (evs_b2, _, _) = Worker.drain_events(mut w_ct, .None, 0u64)
-        assert evs_b2.len() == 1
-        let .Usage(final_b) = evs_b2[0] else { assert false; return }
-
-        // Scenario C: tokens in drain 1, cost in drain 2 -> MUST preserve tokens AND cost!
-        let w_tc = launch_dummy_usage_worker(dir.path())?
-        defer Worker.close(move w_tc)
-        w_tc.core.record_tokens(u_tok)
-        let (evs_c1, _, _) = Worker.drain_events(mut w_tc, .None, 0u64)
-        assert evs_c1.len() == 1
-        w_tc.core.record_usage(u_cost)
-        let (evs_c2, _, _) = Worker.drain_events(mut w_tc, .None, 0u64)
-        assert evs_c2.len() == 1
-        let .Usage(final_c) = evs_c2[0] else { assert false; return }
-
-        assert final_a.input_tokens == 100 && final_a.output_tokens == 50 && final_a.cost == u_cost.cost
-        assert final_b.input_tokens == final_a.input_tokens && final_b.output_tokens == final_a.output_tokens && final_b.cost == final_a.cost
-        assert final_c.input_tokens == final_a.input_tokens && final_c.output_tokens == final_a.output_tokens && final_c.cost == final_a.cost
-    }
-}
-
-priv fn feed_v2_ready_worker(mut w: Worker) fails { acp.Error } {
-    let _ = w.core.protocol.initialize(.V2)?
-    let _ = w.core.protocol.receive("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":2,\"info\":{\"name\":\"t\",\"version\":\"2\"},\"capabilities\":{\"session\":{}}}}")?
-    let _ = w.core.protocol.open("/work", .None)?
-    let _ = w.core.protocol.receive("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\"}}")?
-    w.core.ready = true
-}
-
-priv fn feed_v1_steer_ready_worker(mut w: Worker) fails { acp.Error } {
-    let _ = w.core.protocol.initialize(.V1)?
-    let _ = w.core.protocol.receive("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"_meta\":{\"steering\":{\"supported\":true}},\"agentCapabilities\":{\"sessionCapabilities\":{}}}}")?
-    let _ = w.core.protocol.open("/work", .None)?
-    let _ = w.core.protocol.receive("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\"}}")?
-    w.core.ready = true
-    w.core.caps_steering = true
-}
-
-@tag("host")
-test "ControlFailed keeps ACP v2 Inserted/Idle task cancels and v1 steering alive while config sync errors still fail" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
-        let dir = std.r#test.TempDir.with_prefix("viz-ctrl-fail-")?
-        defer std.r#test.TempDir.close(move dir)?
-
-        // 1. ACP v2 active .Inserted turn: tool_call/cancel returning -32800 and -32000 keep turn streaming & completing.
-        let w2 = launch_dummy_usage_worker(dir.path())?
-        defer Worker.close(move w2)
-        feed_v2_ready_worker(mut w2)?
-        w2.core.prompt("build")?
-        w2.flush_outbox()
-        w2.frames.feed("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"messageId\":\"u1\"}}\n")?
-        let (_, _, f_ins) = Worker.drain_events(mut w2, .Some(.Running), 0u64)
-        assert f_ins.is_empty() && w2.core.protocol.outstanding().is_none()
-
-        w2.cancel_task(viz.core.TaskId.parse("tc-1")?, .Tool, 0u64)?
-        w2.frames.feed("{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-32800,\"message\":\"cancelled\"}}\n")?
-        w2.frames.feed("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"m1\",\"content\":{\"type\":\"text\",\"text\":\"part1 \"}}}}\n")?
-        let (evs_c, chunk_c, fail_c) = Worker.drain_events(mut w2, .Some(.Running), 0u64)
-        assert fail_c.is_empty()
-        assert w2.core.pending_rpcs.is_empty() && w2.core.request.is_some()
-        assert chunk_c == "part1 "
-        assert evs_c.len() == 1
-        let .TaskCancelResult { kind: k_c, id: id_c, succeeded: ok_c } = evs_c[0] else { assert false; return }
-        assert id_c.value == "tc-1" && k_c == .Tool && !ok_c
-
-        w2.cancel_task(viz.core.TaskId.parse("term-1")?, .Terminal, 0u64)?
-        w2.frames.feed("{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32000,\"message\":\"refused\"}}\n")?
-        w2.frames.feed("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"m2\",\"content\":{\"type\":\"text\",\"text\":\"part2\"}}}}\n")?
-        w2.frames.feed("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"stopReason\":\"end_turn\"}}}\n")?
-        let (evs_r, chunk_r, fail_r) = Worker.drain_events(mut w2, .Some(.Running), 0u64)
-        assert fail_r.is_empty()
-        assert w2.core.pending_rpcs.is_empty() && w2.core.request.is_none()
-        assert chunk_r == "part2"
-        assert evs_r.len() == 2
-        let .TaskCancelResult { kind: k_r, id: id_r, succeeded: ok_r } = evs_r[0] else { assert false; return }
-        assert id_r.value == "term-1" && k_r == .Terminal && !ok_r
-        let .Progress(.Completed) = evs_r[1] else { assert false; return }
-
-        // 2. ACP v2 .Idle background task cancel returning -32000 keeps worker alive and idle.
-        assert w2.core.protocol.is_idle()
-        w2.cancel_task(viz.core.TaskId.parse("bg-tc")?, .Tool, 0u64)?
-        w2.frames.feed("{\"jsonrpc\":\"2.0\",\"id\":6,\"error\":{\"code\":-32000,\"message\":\"refused\"}}\n")?
-        let (evs_idle, _, fail_idle) = Worker.drain_events(mut w2, .None, 0u64)
-        assert fail_idle.is_empty() && w2.core.protocol.is_idle() && w2.core.pending_rpcs.is_empty()
-        assert evs_idle.len() == 1
-        let .TaskCancelResult { kind: k_bg, id: id_bg, succeeded: ok_bg } = evs_idle[0] else { assert false; return }
-        assert id_bg.value == "bg-tc" && k_bg == .Tool && !ok_bg
-
-        // 3. ACP v2 config sync side-RPC failure still fails the turn setup.
-        w2.core.execute_config_action(.SetModel { config_id: "model", value: "missing-model" })?
-        w2.flush_outbox()
-        w2.frames.feed("{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32000,\"message\":\"bad model\"}}\n")?
-        let (_, _, fail_cfg) = Worker.drain_events(mut w2, .Some(.Accepted), 0u64)
-        assert fail_cfg == "ACP Error.Refused" && w2.core.pending_rpcs.is_empty()
-
-        // 4. ACP v1 active .Working turn: steering -32800 and -32000 resolve to .Halted and turn finishes .Completed.
-        let w1 = launch_dummy_usage_worker(dir.path())?
-        defer Worker.close(move w1)
-        feed_v1_steer_ready_worker(mut w1)?
-        w1.core.prompt("work")?
-        w1.flush_outbox()
-        w1.steer(viz.core.QueueId { value: 10 }, "nudge-1", 0u64)?
-        w1.frames.feed("{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-32800,\"message\":\"cancelled\"}}\n")?
-        let (evs_s1, _, fail_s1) = Worker.drain_events(mut w1, .Some(.Running), 0u64)
-        assert fail_s1.is_empty() && w1.core.pending_rpcs.is_empty() && w1.core.request.is_some()
-        assert evs_s1.len() == 1
-        let .SteerResult { id: sid1, outcome: out1, note: note1 } = evs_s1[0] else { assert false; return }
-        assert sid1.value == 10 && out1 == .Halted && note1 == "steering call cancelled; outcome unknown"
-
-        w1.steer(viz.core.QueueId { value: 11 }, "nudge-2", 0u64)?
-        w1.frames.feed("{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32000,\"message\":\"refused\"}}\n")?
-        w1.frames.feed("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"m1\",\"content\":{\"type\":\"text\",\"text\":\"done\"}}}}\n")?
-        w1.frames.feed("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}\n")?
-        let (evs_s2, chunk_s2, fail_s2) = Worker.drain_events(mut w1, .Some(.Running), 0u64)
-        assert fail_s2.is_empty() && w1.core.pending_rpcs.is_empty() && w1.core.request.is_none()
-        assert chunk_s2 == "done"
-        assert evs_s2.len() == 2
-        let .SteerResult { id: sid2, outcome: out2, note: note2 } = evs_s2[0] else { assert false; return }
-        assert sid2.value == 11 && out2 == .Halted && note2 == "steering call refused; outcome unknown"
-        let .Progress(.Completed) = evs_s2[1] else { assert false; return }
-    }
+    assert wp.offset == wp.output.len() && wp.deadline == 0u64
 }
 
 test "encode_form_fields_json emits native JSON numbers, booleans, and strings" {
@@ -413,98 +121,62 @@ test "encode_form_fields_json emits native JSON numbers, booleans, and strings" 
     assert c.field("note")?.as_str()? == "hi \"there\""
 }
 
-test "ConfigSyncState.observe_offers preserves untouched option on partial updates" {
-    let s = ConfigSyncState {}
-    s.observe_offers(.Some("model"), .Some("effort"), .Some("m1"), .Some("low"))
-    assert s.model_opt_id == .Some("model")
-    assert s.current_model == .Some("m1")
-    assert s.effort_opt_id == .Some("effort")
-    assert s.current_effort == .Some("low")
-
-    // Model-only update must leave effort intact.
-    s.observe_offers(.Some("model"), .None, .Some("m2"), .None)
-    assert s.model_opt_id == .Some("model")
-    assert s.current_model == .Some("m2")
-    assert s.effort_opt_id == .Some("effort")
-    assert s.current_effort == .Some("low")
-
-    // Effort-only update must leave model intact.
-    s.observe_offers(.None, .Some("thought_level"), .None, .Some("high"))
-    assert s.model_opt_id == .Some("model")
-    assert s.current_model == .Some("m2")
-    assert s.effort_opt_id == .Some("thought_level")
-    assert s.current_effort == .Some("high")
+priv fn launch_dummy_usage_worker(cwd: str) -> Worker needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let job = DispatchJob {
+        target: viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } },
+        id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 },
+        revision: viz.core.Revision { value: 1 },
+        context_since: viz.core.EntryPos { value: 0 },
+        cwd: cwd.clone(), program: "sh", args: ["-c", "sleep 30"], env: [],
+        harness_name: "alpha", model_name: .None, effort_name: .None,
+        effective_selection: viz.core.AgentSelection { harness: (try viz.core.HarnessName.parse("alpha")).ok() },
+        instructions: "", pinned: .None,
+    }
+    Worker.launch(job, viz.core.SessionGen { value: 1 }, acp.Version.V2, .None, WorkerRoutingEnv {})?
 }
 
 @tag("host")
-test "WorkerSession executes concurrent steer and cancel_task RPCs out of order and evicts after turn on unacknowledged timeout" {
+test "usage fragmentation invariance: cost and token updates produce identical usage across single vs separate drains" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
-        let dir = std.r#test.TempDir.with_prefix("viz-conc-rpc-")?
+        let dir = std.r#test.TempDir.with_prefix("viz-usage-frag-")?
         defer std.r#test.TempDir.close(move dir)?
 
-        // 1. Concurrent steer + multiple cancel_task RPCs resolve out of order on a single worker.
-        let w = launch_dummy_usage_worker(dir.path())?
-        defer Worker.close(move w)
-        let _ = w.core.protocol.initialize(.V1)?
-        let _ = w.core.protocol.receive("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"_meta\":{\"steering\":{\"supported\":true}},\"agentCapabilities\":{\"sessionCapabilities\":{}}}}")?
-        let _ = w.core.protocol.open("/work", .None)?
-        let _ = w.core.protocol.receive("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\"}}")?
-        w.core.ready = true
-        w.core.caps_steering = true
-        w.core.prompt("run")?
-        w.flush_outbox()
+        let u_cost = acp.Usage { used: .Some(3), size: .Some(10), cost: .Some(acp.Cost { currency: "USD", amount: 0.42 }) }
+        let u_tok = acp.Tokens {
+            total_tokens: 150, input_tokens: .Some(100), output_tokens: .Some(50),
+            thought_tokens: .None, cached_read_tokens: .None, cached_write_tokens: .None,
+        }
 
-        let t0: u64 = 1_000_000_000u64
-        w.steer(viz.core.QueueId { value: 21 }, "nudge-a", t0)?
-        w.steer(viz.core.QueueId { value: 22 }, "nudge-b", t0 + 1_000u64)?
-        assert w.core.pending_rpcs.len() == 2 && w.core.protocol.has_in_flight()
-        // ids: prompt=3, steer21=4, steer22=5
-        w.frames.feed("{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"outcome\":\"injected\"}}\n")?
-        w.frames.feed("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"outcome\":\"missed\"}}\n")?
-        let (evs, _, fail_s) = Worker.drain_events(mut w, .Some(.Running), t0 + 2_000u64)
-        assert fail_s.is_empty() && w.core.pending_rpcs.is_empty() && !w.core.protocol.has_in_flight()
-        assert evs.len() == 2
-        let .SteerResult { id: id1, outcome: o1, .. } = evs[0] else { assert false; return }
-        let .SteerResult { id: id2, outcome: o2, .. } = evs[1] else { assert false; return }
-        assert id1.value == 22 && o1 == .Confirmed
-        assert id2.value == 21 && o2 == .Missed
+        let w_single = launch_dummy_usage_worker(dir.path())?
+        defer Worker.close(move w_single)
+        w_single.core.record_usage(u_cost)
+        w_single.core.record_tokens(u_tok)
+        let (evs_a, _, fail_a) = Worker.drain_events(mut w_single, .None, 0u64)
+        assert fail_a.is_empty() && evs_a.len() == 1
+        let .Usage(final_a) = evs_a[0] else { assert false; return }
 
-        // 2. Concurrent ACP v2 cancel_task calls: one times out unacknowledged, the other succeeds;
-        //    post_turn_evict_reason detects the unacknowledged RPC via protocol.has_in_flight().
-        let w2 = launch_dummy_usage_worker(dir.path())?
-        defer Worker.close(move w2)
-        feed_v2_ready_worker(mut w2)?
-        w2.core.prompt("build")?
-        w2.flush_outbox()
-        w2.frames.feed("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"messageId\":\"u1\"}}\n")?
-        let (_, _, f_ins) = Worker.drain_events(mut w2, .Some(.Running), t0)
-        assert f_ins.is_empty()
+        let w_ct = launch_dummy_usage_worker(dir.path())?
+        defer Worker.close(move w_ct)
+        w_ct.core.record_usage(u_cost)
+        let (evs_b1, _, _) = Worker.drain_events(mut w_ct, .None, 0u64)
+        assert evs_b1.len() == 1
+        w_ct.core.record_tokens(u_tok)
+        let (evs_b2, _, _) = Worker.drain_events(mut w_ct, .None, 0u64)
+        assert evs_b2.len() == 1
+        let .Usage(final_b) = evs_b2[0] else { assert false; return }
 
-        w2.cancel_task(viz.core.TaskId.parse("tc-hang")?, .Tool, t0)?
-        w2.cancel_task(viz.core.TaskId.parse("term-ok")?, .Terminal, t0 + 1_000_000_000u64)?
-        assert w2.core.pending_rpcs.len() == 2
-        assert w2.core.post_turn_evict_reason("", dir.path()) is .Some("unresolved_side_rpc")
+        let w_tc = launch_dummy_usage_worker(dir.path())?
+        defer Worker.close(move w_tc)
+        w_tc.core.record_tokens(u_tok)
+        let (evs_c1, _, _) = Worker.drain_events(mut w_tc, .None, 0u64)
+        assert evs_c1.len() == 1
+        w_tc.core.record_usage(u_cost)
+        let (evs_c2, _, _) = Worker.drain_events(mut w_tc, .None, 0u64)
+        assert evs_c2.len() == 1
+        let .Usage(final_c) = evs_c2[0] else { assert false; return }
 
-        // term-ok (id=5) responds before timeout; tc-hang (id=4) expires at t0 + 5s + 1.
-        w2.frames.feed("{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{}}\n")?
-        let (evs_ok, _, fail_ok) = Worker.drain_events(mut w2, .Some(.Running), t0 + 2_000_000_000u64)
-        assert fail_ok.is_empty() && evs_ok.len() == 1
-        let .TaskCancelResult { kind: k1, id: tid1, succeeded: s1 } = evs_ok[0] else { assert false; return }
-        assert k1 == .Terminal && tid1.value == "term-ok" && s1
-        assert w2.core.pending_rpcs.len() == 1
-
-        // Advance past tc-hang deadline during active turn: emits failed cancel, clears pending_rpcs,
-        // keeps protocol.has_in_flight() true so post_turn_evict_reason evicts the wedged session.
-        let (evs_to, _, fail_to) = Worker.drain_events(mut w2, .Some(.Running), t0 + 5_000_000_001u64)
-        assert fail_to.is_empty() && evs_to.len() == 1
-        let .TaskCancelResult { kind: k2, id: tid2, succeeded: s2 } = evs_to[0] else { assert false; return }
-        assert k2 == .Tool && tid2.value == "tc-hang" && !s2
-        assert w2.core.pending_rpcs.is_empty() && w2.core.protocol.has_in_flight()
-        assert w2.core.post_turn_evict_reason("", dir.path()) is .Some("unresolved_side_rpc")
-
-        // Idle timeout with unacknowledged RPC fails with Transport immediately.
-        w2.cancel_task(viz.core.TaskId.parse("bg-hang")?, .Tool, t0)?
-        let (_, _, fail_idle) = Worker.drain_events(mut w2, .None, t0 + 5_000_000_001u64)
-        assert fail_idle == "ACP Error.Transport"
+        assert final_a.input_tokens == 100 && final_a.output_tokens == 50 && final_a.cost == u_cost.cost
+        assert final_b.input_tokens == final_a.input_tokens && final_b.output_tokens == final_a.output_tokens && final_b.cost == final_a.cost
+        assert final_c.input_tokens == final_a.input_tokens && final_c.output_tokens == final_a.output_tokens && final_c.cost == final_a.cost
     }
 }

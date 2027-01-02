@@ -5,43 +5,8 @@ priv fn make_test_png(tag: u8) -> Vec<u8> {
     [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8, tag]
 }
 
-test "retrieve-a-saved-image" {
-    provide { std.sys.MemFs } {
-        let png_bytes = make_test_png(1u8)
-        let old_png_bytes = make_test_png(2u8)
-        let fresh_unreferenced_bytes = make_test_png(3u8)
-
-        let store = BlobStore.new("/state/blobs")
-
-        // 1. Save a real PNG to the blob store and retrieve exact bytes.
-        let saved = store.put_bytes(png_bytes, "diagram.png", .None)?
-        assert saved.filename == "diagram.png"
-        assert saved.mime == "image/png"
-        assert saved.size_bytes == png_bytes.len()
-        assert saved.digest == viz.core.BlobDigest.from_bytes(png_bytes)
-
-        let fetched = store.get_bytes(saved.digest)?
-        assert fetched == png_bytes
-
-        // 2. Deduplicate identical content idempotently.
-        let dup = store.put_bytes(png_bytes, "copy.png", .None)?
-        assert dup.digest == saved.digest
-
-        // 3. Independent blobs coexist cleanly.
-        let other = store.put_bytes(old_png_bytes, "old.png", .None)?
-        let fresh = store.put_bytes(fresh_unreferenced_bytes, "fresh.png", .None)?
-        assert store.get_bytes(other.digest)? == old_png_bytes
-        assert store.get_bytes(fresh.digest)? == fresh_unreferenced_bytes
-
-        // 5. Corrupt a stored blob on disk and verify get_bytes detects .DigestMismatch.
-        let saved_path = store.blob_path(saved.digest)
-        std.sys.Fs.write(saved_path, [0u8, 1u8, 2u8, 3u8])?
-        assert (try store.get_bytes(saved.digest)) == .Err(.DigestMismatch)
-    }
-}
-
 @tag("host")
-test "blob store persists across real TempDir restart and enforces validation" {
+test "blob store persists across real TempDir restart, detects DigestMismatch, and enforces validation" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let dir = std.r#test.TempDir.with_prefix("viz-blobs-")?
         defer std.r#test.TempDir.close(move dir)?
@@ -56,10 +21,12 @@ test "blob store persists across real TempDir restart and enforces validation" {
         let store2 = BlobStore.new(blob_root)
         assert store2.get_bytes(saved.digest)? == png_bytes
 
-        // Verify sharded path layout <root>/<digest[0..2]>/<digest>.
+        // Verify sharded path layout <root>/<digest[0..2]>/<digest> and DigestMismatch detection.
         let expected_path = std.path.join(std.path.join(blob_root, saved.digest.shard()), saved.digest.value)
         assert store2.blob_path(saved.digest) == expected_path
         assert std.sys.Fs.exists(expected_path)?
+        std.sys.Fs.write(expected_path, [0u8, 1u8, 2u8, 3u8])?
+        assert (try store2.get_bytes(saved.digest)) == .Err(.DigestMismatch)
 
         // Verify empty input and invalid digest rejections.
         let empty: Vec<u8> = []

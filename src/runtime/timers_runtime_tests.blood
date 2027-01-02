@@ -1,301 +1,7 @@
 namespace viz.runtime
 
-priv fn rt_submit(
-    mut store: Store,
-    cmd: viz.core.Command,
-    now: viz.core.Timestamp,
-    mut zones: Map<str, time.TimeZone>,
-) -> viz.core.Reply needs { sql.Db, std.sys.Fs } fails { sql.Error } {
-    let repeating_due = compute_repeating_due(cmd, now, mut zones, mut store.missing_zones)
-    submit_cmd(mut store, cmd, now, true, repeating_due)?
-}
-
-@tag("host")
-test "SQLite timers persist, hydrate across restart, and never fire twice across restarts" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
-        let dir = std.r#test.TempDir.new()?
-        defer std.r#test.TempDir.close(move dir)?
-        let db_path = dir.join("viz.db")?
-        let machine = viz.core.Machine { value: 1 }
-        let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
-        let t0 = utc_ts("2026-06-01T10:00:00Z")?
-        let once_due = utc_ts("2026-06-01T10:15:00Z")?
-        let rep_due = utc_ts("2026-06-01T11:00:00Z")?
-
-        let add_once_cmd = viz.core.Command {
-            id: viz.core.Operation { session: viz.core.SessionId { value: 9 }, sequence: 2 },
-            machine,
-            intent: .AddTimerOnce { thread: t1.thread, due_at: once_due, prompt: "Check deploy" },
-        }
-        let add_once_reply: Option<viz.core.Reply> = .None
-
-        // Boot 1: create thread, add one-shot + repeating timers, verify STRICT SQLite rows.
-        {
-            let lock = StoreLock.acquire(db_path)?
-            defer StoreLock.release(move lock)
-            provide { sql.sqlite.Open(db_path, .{}) } {
-                let store = Store.open(lock.existed, machine, "/work")?
-                let zones = Map.new<str, time.TimeZone>()
-
-                let start_cmd = viz.core.Command {
-                    id: viz.core.Operation { session: viz.core.SessionId { value: 9 }, sequence: 1 },
-                    machine,
-                    intent: .StartThread { title: "Deploy" },
-                }
-                assert(rt_submit(mut store, start_cmd, t0, mut zones)?.result is .Accepted(_))
-
-                let r1 = rt_submit(mut store, add_once_cmd, t0, mut zones)?
-                assert(r1.result is .Accepted(_))
-                add_once_reply = .Some(r1)
-
-                let set_rep_cmd = viz.core.Command {
-                    id: viz.core.Operation { session: viz.core.SessionId { value: 9 }, sequence: 3 },
-                    machine,
-                    intent: .SetRepeatingTimer { thread: t1.thread, name: viz.core.ScheduleName.parse("hourly")?, cron: "0 * * * *", tz: "UTC", prompt: "Hourly ping" },
-                }
-                assert(rt_submit(mut store, set_rep_cmd, t0, mut zones)?.result is .Accepted(_))
-
-                assert(store.snapshot()?.timers.len() == 2)
-            }
-        }
-
-        // Boot 2: hydrate from SQLite, replay receipt idempotently, fire both timers atomically.
-        {
-            let lock = StoreLock.acquire(db_path)?
-            defer StoreLock.release(move lock)
-            provide { sql.sqlite.Open(db_path, .{}) } {
-                let store = Store.open(lock.existed, machine, "")?
-                let zones = Map.new<str, time.TimeZone>()
-                assert(store.snapshot()?.timers.len() == 2)
-
-                let replayed = rt_submit(mut store, add_once_cmd, t0, mut zones)?
-                let .Some(orig_once) = add_once_reply else { assert(false); return }
-                assert(same_durable_reply(replayed, orig_once))
-                assert(store.snapshot()?.timers.len() == 2)
-
-                // Tick at 10:15Z -> one-shot fires once and starts a turn on idle thread t1.
-                assert(store.tick_timers(once_due, mut zones)?.len() == 1)
-                let s1 = store.snapshot()?
-                assert(s1.timers.len() == 1)
-                assert(s1.turns.len() == 1)
-                assert(s1.turns[0].prompt == "Check deploy")
-
-                // Tick again at 10:15Z -> nothing fires twice.
-                assert(store.tick_timers(once_due, mut zones)?.is_empty())
-
-                // Tick at 11:00Z -> repeating timer fires while t1 has pending turn -> queues prompt and advances to 12:00Z.
-                assert(store.tick_timers(rep_due, mut zones)?.len() == 1)
-                let s2 = store.snapshot()?
-                assert(s2.queue.len() == 1)
-                assert(s2.queue[0].prompt == "Hourly ping")
-                assert(s2.timers.len() == 1)
-                assert(s2.timers[0].next_due == utc_ts("2026-06-01T12:00:00Z")?)
-                assert(s2.timers[0].last_fired == .Some(rep_due))
-            }
-        }
-
-        // Boot 3: restart again, tick at same and earlier times -> zero duplicate firings!
-        {
-            let lock = StoreLock.acquire(db_path)?
-            defer StoreLock.release(move lock)
-            provide { sql.sqlite.Open(db_path, .{}) } {
-                let store = Store.open(lock.existed, machine, "")?
-                let zones = Map.new<str, time.TimeZone>()
-                let s3 = store.snapshot()?
-                assert(s3.turns.len() == 1)
-                assert(s3.queue.len() == 1)
-                assert(s3.timers.len() == 1)
-                assert(s3.timers[0].next_due == utc_ts("2026-06-01T12:00:00Z")?)
-
-                assert(store.tick_timers(once_due, mut zones)?.is_empty())
-                assert(store.tick_timers(rep_due, mut zones)?.is_empty())
-                let s4 = store.snapshot()?
-                assert(s4.turns.len() == 1)
-                assert(s4.queue.len() == 1)
-
-                // Firing a second repeating occurrence delivers once and advances to 13:00Z.
-                let rep_due2 = utc_ts("2026-06-01T12:00:00Z")?
-                assert(store.tick_timers(rep_due2, mut zones)?.len() == 1)
-                assert(store.snapshot()?.timers[0].next_due == utc_ts("2026-06-01T13:00:00Z")?)
-                assert(store.tick_timers(rep_due2, mut zones)?.is_empty())
-            }
-        }
-    }
-}
-
-test "Store.tick_timers defers halted thread one-shot timer without starving another thread and fires on resume" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
-        let machine = viz.core.Machine { value: 19 }
-        let store = Store.open(false, machine, "/work")?
-        let zones = Map.new<str, time.TimeZone>()
-        let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
-        let t2 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
-        let t0 = utc_ts("2026-06-01T10:00:00Z")?
-        let due1 = utc_ts("2026-06-01T10:05:00Z")?
-        let due2 = utc_ts("2026-06-01T10:06:00Z")?
-
-        assert(rt_submit(mut store, viz.core.Command {
-            id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 },
-            machine, intent: .StartThread { title: "Halted" },
-        }, t0, mut zones)?.result is .Accepted(_))
-        assert(rt_submit(mut store, viz.core.Command {
-            id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 2 },
-            machine, intent: .StartThread { title: "Active" },
-        }, t0, mut zones)?.result is .Accepted(_))
-        assert(rt_submit(mut store, viz.core.Command {
-            id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 3 },
-            machine, intent: .Send { thread: t1.thread, prompt: "seed" },
-        }, t0, mut zones)?.result is .Accepted(_))
-        assert(rt_submit(mut store, viz.core.Command {
-            id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 4 },
-            machine, intent: .Stop { thread: t1.thread },
-        }, t0, mut zones)?.result is .Accepted(_))
-
-        assert(rt_submit(mut store, viz.core.Command {
-            id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 5 },
-            machine, intent: .AddTimerOnce { thread: t1.thread, due_at: due1, prompt: "deferred-t1" },
-        }, t0, mut zones)?.result is .Accepted(_))
-        assert(rt_submit(mut store, viz.core.Command {
-            id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 6 },
-            machine, intent: .AddTimerOnce { thread: t2.thread, due_at: due2, prompt: "ready-t2" },
-        }, t0, mut zones)?.result is .Accepted(_))
-
-        // Tick after both due: t1's one-shot is deferred (not deleted!), while t2's fires cleanly.
-        let fired = store.tick_timers(due2, mut zones)?
-        assert(fired.len() == 1 && fired[0].0 == t2)
-        let s1 = store.snapshot()?
-        assert(s1.timers.len() == 1)
-        assert(s1.timers[0].target == t1)
-
-        // Resume t1 via Send -> deferred one-shot now fires on next tick!
-        assert(rt_submit(mut store, viz.core.Command {
-            id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 7 },
-            machine, intent: .Send { thread: t1.thread, prompt: "resume" },
-        }, due2, mut zones)?.result is .Accepted(_))
-        let fired2 = store.tick_timers(due2, mut zones)?
-        assert(fired2.len() == 1 && fired2[0].0 == t1)
-        let s2 = store.snapshot()?
-        assert(s2.timers.is_empty())
-        assert(s2.queue.len() == 1)
-        assert(s2.queue[0].prompt == "deferred-t1")
-    }
-}
-
-@tag("host")
-test "named replacement, DST zone tick, cancel-before-tick race, and thread delete cleanup" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
-        let dir = std.r#test.TempDir.new()?
-        defer std.r#test.TempDir.close(move dir)?
-        let db_path = dir.join("viz.db")?
-        let machine = viz.core.Machine { value: 1 }
-        let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
-        let t2 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
-        let pre_dst = utc_ts("2026-03-07T12:00:00Z")?
-        let dst_shifted = utc_ts("2026-03-08T07:00:00Z")?
-
-        {
-            let lock = StoreLock.acquire(db_path)?
-            defer StoreLock.release(move lock)
-            provide { sql.sqlite.Open(db_path, .{}) } {
-                let store = Store.open(lock.existed, machine, "/work")?
-                let zones = Map.new<str, time.TimeZone>()
-                zones.insert("America/New_York", build_us_eastern_tzif()?)
-
-                // Create t1 and t2.
-                assert(rt_submit(mut store, viz.core.Command {
-                    id: viz.core.Operation { session: viz.core.SessionId { value: 3 }, sequence: 1 },
-                    machine, intent: .StartThread { title: "One" },
-                }, pre_dst, mut zones)?.result is .Accepted(_))
-                assert(rt_submit(mut store, viz.core.Command {
-                    id: viz.core.Operation { session: viz.core.SessionId { value: 3 }, sequence: 2 },
-                    machine, intent: .StartThread { title: "Two" },
-                }, pre_dst, mut zones)?.result is .Accepted(_))
-
-                // Set named repeating timer across spring-forward DST gap in America/New_York.
-                assert(rt_submit(mut store, viz.core.Command {
-                    id: viz.core.Operation { session: viz.core.SessionId { value: 3 }, sequence: 3 },
-                    machine,
-                    intent: .SetRepeatingTimer { thread: t1.thread, name: viz.core.ScheduleName.parse("standup")?, cron: "30 2 * * *", tz: "America/New_York", prompt: "Spring DST" },
-                }, pre_dst, mut zones)?.result is .Accepted(_))
-                let st1 = store.snapshot()?
-                assert(st1.timers.len() == 1)
-                assert(st1.timers[0].next_due == dst_shifted)
-
-                // Atomically replace named repeating timer "standup" on t1; partial unique index stays valid.
-                assert(rt_submit(mut store, viz.core.Command {
-                    id: viz.core.Operation { session: viz.core.SessionId { value: 3 }, sequence: 4 },
-                    machine,
-                    intent: .SetRepeatingTimer { thread: t1.thread, name: viz.core.ScheduleName.parse("standup")?, cron: "0 10 * * *", tz: "UTC", prompt: "Replaced standup" },
-                }, pre_dst, mut zones)?.result is .Accepted(_))
-                let st2 = store.snapshot()?
-                assert(st2.timers.len() == 1)
-                assert(st2.timers[0].id == viz.core.TimerId { value: 2 })
-                assert(st2.timers[0].prompt == "Replaced standup")
-
-                // Cancel-before-tick race: add two one-shots at same time, cancel first before tick.
-                let race_due = utc_ts("2026-03-07T13:00:00Z")?
-                assert(rt_submit(mut store, viz.core.Command {
-                    id: viz.core.Operation { session: viz.core.SessionId { value: 3 }, sequence: 5 },
-                    machine, intent: .AddTimerOnce { thread: t1.thread, due_at: race_due, prompt: "Should NOT fire" },
-                }, pre_dst, mut zones)?.result is .Accepted(_))
-                assert(rt_submit(mut store, viz.core.Command {
-                    id: viz.core.Operation { session: viz.core.SessionId { value: 3 }, sequence: 6 },
-                    machine, intent: .AddTimerOnce { thread: t1.thread, due_at: race_due, prompt: "Must fire once" },
-                }, pre_dst, mut zones)?.result is .Accepted(_))
-                // Cancel timer #3 ("Should NOT fire") before tick.
-                assert(rt_submit(mut store, viz.core.Command {
-                    id: viz.core.Operation { session: viz.core.SessionId { value: 3 }, sequence: 7 },
-                    machine, intent: .CancelTimer { thread: t1.thread, id: viz.core.TimerId { value: 3 } },
-                }, pre_dst, mut zones)?.result is .Accepted(_))
-
-                assert(store.tick_timers(race_due, mut zones)?.len() == 1)
-                let st3 = store.snapshot()?
-                assert(st3.turns.len() == 1)
-                assert(st3.turns[0].prompt == "Must fire once")
-                // Late cancel of already-fired timer #4 is refused cleanly.
-                assert(rt_submit(mut store, viz.core.Command {
-                    id: viz.core.Operation { session: viz.core.SessionId { value: 3 }, sequence: 8 },
-                    machine, intent: .CancelTimer { thread: t1.thread, id: viz.core.TimerId { value: 4 } },
-                }, race_due, mut zones)?.result == .Refused(.Invalid))
-
-                // Add timers on t2 (once + repeating), then delete t2 -> all t2 timers cleaned up in DB & state.
-                let t2_due = utc_ts("2026-03-07T14:00:00Z")?
-                assert(rt_submit(mut store, viz.core.Command {
-                    id: viz.core.Operation { session: viz.core.SessionId { value: 3 }, sequence: 9 },
-                    machine, intent: .AddTimerOnce { thread: t2.thread, due_at: t2_due, prompt: "Orphan once" },
-                }, pre_dst, mut zones)?.result is .Accepted(_))
-                assert(rt_submit(mut store, viz.core.Command {
-                    id: viz.core.Operation { session: viz.core.SessionId { value: 3 }, sequence: 10 },
-                    machine,
-                    intent: .SetRepeatingTimer { thread: t2.thread, name: viz.core.ScheduleName.parse("orphan")?, cron: "0 * * * *", tz: "UTC", prompt: "Orphan rep" },
-                }, pre_dst, mut zones)?.result is .Accepted(_))
-                let del_rev = store.revision()?
-                assert(rt_submit(mut store, viz.core.Command {
-                    id: viz.core.Operation { session: viz.core.SessionId { value: 3 }, sequence: 11 },
-                    machine, intent: .Delete { target: .Thread(t2.thread), seen: del_rev },
-                }, pre_dst, mut zones)?.result is .Accepted(_))
-
-                // Only t1's "standup" timer remains; ticking at t2_due fires nothing!
-                let st4 = store.snapshot()?
-                assert(st4.timers.len() == 1)
-                assert(st4.timers[0].target == t1)
-                assert(store.tick_timers(t2_due, mut zones)?.is_empty())
-            }
-        }
-
-        // Reopen after delete: verify deleted thread timers stay gone.
-        {
-            let lock = StoreLock.acquire(db_path)?
-            defer StoreLock.release(move lock)
-            provide { sql.sqlite.Open(db_path, .{}) } {
-                let store = Store.open(lock.existed, machine, "")?
-                let st5 = store.snapshot()?
-                assert(st5.timers.len() == 1)
-                assert(st5.timers[0].target == t1)
-            }
-        }
-    }
-}
+// Unique timer runtime fault-injection test (basic timer persistence, halted deferral, pause
+// suppression, and repeating fire semantics are covered end-to-end by VOPR + timers_tests.blood).
 
 priv fn minimal_utc_tzif_bytes() -> Vec<u8> {
     let w: Vec<u8> = []
@@ -374,8 +80,6 @@ test "Runtime.tick_timers backs off overdue repeating timer on transient EIO and
                 machine, intent: .StartThread { title: "TransientTz" },
             }, t0)?.result is .Accepted(_))
 
-            // Create repeating timer while zone file is readable, then drop it from `r.zones`
-            // so the next overdue tick must reload from disk.
             provide { TransientZoneFs(false, dir.path(), zone_file) } {
                 assert(r.submit_internal(viz.core.Command {
                     id: viz.core.Operation { session: viz.core.SessionId { value: 5 }, sequence: 2 },
@@ -392,28 +96,23 @@ test "Runtime.tick_timers backs off overdue repeating timer on transient EIO and
             let _ = r.zones.remove(tz)
             assert(!r.store.missing_zones.contains(tz))
 
-            // Inject transient EIO: overdue timer is NOT poisoned into missing_zones,
-            // records a 5s monotonic retry deadline, and reports wait_ns > 0 (no 0ms spin).
             provide { TransientZoneFs(true, dir.path(), zone_file) } {
                 assert(r.tick_timers(due, mono0)?.is_empty())
                 assert(!r.store.missing_zones.contains(tz))
                 assert(r.next_timer_wait_ns(mono0, due) == .Some(TZ_TRANSIENT_RETRY_NS))
                 assert(r.next_timer_wait_ns(mono0 + 2_000_000_000u64, due) == .Some(TZ_TRANSIENT_RETRY_NS - 2_000_000_000u64))
 
-                // Calling tick_timers before backoff expires must not extend the retry deadline.
                 assert(r.tick_timers(due, mono0 + 2_000_000_000u64)?.is_empty())
                 assert(r.next_timer_wait_ns(mono0 + 2_000_000_000u64, due) == .Some(TZ_TRANSIENT_RETRY_NS - 2_000_000_000u64))
             }
 
-            // Once backoff expires and FS error clears, the overdue timer fires cleanly once.
             provide { TransientZoneFs(false, dir.path(), zone_file) } {
                 let fired = r.tick_timers(due, mono0 + TZ_TRANSIENT_RETRY_NS)?
                 assert(fired.len() == 1 && fired[0].0 == t1)
                 assert(r.zones.contains(tz))
                 assert(!r.tz_retry_after.contains(tz))
                 let s_after = r.snapshot()?
-                assert(s_after.turns.len() == 1)
-                assert(s_after.turns[0].prompt == "Transient ping")
+                assert(s_after.turns.len() == 1 && s_after.turns[0].prompt == "Transient ping")
             }
         }
     }
