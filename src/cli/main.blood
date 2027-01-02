@@ -97,11 +97,11 @@ priv fn run_main() -> u8 needs { http.Tls, std.tasks.Tasks, std.sys.Env, std.sys
             let default_cfg = if config.is_some() { "" } else { resolve_path(.Config)? }
             run_server_validate(config, json, default_cfg)?
         }
-        .Client { machine: .None, action, caller, json } => {
+        .Client { machine: .None, action, json } => {
             let state = resolve_path(.State)?
-            run_action(action, std.path.join(state, "viz.sock"), json, .None, caller)?
+            run_action(action, std.path.join(state, "viz.sock"), json, .None)?
         }
-        .Client { machine: .Some(machine), action, caller, json } => run_on_machine(action, machine, json, resolve_path(.State)?, resolve_path(.Config)?, caller)?
+        .Client { machine: .Some(machine), action, json } => run_on_machine(action, machine, json, resolve_path(.State)?, resolve_path(.Config)?)?
         .Federated { command, json } => run_federated_command(command, json, resolve_path(.State)?, resolve_path(.Config)?)?
         .RunWorktree { repo, branch, run, json } => {
             let state = resolve_path(.State)?

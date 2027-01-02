@@ -4,6 +4,16 @@ priv fn cli_proc_assert_unavailable(cfg: ProcEnv, args: [str]) needs { std.sys.P
     let _ = proc_cli_expect(cfg, args, 2)?
 }
 
+priv fn cli_proc_gc_blobs(
+    sock: str,
+) -> viz.runtime.BlobCleanup needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { viz.runtime.ClientFailure } {
+    provide { http.TlsNone } {
+        let link = viz.runtime.HttpClient.open_unix(sock)
+        defer viz.runtime.HttpClient.close(move link)
+        link.gc_blobs(0u64)?
+    }
+}
+
 @tag("process")
 test "CLI help, completions, unavailable commands, and no state side effects" {
     provide { ProcHost } {
@@ -16,15 +26,15 @@ test "CLI help, completions, unavailable commands, and no state side effects" {
         assert(help.contains("Examples:"))
         assert(help.contains("Exit codes:"))
         for sub in [
-            "server", "run", "send", "stop", "show", "search", "list", "models", "usage",
-            "project", "thread", "queue", "questions", "answer", "tasks",
-            "captain", "watch", "wait", "message", "completions",
+            "server", "mcp", "run", "send", "stop", "show", "search", "list",
+            "wait", "project", "captain", "thread", "questions", "answer",
+            "models", "machines", "completions",
         ] {
             assert(help.contains(sub))
         }
 
         let srv_help = proc_cli(cfg, ["server", "--help"])?
-        assert(srv_help.contains("run") && srv_help.contains("logs") && srv_help.contains("validate"))
+        assert(srv_help.contains("run") && srv_help.contains("logs") && srv_help.contains("validate") && srv_help.contains("platforms"))
 
         // Offline server logs against an absent state directory succeeds cleanly with no side effects.
         assert(proc_cli(cfg, ["server", "logs", "--json"])? == "[]\n")
@@ -51,6 +61,17 @@ test "CLI help, completions, unavailable commands, and no state side effects" {
         cli_proc_assert_unavailable(cfg, ["git", "diff"])?
         cli_proc_assert_unavailable(cfg, ["worktree", "create", "/tmp/w", "--branch", "x"])?
         cli_proc_assert_unavailable(cfg, ["send", "1", "/stop", "--command"])?
+        // Wave P3 cut agent-only CLI subcommands (zero backwards compatibility):
+        cli_proc_assert_unavailable(cfg, ["discord", "read", "123"])?
+        cli_proc_assert_unavailable(cfg, ["queue", "list"])?
+        cli_proc_assert_unavailable(cfg, ["tasks", "1"])?
+        cli_proc_assert_unavailable(cfg, ["usage"])?
+        cli_proc_assert_unavailable(cfg, ["timer", "list"])?
+        cli_proc_assert_unavailable(cfg, ["watch", "1"])?
+        cli_proc_assert_unavailable(cfg, ["message", "1", "hi"])?
+        cli_proc_assert_unavailable(cfg, ["blob", "gc"])?
+        cli_proc_assert_unavailable(cfg, ["bot", "create", "Legacy"])?
+        cli_proc_assert_unavailable(cfg, ["server", "connectors"])?
 
         // [P1-14] Offline exit 2 validation before touching daemon or state dir.
         cli_proc_assert_unavailable(cfg, ["search", ""])?
@@ -78,18 +99,17 @@ test "CLI help, completions, unavailable commands, and no state side effects" {
             ["thread", "show"],
             ["run", "hi"],
             ["thread", "create"],
-            ["watch", "1"],
-            ["message", "1", "hi"],
+            ["mcp"],
         ]
         for caller_cmd in caller_cmds {
             let out = proc_cli_raw(cfg, caller_cmd.view_of(), "", bad_env.view_of())?
             assert(!out.timed_out && out.status == .Code { code: 2 })
             assert(out.stdout.is_empty() && out.stderr.contains("invalid VIZ_THREAD"))
         }
-        // Explicit --profile bypasses invalid VIZ_THREAD (fails exit 4 on absent server, never exit 2 invalid VIZ_THREAD).
-        let disc_out = proc_cli_raw(cfg, ["discord", "send", "--profile", "ops", "123456", "hi"], "", bad_env.view_of())?
-        assert(!disc_out.timed_out && disc_out.status == .Code { code: 4 })
-        assert(!disc_out.stderr.contains("invalid VIZ_THREAD"))
+        // Explicit target bypasses invalid VIZ_THREAD (fails exit 4 on absent server, never exit 2 invalid VIZ_THREAD).
+        let show_explicit = proc_cli_raw(cfg, ["show", "1"], "", bad_env.view_of())?
+        assert(!show_explicit.timed_out && show_explicit.status == .Code { code: 4 })
+        assert(!show_explicit.stderr.contains("invalid VIZ_THREAD"))
 
         // [P0-21] Broken pipe exits cleanly without aborting with an unhandled IoError.
         let sh = std.sys.which("sh", .BinaryOnly) ?? "/bin/sh"
@@ -116,8 +136,8 @@ test "CLI help, completions, unavailable commands, and no state side effects" {
 }
 
 @tag("process")
-test "CLI P0/P1 end-to-end: delete --json, pre-validation no leaks, literal slash prompts, --queue, non-UTF-8 stdin, wait deleted" {
-    provide { ProcHost } {
+test "CLI P0/P1 end-to-end: delete --json, pre-validation no leaks, literal slash prompts, --queue, stop --tree, non-UTF-8 stdin, wait deleted" {
+    provide { ProcNetHost } {
         let dir = std.r#test.TempDir.with_prefix("vc-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let cfg = proc_make_env(dir.path())?
@@ -148,10 +168,8 @@ test "CLI P0/P1 end-to-end: delete --json, pre-validation no leaks, literal slas
             let list_after_bad = proc_cli(cfg, ["list", "--json"])?
             assert(proc_json_count(std.json.Cursor.new(list_after_bad))? == 0)
 
-            let gc_out = proc_cli(cfg, ["blob", "gc", "--retention", "0s", "--json"])?
-            let gc_cur = std.json.Cursor.new(gc_out)
-            assert(gc_cur.field("removed")?.as_u64()? == 0)
-            assert(gc_cur.field("retained")?.as_u64()? == 0)
+            let gc_res = cli_proc_gc_blobs(cfg.sock)?
+            assert(gc_res.removed == 0u64 && gc_res.retained == 0u64)
 
             // [P1-14] Non-UTF-8 and empty stdin report clean exit 2 without leaking blobs or orphan threads.
             let bad_utf8: Vec<u8> = [0xffu8, 0xfeu8]
@@ -166,8 +184,8 @@ test "CLI P0/P1 end-to-end: delete --json, pre-validation no leaks, literal slas
             assert(empty_stdin_out.stderr.contains("non-empty"))
             let list_after_empty = proc_cli(cfg, ["list", "--json"])?
             assert(proc_json_count(std.json.Cursor.new(list_after_empty))? == 0)
-            let gc_after_empty = proc_cli(cfg, ["blob", "gc", "--retention", "0s", "--json"])?
-            assert(std.json.Cursor.new(gc_after_empty).field("removed")?.as_u64()? == 0)
+            let gc_after_empty = cli_proc_gc_blobs(cfg.sock)?
+            assert(gc_after_empty.removed == 0u64)
 
             // Prompts starting with '/' go straight to the agent literally (no CLI slash interpreter).
             let base_create = proc_cli(cfg, ["thread", "create", "Base", "--json"])?
@@ -178,13 +196,30 @@ test "CLI P0/P1 end-to-end: delete --json, pre-validation no leaks, literal slas
             let slash_run_json = proc_cli(cfg, ["run", "/custom-slash", "--json"])?
             assert(std.json.Cursor.new(slash_run_json).field("output")?.as_str()? == "started /custom-slash")
 
-            // [P0-19] viz send --queue never prints "steered".
-            let _ = proc_cli(cfg, ["send", "$base_tid", "hold", "--detach"])?
-            let q_out = proc_cli(cfg, ["send", "$base_tid", "follow up", "--queue"])?
-            assert(!q_out.contains("steered"))
-            assert(q_out.starts_with("queued"))
-            let _ = proc_cli(cfg, ["stop", "$base_tid"])?
-            let _ = proc_cli(cfg, ["queue", "take", "$base_tid"])?
+            // [P0-19] viz send --queue never prints "steered", and viz stop / stop --tree report halted items cleanly.
+            let child_create = proc_cli(cfg, ["thread", "create", "BaseChild", "--parent", "$base_tid", "--json"])?
+            let child_tid = std.json.Cursor.new(child_create).field("thread")?.as_u64()?
+            let (p_hold_done, c_hold_done) = {
+                let p_hold = proc_follow(cfg, "$base_tid")?
+                errdefer proc_abort_stream(move p_hold)
+                let c_hold = proc_follow(cfg, "$child_tid")?
+                errdefer proc_abort_stream(move c_hold)
+                let q_out = proc_cli(cfg, ["send", "$base_tid", "follow up", "--queue"])?
+                assert(!q_out.contains("steered"))
+                assert(q_out.starts_with("queued"))
+                let _ = proc_cli(cfg, ["send", "$child_tid", "child follow up", "--queue", "--detach"])?
+                let stop_tree_json = proc_cli(cfg, ["stop", "$base_tid", "--tree", "--json"])?
+                let stc = std.json.Cursor.new(stop_tree_json)
+                assert(stc.field("tree")?.as_bool()? && stc.field("stopped")?.as_bool()?)
+                assert(stop_tree_json.contains("follow up") && stop_tree_json.contains("child follow up"))
+                (p_hold, c_hold)
+            }
+            let c_rem = {
+                errdefer proc_abort_stream(move c_hold_done)
+                proc_wait_stream_code(move p_hold_done, 5)?
+                c_hold_done
+            }
+            proc_wait_stream_code(move c_rem, 5)?
 
             // [Neon P0 #8] viz thread set --model validates against the thread's own harness, not default_harness.
             let beta_create = proc_cli(cfg, ["thread", "create", "Beta", "--harness", "beta", "--json"])?
@@ -274,7 +309,7 @@ test "CLI P0/P1 end-to-end: delete --json, pre-validation no leaks, literal slas
 
 @tag("process")
 test "viz run --worktree --branch runs worker inside the created linked worktree" {
-    provide { ProcHost } {
+    provide { ProcNetHost } {
         let dir = std.r#test.TempDir.with_prefix("vg-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let cfg = proc_git_env(dir.path())?
@@ -381,9 +416,8 @@ test "viz run --worktree --branch runs worker inside the created linked worktree
             // Failed worktree creation uploads zero blobs (both RepoRoot.parse failure and git worktree add failure).
             let wt_att = std.path.join(cfg.root, "wt_att.txt")
             std.sys.write_text(wt_att, "should never be uploaded\n")?
-            let gc_before = proc_cli(cfg, ["blob", "gc", "--retention", "0s", "--json"])?
-            assert(std.json.Cursor.new(gc_before).field("removed")?.as_u64()? == 0)
-            assert(std.json.Cursor.new(gc_before).field("retained")?.as_u64()? == 0)
+            let gc_before = cli_proc_gc_blobs(cfg.sock)?
+            assert(gc_before.removed == 0u64 && gc_before.retained == 0u64)
             let fail_nonrepo = proc_cli_raw(cfg, [
                 "run", "fail nonrepo",
                 "--worktree",
@@ -398,9 +432,8 @@ test "viz run --worktree --branch runs worker inside the created linked worktree
                 "--attach", wt_att,
             ], repo)?
             assert(!fail_existing.timed_out && fail_existing.status != .Code { code: 0 })
-            let gc_after = proc_cli(cfg, ["blob", "gc", "--retention", "0s", "--json"])?
-            assert(std.json.Cursor.new(gc_after).field("removed")?.as_u64()? == 0)
-            assert(std.json.Cursor.new(gc_after).field("retained")?.as_u64()? == 0)
+            let gc_after = cli_proc_gc_blobs(cfg.sock)?
+            assert(gc_after.removed == 0u64 && gc_after.retained == 0u64)
 
             // Post-admission exit 3 (pending question) preserves worktree & branch and prints path on stderr.
             let q_out = proc_cli_raw(cfg, [
@@ -502,6 +535,13 @@ test "CLI viz mcp stdio bridge works end-to-end against live daemon for both 202
             assert(cap_lines[1].contains("\"message_user\"") && cap_lines[1].contains("\"anthropic/alwaysLoad\":true"))
             assert(cap_lines[2].contains("Status updated."))
             assert(cap_lines[3].contains("Sent to the user"))
+
+            // `viz show` on a Captain thread displays CaptainMessage (`All systems green`),
+            // and `viz show --activity` runs cleanly with internal activity enabled.
+            let cap_show = proc_cli(cfg, ["show", "$cap_tid"])?
+            assert(cap_show.contains("All systems green"))
+            let cap_show_act = proc_cli(cfg, ["show", "$cap_tid", "--activity"])?
+            assert(cap_show_act.contains("All systems green"))
 
             // 2. Modern 2026-07-28 stateless requests as Worker via VIZ_THREAD env default (`viz mcp`)
             let wrk_input = std.text.join([

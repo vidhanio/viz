@@ -8,7 +8,28 @@ priv struct ProcSessionRow {
     priv session_id: str
 }
 
-priv fn proc_exercise_acp(cfg: ProcEnv, version: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.Overflow, std.json.Bad } {
+priv fn acp_http_snapshot(
+    sock: str,
+) -> viz.core.Snapshot needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { viz.runtime.ClientFailure } {
+    provide { http.TlsNone } {
+        let link = viz.runtime.HttpClient.open_unix(sock)
+        defer viz.runtime.HttpClient.close(move link)
+        link.snapshot()?
+    }
+}
+
+priv fn acp_http_usage(
+    sock: str,
+    scope: viz.core.Scope,
+) -> viz.core.UsageSnapshot needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { viz.runtime.ClientFailure } {
+    provide { http.TlsNone } {
+        let link = viz.runtime.HttpClient.open_unix(sock)
+        defer viz.runtime.HttpClient.close(move link)
+        link.usage(scope)?
+    }
+}
+
+priv fn proc_exercise_acp(cfg: ProcEnv, version: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Dns } fails { std.sys.IoError, std.Malformed, std.Overflow, std.json.Bad, viz.runtime.ClientFailure } {
     let bash = proc_bash()?
 
     let harness = std.path.join(cfg.root, "agent")
@@ -56,23 +77,12 @@ priv fn proc_exercise_acp(cfg: ProcEnv, version: u64) needs { std.sys.Env, std.s
             let vt = proc_read_lines(cfg.root, "viz_threads")?
             assert(vt.len() >= 2 && vt[0] == "1" && vt[1] == "2")
 
-            // follow-background-work: events emits tool call + advertised command + usage.
+            // follow-background-work: events emits tool call + advertised command + usage (visible on server snapshot).
             assert(proc_cli(cfg, ["send", "2", "events"])? == "started events\n")
-            let tasks_2 = proc_cli(cfg, ["tasks", "2", "--json"])?
-            let has_tool = false
-            let t_cur = std.json.Cursor.new(tasks_2).field("tasks")?
-            while t_cur.next_elem()? is .Some(el) {
-                if el.field("id")?.as_str()? == "tool" && el.field("status")?.as_str()? == "completed" {
-                    has_tool = true
-                }
-            }
-            assert(has_tool)
-            let has_help_cmd = false
-            let c_cur = std.json.Cursor.new(tasks_2).field("commands")?
-            while c_cur.next_elem()? is .Some(el) {
-                if el.field("name")?.as_str()? == "help" { has_help_cmd = true }
-            }
-            assert(has_help_cmd)
+            let snap_2 = acp_http_snapshot(cfg.sock)?
+            let t2_target = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2u64 } }
+            assert(snap_2.tasks.any { t => t.target == t2_target && t.id.value == "tool" && t.status == .Completed })
+            assert(snap_2.commands.any { c => c.target == t2_target && c.name == "help" })
 
             // Leading slashes are delivered literally straight to the agent (no CLI slash interpreter).
             assert(proc_cli(cfg, ["send", "2", "/help"])? == "started /help\n")
@@ -83,7 +93,7 @@ priv fn proc_exercise_acp(cfg: ProcEnv, version: u64) needs { std.sys.Env, std.s
             let perm_res = proc_cli_raw(cfg, ["send", "2", "permission"])?
             assert(!perm_res.timed_out && perm_res.status == .Code { code: 3 })
             assert(perm_res.stderr.contains("viz answer 2 ") && perm_res.stderr.contains("--choose yes"))
-            let plain_attempt = proc_cli(cfg, ["send", "2", "yes"])?
+            let plain_attempt = proc_cli(cfg, ["send", "2", "queued-after-perm"])?
             assert(plain_attempt.contains("question pending; ordinary text cannot approve it"))
             let blocked_next = proc_cli(cfg, ["questions", "--next", "--json"])?
             let bn_cur = std.json.Cursor.new(blocked_next)
@@ -93,14 +103,12 @@ priv fn proc_exercise_acp(cfg: ProcEnv, version: u64) needs { std.sys.Env, std.s
             let perm_qid = "${perm_q0.field("id")?.as_u64()?}"
             assert(perm_q0.field("kind")?.field("kind")?.as_str()? == "permission")
 
-            // Remove queued plain text so completing the permission turn doesn't auto-run it.
-            let taken_plain = proc_cli(cfg, ["queue", "take", "2", "--json"])?
-            assert(proc_json_strs(std.json.Cursor.new(taken_plain), "prompt")? == ["yes"])
-
-            // Invalid option refused cleanly (exit 3), valid --choose yes approves and completes turn.
+            // Invalid option refused cleanly (exit 3), valid --choose yes approves and completes turn (and drains queued prompt).
             let _ = proc_cli_expect(cfg, ["answer", "2", perm_qid.clone(), "--choose", "bogus"], 3)?
             let _ = proc_cli(cfg, ["answer", "2", perm_qid.clone(), "--choose", "yes"])?
+            let _ = proc_cli(cfg, ["wait", "2", "--brief", "--timeout", "10s"])?
             proc_show_contains(cfg, "2", "started yes\n[completed]")?
+            proc_show_contains(cfg, "2", "started queued-after-perm\n[completed]")?
             let _ = proc_cli_expect(cfg, ["answer", "2", perm_qid.clone(), "--decline"], 3)?
             assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg, ["questions", "2", "--json"])?))? == 0)
 
@@ -122,13 +130,13 @@ priv fn proc_exercise_acp(cfg: ProcEnv, version: u64) needs { std.sys.Env, std.s
             let _ = proc_cli(cfg, ["answer", "2", url_qid, "--decline"])?
             proc_show_contains(cfg, "2", "started decline\n[completed]")?
 
-            let usage = proc_cli(cfg, ["usage", "--thread", "2", "--json"])?
-            let currencies = std.json.Cursor.new(usage).field("currencies")?
-            assert(proc_json_count(currencies)? == 1)
-            let cur0 = currencies.index(0)?
-            assert(cur0.field("currency")?.as_str()? == "USD")
-            assert(cur0.field("total")?.as_str()? == "0.2")
-            assert(cur0.field("counted_threads")?.as_u64()? == 1)
+            let usage_raw = acp_http_usage(cfg.sock, .Thread(viz.core.Thread { value: 2u64 }))?
+            let usage_snap = acp_http_snapshot(cfg.sock)?
+            let usage = viz.core.summarize_usage(usage_raw.threads.view_of(), usage_snap.catalog, .Thread(viz.core.Thread { value: 2u64 }))
+            assert(usage.currencies.len() == 1u64)
+            assert(usage.currencies[0].currency.value == "USD")
+            assert(usage.currencies[0].total == viz.core.DecimalAmount.parse("0.2")?)
+            assert(usage.currencies[0].counted_threads == 1u64)
 
             assert(!proc_cli(cfg, ["show", "2"])?.contains("private"))
             assert(proc_cli(cfg, ["show", "1"])?.contains("[running]"))
@@ -156,26 +164,20 @@ priv fn proc_exercise_acp(cfg: ProcEnv, version: u64) needs { std.sys.Env, std.s
         assert(big_reply == "started $big\n")
         proc_show_contains(cfg, "1", "started $big\n[completed]")?
 
-        // Busy-thread send without steering queues visibly; stopping halts dispatch and preserves recovery.
+        // Busy-thread send without steering queues visibly; stopping halts dispatch and reports halted items.
         let blocker_done = {
             let blocker = proc_follow(cfg, "2")?
             errdefer proc_abort_stream(move blocker)
             let _ = proc_cli(cfg, ["send", "2", "detached", "--detach"])?
-            let queued_2 = proc_cli(cfg, ["queue", "list", "2", "--json"])?
-            let q2_cur = std.json.Cursor.new(queued_2)
-            assert(proc_json_count(q2_cur)? == 1)
-            assert(q2_cur.index(0)?.field("prompt")?.as_str()? == "detached")
-            assert(q2_cur.index(0)?.field("state")?.as_str()? == "waiting")
-            let _ = proc_cli(cfg, ["stop", "2"])?
+            let q_before = acp_http_snapshot(cfg.sock)?.queue.filter { q => q.target.thread.value == 2u64 }
+            assert(q_before.len() == 1u64 && q_before[0].prompt == "detached" && q_before[0].state == .Waiting)
+            let stop_2_json = proc_cli(cfg, ["stop", "2", "--json"])?
+            assert(stop_2_json.contains("\"stopped\":true") && stop_2_json.contains("detached"))
             blocker
         }
         proc_wait_stream_code(move blocker_done, 5)?
-        let halted_2 = proc_cli(cfg, ["queue", "list", "2", "--json"])?
-        let h2_cur = std.json.Cursor.new(halted_2)
-        assert(proc_json_count(h2_cur)? == 1 && h2_cur.index(0)?.field("state")?.as_str()? == "halted")
-        let taken_2 = proc_cli(cfg, ["queue", "take", "2", "--json"])?
-        assert(proc_json_strs(std.json.Cursor.new(taken_2), "prompt")? == ["detached"])
-        assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg, ["queue", "list", "2", "--json"])?))? == 0)
+        let q_halted = acp_http_snapshot(cfg.sock)?.queue.filter { q => q.target.thread.value == 2u64 }
+        assert(q_halted.len() == 1u64 && q_halted[0].prompt == "detached" && q_halted[0].state == .Halted)
 
         // find-an-old-turn: a detached stream cannot shift an older page.
         let latest_3 = proc_cli(cfg, ["show", "1", "--limit", "3", "--json"])?
@@ -563,7 +565,7 @@ test "ACP v1 handshake, streaming cancel, questions, and restart session/load" {
 
 @tag("process")
 test "CLI and ACP v2 real-process checks" {
-    provide { ProcHost } {
+    provide { ProcNetHost } {
         let dir = std.r#test.TempDir.with_prefix("va2-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let cfg = proc_make_env(dir.path())?
@@ -926,7 +928,7 @@ default_model = "script-default"
 
 @tag("process")
 test "slash commands defer instructions, POSIX paths deliver instructions, and identical attachment bytes keep filenames" {
-    provide { ProcHost } {
+    provide { ProcNetHost } {
         let dir = std.r#test.TempDir.with_prefix("vs20-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let cfg = proc_make_env(dir.path())?
@@ -983,9 +985,8 @@ test "slash commands defer instructions, POSIX paths deliver instructions, and i
                 let holder = proc_follow(cfg, att_thread.clone())?
                 errdefer proc_abort_stream(move holder)
                 let _ = proc_cli(cfg, ["send", att_thread.clone(), "queued-compare", "--detach", "--attach", before_file.clone(), "--attach", after_file.clone()])?
-                let q1 = proc_cli(cfg, ["queue", "list", att_thread.clone(), "--json"])?
-                assert(q1.contains("before.txt") && q1.contains("after.txt"))
-                let _ = proc_cli(cfg, ["stop", att_thread.clone()])?
+                let stop_att = proc_cli(cfg, ["stop", att_thread.clone(), "--json"])?
+                assert(stop_att.contains("before.txt") && stop_att.contains("after.txt"))
                 holder
             }
             proc_wait_stream_code(move holder_done, 5)?
@@ -994,7 +995,7 @@ test "slash commands defer instructions, POSIX paths deliver instructions, and i
         proc_shutdown_server(move s1, cfg)?
 
         // Restart: verify bot_restart STILL delivers instructions on its first ordinary turn,
-        // and BOTH attachment filenames persist in show and queue list!
+        // and BOTH attachment filenames persist in show and server snapshot queue!
         let s2 = {
             let server = proc_start_server(cfg)?
             errdefer proc_abort_server(move server)
@@ -1004,8 +1005,10 @@ test "slash commands defer instructions, POSIX paths deliver instructions, and i
 
             let show2 = proc_cli(cfg, ["show", att_thread.clone(), "--json"])?
             assert(show2.contains("before.txt") && show2.contains("after.txt"))
-            let q2 = proc_cli(cfg, ["queue", "list", att_thread, "--json"])?
-            assert(q2.contains("before.txt") && q2.contains("after.txt"))
+            let att_tid_u64 = std.num.parse_u64(att_thread)?
+            let q2 = acp_http_snapshot(cfg.sock)?.queue.filter { q => q.target.thread.value == att_tid_u64 }
+            assert(q2.len() == 1u64 && q2[0].attachments.len() == 2u64)
+            assert(q2[0].attachments[0].blob.filename == "before.txt" && q2[0].attachments[1].blob.filename == "after.txt")
             server
         }
         proc_shutdown_server(move s2, cfg)?

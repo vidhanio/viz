@@ -70,6 +70,62 @@ priv fn acc_submit_http_cmd(
     }
 }
 
+priv fn acc_unix_snapshot(
+    sock: str,
+) -> viz.core.Snapshot needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { viz.runtime.ClientFailure } {
+    provide { http.TlsNone } {
+        let link = viz.runtime.HttpClient.open_unix(sock)
+        defer viz.runtime.HttpClient.close(move link)
+        link.snapshot()?
+    }
+}
+
+priv fn acc_unix_gc_blobs(
+    sock: str,
+    retention_ns: u64,
+) -> viz.runtime.BlobCleanup needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { viz.runtime.ClientFailure } {
+    provide { http.TlsNone } {
+        let link = viz.runtime.HttpClient.open_unix(sock)
+        defer viz.runtime.HttpClient.close(move link)
+        link.gc_blobs(retention_ns)?
+    }
+}
+
+priv fn acc_http_gc_blobs(
+    url: str,
+    token: str,
+    retention_ns: u64,
+) -> viz.runtime.BlobCleanup needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { viz.runtime.ClientFailure } {
+    provide { http.TlsNone } {
+        let link = viz.runtime.HttpClient.open_http(url, .Some(std.Redacted.new(token.clone())))
+        defer viz.runtime.HttpClient.close(move link)
+        link.gc_blobs(retention_ns)?
+    }
+}
+
+priv fn acc_unix_download_blob(
+    sock: str,
+    digest: viz.core.BlobDigest,
+) -> viz.runtime.BlobPayload needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { viz.runtime.ClientFailure } {
+    provide { http.TlsNone } {
+        let link = viz.runtime.HttpClient.open_unix(sock)
+        defer viz.runtime.HttpClient.close(move link)
+        link.download_blob(digest)?
+    }
+}
+
+priv fn acc_http_download_blob(
+    url: str,
+    token: str,
+    digest: viz.core.BlobDigest,
+) -> viz.runtime.BlobPayload needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { viz.runtime.ClientFailure } {
+    provide { http.TlsNone } {
+        let link = viz.runtime.HttpClient.open_http(url, .Some(std.Redacted.new(token.clone())))
+        defer viz.runtime.HttpClient.close(move link)
+        link.download_blob(digest)?
+    }
+}
+
 priv fn acc_count_prompts(
     cfg: ProcEnv,
     args: [str],
@@ -270,10 +326,16 @@ token_env = "VIZ_API_TOKEN"
                 let _ = proc_cli(cfg1, ["captain", "resume", "$lead_id", "--json"])?
 
                 // Register durable watch on Server 2 after question is pending so watch fires on completion.
-                let _ = proc_cli(cfg1, [
-                    "--machine", "remote", "watch", "$remote_child_id",
-                    "--all", "--from", "$remote_watcher_id", "--json",
-                ])?
+                let watch_reply = acc_submit_http_cmd(remote_url, acc_tok, viz.core.Command {
+                    id: viz.core.Operation { session: viz.core.SessionId { value: 9200u64 }, sequence: 1u64 },
+                    machine: m2,
+                    intent: .AddWatch {
+                        subscriber: viz.core.Thread { value: remote_watcher_id },
+                        mode: .All,
+                        targets: [viz.core.Thread { value: remote_child_id }],
+                    },
+                })?
+                assert(watch_reply.result is .Accepted(_))
 
                 // 5. Connect independent second clients and answer BOTH questions with lost-ack + idempotent retry!
                 answer_cmd_1 = viz.core.Command {
@@ -346,17 +408,15 @@ token_env = "VIZ_API_TOKEN"
                 assert(rta.field("cwd")?.as_str()? == expected_wt2)
 
                 // 2. Referenced attachments survive aggressive blob GC (0s retention) AND restart with exact binary bytes!
-                let gc_local = proc_cli(cfg1, ["blob", "gc", "--retention", "0s", "--json"])?
-                assert(std.json.Cursor.new(gc_local).field("retained")?.as_u64()? >= 1u64)
-                let gc_remote = proc_cli(cfg1, ["--machine", "remote", "blob", "gc", "--retention", "0s", "--json"])?
-                assert(std.json.Cursor.new(gc_remote).field("retained")?.as_u64()? >= 1u64)
+                let gc_local = acc_unix_gc_blobs(cfg1.sock, 0u64)?
+                assert(gc_local.retained >= 1u64)
+                let gc_remote = acc_http_gc_blobs(remote_url, acc_tok, 0u64)?
+                assert(gc_remote.retained >= 1u64)
 
-                let local_out = std.path.join(cfg1.root, "fetched-local.bin")
-                let remote_out = std.path.join(cfg1.root, "fetched-remote.bin")
-                let _ = proc_cli(cfg1, ["blob", "get", local_digest.value.clone(), "--out", local_out.clone(), "--json"])?
-                let _ = proc_cli(cfg1, ["--machine", "remote", "blob", "get", remote_digest.value.clone(), "--out", remote_out.clone(), "--json"])?
-                assert(std.sys.Fs.read(local_out)? == local_attach_bytes)
-                assert(std.sys.Fs.read(remote_out)? == remote_attach_bytes)
+                let fetched_local = acc_unix_download_blob(cfg1.sock, local_digest)?
+                let fetched_remote = acc_http_download_blob(remote_url, acc_tok, remote_digest)?
+                assert(fetched_local.bytes == local_attach_bytes)
+                assert(fetched_remote.bytes == remote_attach_bytes)
 
                 // 3. Answered question state & receipts survive restart (idempotent replay, zero reopened questions).
                 let .Some(orig1) = answer_reply_1.clone() else { assert(false); return }
@@ -861,11 +921,31 @@ test "Phase R5b: real-process SIGKILL daemon crash recovery (stale socket, flush
             errdefer proc_abort_stream(move stream)
             let _ = proc_cli(cfg, ["send", "$stream_tid", "hold", "--queue", "--detach"])?
             let _ = proc_cli(cfg, ["send", "$stream_tid", "queued-survived-sigkill", "--queue", "--detach"])?
-            assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg, ["queue", "list", "$stream_tid", "--json"])?))? == 2u64)
+            assert(acc_unix_snapshot(cfg.sock)?.queue.filter { q => q.target.thread.value == stream_tid }.len() == 2u64)
 
             // 3. Durable future one-shot timer and durable watch!
-            let _ = proc_cli(cfg, ["timer", "add", "$done_tid", "sigkill-reminder", "--in", "1h", "--json"])?
-            let _ = proc_cli(cfg, ["watch", "$stream_tid", "$ask_tid", "--all", "--from", "$watcher_tid", "--json"])?
+            let now_wall = std.sys.Clock.wall().ns
+            let due_ns = (if now_wall < 0i64 { 0u64 } else { now_wall.to_u64() }) + std.time.seconds(3600).ns.to_u64()
+            let t_rep = acc_submit_unix_cmd(cfg.sock, viz.core.Command {
+                id: viz.core.Operation { session: viz.core.SessionId { value: 9301u64 }, sequence: 1u64 },
+                machine: viz.core.Machine { value: 1u64 },
+                intent: .AddTimerOnce {
+                    thread: viz.core.Thread { value: done_tid },
+                    due_at: viz.core.Timestamp { value: due_ns },
+                    prompt: "sigkill-reminder",
+                },
+            })?
+            assert(t_rep.result is .Accepted(_))
+            let w_rep = acc_submit_unix_cmd(cfg.sock, viz.core.Command {
+                id: viz.core.Operation { session: viz.core.SessionId { value: 9301u64 }, sequence: 2u64 },
+                machine: viz.core.Machine { value: 1u64 },
+                intent: .AddWatch {
+                    subscriber: viz.core.Thread { value: watcher_tid },
+                    mode: .All,
+                    targets: [viz.core.Thread { value: stream_tid }, viz.core.Thread { value: ask_tid }],
+                },
+            })?
+            assert(w_rep.result is .Accepted(_))
 
             // 4. Open pending permission question on ask_tid!
             let _ = proc_cli(cfg, ["send", "$ask_tid", "permission", "--detach"])?
@@ -900,33 +980,25 @@ test "Phase R5b: real-process SIGKILL daemon crash recovery (stale socket, flush
             assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg, ["questions", "--json"])?))? == 0u64)
 
             // 3. Queued follow-up survived intact (queue item #1 promoted into active hold, item #2 still queued)!
-            let q_after = proc_cli(cfg, ["queue", "list", "$stream_tid", "--json"])?
-            assert(q_after.contains("queued-survived-sigkill"))
+            let snap_after = acc_unix_snapshot(cfg.sock)?
+            assert(snap_after.queue.any { q => q.target.thread.value == stream_tid && q.prompt == "queued-survived-sigkill" })
 
             // 4. Completed turn, blob bytes, timer, and watch all survived intact!
             let done_show = proc_cli(cfg, ["show", "$done_tid"])?
             assert(done_show.contains("started completed-before-sigkill") && done_show.contains("[completed]"))
 
-            let blob_out = std.path.join(cfg.root, "recovered-blob.bin")
-            let _ = proc_cli(cfg, ["blob", "get", blob_digest.value.clone(), "--out", blob_out.clone(), "--json"])?
-            assert(std.sys.Fs.read(blob_out)? == blob_bytes)
+            assert(acc_unix_download_blob(cfg.sock, blob_digest)?.bytes == blob_bytes)
+            assert(snap_after.timers.any { t => t.prompt == "sigkill-reminder" })
+            assert(snap_after.watches.len() == 1u64)
 
-            let timers_after = proc_cli(cfg, ["timer", "list", "--json"])?
-            assert(timers_after.contains("sigkill-reminder"))
-
-            let watches_after = proc_cli(cfg, ["watch", "list", "--json"])?
-            assert(proc_json_count(std.json.Cursor.new(watches_after))? == 1u64)
-
-            // 5. Fresh CLI commands (`viz list`, `viz send`, `viz show`, `viz blob get`) work cleanly after recovery!
+            // 5. Fresh CLI commands (`viz list`, `viz send`, `viz show`) and blob download work cleanly after recovery!
             let list_after = proc_cli(cfg, ["list", "--json"])?
             assert(list_after.contains("DoneThread") && list_after.contains("StreamThread"))
 
             let _ = proc_cli(cfg, ["send", "$done_tid", "fresh-after-sigkill"])?
             proc_show_contains(cfg, "$done_tid", "started fresh-after-sigkill\n[completed]")?
 
-            let blob_out2 = std.path.join(cfg.root, "recovered-blob-2.bin")
-            let _ = proc_cli(cfg, ["blob", "get", blob_digest.value.clone(), "--out", blob_out2.clone(), "--json"])?
-            assert(std.sys.Fs.read(blob_out2)? == blob_bytes)
+            assert(acc_unix_download_blob(cfg.sock, blob_digest)?.bytes == blob_bytes)
 
             s2
         }
@@ -995,9 +1067,7 @@ test "Phase R6-2b: fast steering confirmation, >8 MiB local payload, and continu
             assert(big_send.contains("started large-9mib-ok"))
             std.sys.Fs.remove(big_src)?
 
-            let big_out = std.path.join(cfg.root, "large-9mib-out.bin")
-            let _ = proc_cli(cfg, ["blob", "get", big_digest.value.clone(), "--out", big_out.clone(), "--json"])?
-            let got_big = std.sys.Fs.read(big_out)?
+            let got_big = acc_unix_download_blob(cfg.sock, big_digest)?.bytes
             assert(got_big.len() == big_len)
             assert(viz.core.BlobDigest.from_bytes(got_big.view_of()) == big_digest)
 

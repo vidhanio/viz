@@ -1,15 +1,6 @@
 namespace viz
 
 @derive(std.Json)
-priv struct MessageJson {
-    priv from_project: Option<u64>
-    priv from_thread: u64
-    priv to_project: Option<u64>
-    priv to_thread: u64
-    priv body: str
-}
-
-@derive(std.Json)
 priv struct WaitThreadJson {
     priv project: Option<u64>
     priv thread: u64
@@ -25,31 +16,6 @@ priv struct WaitResultJson {
     priv mode: str
     priv timed_out: bool
     priv threads: Vec<WaitThreadJson>
-}
-
-priv fn format_target_ids(items: [viz.core.Target]) -> str {
-    let parts: Vec<str> = []
-    for t in items { parts.push("${t.thread.value}") }
-    std.text.join(parts, ",")
-}
-
-priv fn format_watch_line(w: viz.core.WatchInfo) -> str {
-    let state = if w.active { "active" } else { "fired" }
-    let targets = format_target_ids(w.targets.view_of())
-    let observed = format_target_ids(w.observed.view_of())
-    "#${w.id.value}  from ${w.subscriber.thread.value}  [${w.mode.as_str()}]  targets [$targets]  observed [$observed]  ($state)\n"
-}
-
-priv fn write_watches(items: [viz.core.WatchInfo], json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if json {
-        write_json_line(items.to_vec())?
-        return
-    }
-    let out = std.io.StdoutWriter.new()
-    for w in items {
-        out.write_str(format_watch_line(w))?
-    }
-    out.finish()?
 }
 
 @derive(Copy, Eq)
@@ -193,79 +159,6 @@ fn captain_command(
             link.sync_snapshot(mut c)?
             write_thread_output(c, t.thread, if json { .Json } else { .Silent })?
         }
-    }
-}
-
-fn watch_command(
-    action: WatchAction,
-    json: bool,
-    mut link: viz.runtime.HttpClient,
-    mut c: viz.core.client.Client,
-) needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
-    match action {
-        .Add { mode, from, targets } => {
-            let .Some(from_ref) = from else { fail NotFound {} }
-            let subscriber = c.locate(from_ref.as_key())?
-            let resolved_targets: Vec<viz.core.Thread> = []
-            for key in targets {
-                resolved_targets.push(c.locate(key.as_key())?.thread)
-            }
-            let wire_mode: viz.core.WatchMode = if mode == .Some(.Any) { .Any } else { .All }
-            let cmd = c.issue(.AddWatch { subscriber: subscriber.thread, mode: wire_mode, targets: resolved_targets })
-            link.perform(mut c, cmd)?
-            let .Some(resolved) = c.take_outcome(cmd.id) else { fail .Transport(.Closed("")) }
-            link.sync_snapshot(mut c)?
-            let .Some(.Watch(watch_id)) = resolved.allocated else { fail .Transport(.Closed("")) }
-            let created: Option<viz.core.WatchInfo> = for w in c.watches() {
-                if w.id == watch_id { break .Some(w.clone()) }
-            } else {
-                .None
-            }
-            if created is .Some(found) {
-                if json {
-                    write_json_line(found)?
-                } else {
-                    std.sys.Stdio.write_out(format_watch_line(found))?
-                }
-            } else if json {
-                std.sys.Stdio.write_out("null\n")?
-            }
-        }
-        .List => write_watches(c.watches().view_of(), json)?
-        .Cancel { id } => {
-            let cmd = c.issue(.CancelWatch(viz.core.SubscriptionId { value: id.value }))
-            link.perform(mut c, cmd)?
-            link.sync_snapshot(mut c)?
-            if json {
-                write_json_line(c.watches())?
-            }
-        }
-    }
-}
-
-fn message_command(
-    from: TargetRef,
-    to: TargetRef,
-    text: str,
-    json: bool,
-    mut link: viz.runtime.HttpClient,
-    mut c: viz.core.client.Client,
-) needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
-    let from_target = c.locate(from.as_key())?
-    let to_target = c.locate(to.as_key())?
-    let cmd = c.issue(.RelayMessage { from: from_target.thread, to: to_target.thread, body: text.clone() })
-    link.perform(mut c, cmd)?
-    link.sync_snapshot(mut c)?
-    if json {
-        write_json_line(MessageJson {
-            from_project: from_target.project_u64(),
-            from_thread: from_target.thread.value,
-            to_project: to_target.project_u64(),
-            to_thread: to_target.thread.value,
-            body: text.clone(),
-        })?
-    } else {
-        std.sys.Stdio.write_out("sent from ${from_target.thread.value} to ${to_target.thread.value}\n")?
     }
 }
 

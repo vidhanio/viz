@@ -82,33 +82,3 @@ pub fn Client.subtree_questions(c: Client, target: viz.core.Target) -> Vec<viz.c
 pub fn Client.next_blocked_thread(c: Client, after: Option<viz.core.Target> = .None) -> Option<viz.core.Target> {
     c.view.next_blocked_thread(after)
 }
-
-/// Returns live advertised agent commands (optionally filtered to one thread).
-pub fn Client.available_commands(c: Client, target: Option<viz.core.Target> = .None) -> Vec<viz.core.AgentCommandInfo> {
-    let out: Vec<viz.core.AgentCommandInfo> = []
-    for cmd in c.view.commands {
-        if target is .Some(t) && cmd.target != t { continue }
-        out.push(cmd.clone())
-    }
-    out
-}
-
-/// Returns tracked background/live tasks (optionally filtered to one thread).
-pub fn Client.background_tasks(c: Client, target: Option<viz.core.Target> = .None) -> Vec<viz.core.BackgroundTask> {
-    let out: Vec<viz.core.BackgroundTask> = []
-    for task in c.view.tasks {
-        if target is .Some(t) && task.target != t { continue }
-        out.push(task.clone())
-    }
-    out
-}
-
-/// Returns tracked notices and unsolicited background outputs (optionally filtered to one thread).
-pub fn Client.notices(c: Client, target: Option<viz.core.Target> = .None) -> Vec<viz.core.NoticeEntry> {
-    let out: Vec<viz.core.NoticeEntry> = []
-    for notice in c.view.notices {
-        if target is .Some(t) && notice.target != t { continue }
-        out.push(notice.clone())
-    }
-    out
-}

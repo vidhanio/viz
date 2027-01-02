@@ -1,14 +1,5 @@
 namespace viz
 
-priv const DEFAULT_GC_RETENTION_NS: u64 = 86_400_000_000_000u64
-
-@derive(std.Json)
-priv struct BlobGetJson {
-    @std.Json(flatten) priv info: viz.core.BlobRef
-    @std.Json(omit_empty) priv out: Option<str> = .None
-    @std.Json(omit_empty) priv data_base64: Option<str> = .None
-}
-
 priv fn report_blob_failure(err: viz.runtime.ClientFailure, context: str) -> u8 needs { std.sys.Stdio } {
     match err {
         .Blob(.EmptyInput) => {
@@ -107,78 +98,4 @@ fn ingest_attachments(
         })
     }
     slots
-}
-
-/// Ingest each `--attach PATH` file for an outbound platform message, preserving each
-/// caller-requested basename and guessed MIME type even when blob bytes were deduplicated.
-fn ingest_platform_uploads(
-    paths: [PathArg],
-    mut link: viz.runtime.HttpClient,
-) -> Vec<viz.runtime.PlatformUpload> needs { http.Tls, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { Exit } {
-    let uploads: Vec<viz.runtime.PlatformUpload> = Vec.with_capacity(paths.len)
-    for i in 0..paths.len {
-        let raw_name = std.path.file_name(paths[i].value) catch { NotFound => paths[i].value.clone() }
-        let filename = viz.core.UploadFilename.parse(raw_name) catch {
-            std.Malformed { .. } => {
-                std.sys.Stdio.eprintln("cannot attach '${paths[i].value}': invalid upload filename '$raw_name'")
-                fail Exit { code: EXIT_USAGE }
-            }
-        }
-        let (stored, _, mime) = upload_attachment_file(paths[i].value, mut link)?
-        uploads.push(viz.runtime.PlatformUpload {
-            digest: stored.digest,
-            filename,
-            mime,
-        })
-    }
-    uploads
-}
-
-fn blob_command(
-    action: BlobAction,
-    json: bool,
-    mut link: viz.runtime.HttpClient,
-) -> u8 needs { http.Tls, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { std.sys.IoError } {
-    match action {
-        .Get { digest, out } => {
-            let payload = link.download_blob(digest) catch {
-                err => return report_blob_failure(err, "blob ${digest.value}")
-            }
-            match out {
-                .Some(dest) => {
-                    let wrote: Option<()> = try std.sys.Fs.write(dest.value, payload.bytes)
-                    if wrote.is_none() {
-                        std.sys.Stdio.eprintln("failed to write blob to '${dest.value}'")
-                        return EXIT_FAILURE
-                    }
-                    if json {
-                        write_json_line(BlobGetJson { info: payload.info, out: .Some(dest.value.clone()) })?
-                    } else {
-                        std.sys.Stdio.write_out("${payload.info.digest.value}  ${payload.info.size_bytes}  ${payload.info.mime}  ${dest.value}\n")?
-                    }
-                }
-                .None => {
-                    if json {
-                        let b64 = std.enc.base64_str(payload.bytes.view_of(), .Standard)
-                        write_json_line(BlobGetJson { info: payload.info, data_base64: .Some(b64) })?
-                    } else {
-                        std.sys.Stdio.write_out(payload.bytes.view_of())?
-                    }
-                }
-            }
-            EXIT_OK
-        }
-        .Gc { retention } => {
-            let retention_ns = if retention is .Some(r) { r.nanos } else { DEFAULT_GC_RETENTION_NS }
-            let res = link.gc_blobs(retention_ns) catch {
-                err => return report_blob_failure(err, "blob gc")
-            }
-            if json {
-                write_json_line(res)?
-            } else {
-                std.sys.Stdio.write_out("removed ${res.removed}, retained ${res.retained}\n")?
-            }
-            EXIT_OK
-        }
-    }
 }

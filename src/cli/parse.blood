@@ -49,7 +49,7 @@ pub enum Parsed {
     Mcp { thread: Option<PositiveId> }
     ServerLogs { thread: Option<PositiveId>, limit: u64, json: bool }
     ServerValidate { config: Option<PathArg>, json: bool }
-    Client { machine: Option<viz.core.MachineName>, action: Action, caller: Option<PositiveId> = .None, json: bool }
+    Client { machine: Option<viz.core.MachineName>, action: Action, json: bool }
     Federated { command: FederatedCommand, json: bool }
     RunWorktree { repo: PathArg, branch: Option<viz.runtime.BranchName>, run: RunArgs, json: bool }
     Output { code: u8, stdout: str, stderr: str }
@@ -198,20 +198,6 @@ priv fn validate_cli(s: cli.Spec, cmd: cli.CmdId, move decoded: Cli, caller: Cal
             if prompt.trim().is_empty() { refuse(s, cmd, "PROMPT must be non-empty")? }
             .Client { machine, action: .Send { queue, attach, detach, thread, prompt }, json }
         }
-        .Discord { action } => {
-            let caller_id: Option<PositiveId> = match action {
-                .Send { profile, text, attach, .. } => {
-                    if text.trim().is_empty() && attach.is_empty() { refuse(s, cmd, "TEXT must be non-empty (or supply --attach)")? }
-                    if profile.is_some() { .None } else { resolve_caller_id(eff_caller)? }
-                }
-                .Read { profile, .. } | .React { profile, .. } => if profile.is_some() { .None } else { resolve_caller_id(eff_caller)? }
-            }
-            .Client { machine, action: .Discord { action }, caller: caller_id, json }
-        }
-        .Queue { action } => {
-            if action is .Edit { attach, text, .. } && text.trim().is_empty() && attach.is_empty() { refuse(s, cmd, "TEXT must be non-empty")? }
-            .Client { machine, action: .Queue { action }, json }
-        }
         .Answer { choose, field, accept, decline, thread, question } => {
             if choose.is_none() && field.is_empty() && !accept && !decline {
                 refuse(s, cmd, "expected one of --choose OPTION, --field K=V, --accept, or --decline")?
@@ -281,18 +267,6 @@ priv fn validate_cli(s: cli.Spec, cmd: cli.CmdId, move decoded: Cli, caller: Cal
             }
             .Client { machine, action: .Thread { action: checked }, json }
         }
-        .Timer { action } => {
-            match action {
-                .Add { when, prompt, .. } => {
-                    if prompt.trim().is_empty() { refuse(s, cmd, "PROMPT must be non-empty")? }
-                    if when.is_none() { refuse(s, cmd, "expected either --at WHEN or --in DURATION")? }
-                }
-                .Set { prompt, .. } => if prompt.trim().is_empty() { refuse(s, cmd, "PROMPT must be non-empty")? }
-                .Cancel { target, .. } => if target.is_none() { refuse(s, cmd, "expected either --id ID or --name NAME")? }
-                .List { .. } => {}
-            }
-            .Client { machine, action: .Timer { action }, json }
-        }
         .Captain { action } => {
             match action {
                 .Create { instructions, crew_instructions, .. } => {
@@ -310,22 +284,9 @@ priv fn validate_cli(s: cli.Spec, cmd: cli.CmdId, move decoded: Cli, caller: Cal
             }
             .Client { machine, action: .Captain { action }, json }
         }
-        .Watch { action } => match move action {
-            .Add { mode, from, targets } => {
-                if targets.is_empty() { refuse(s, cmd, "expected at least one THREAD to watch")? }
-                let resolved_from = resolve_required_thread(s, cmd, move from, eff_caller, "missing --from THREAD (or set VIZ_THREAD)")?
-                .Client { machine, action: .Watch { action: .Add { mode, from: .Some(resolved_from), targets } }, json }
-            }
-            other => .Client { machine, action: .Watch { action: other }, json }
-        }
         .Wait { mode, brief, timeout, targets } => {
             if targets.is_empty() { refuse(s, cmd, "expected at least one THREAD to wait for")? }
             .Client { machine, action: .Wait { mode, brief, timeout, targets }, json }
-        }
-        .Message { from, to, text } => {
-            if text.trim().is_empty() { refuse(s, cmd, "TEXT must be non-empty")? }
-            let resolved_from = resolve_required_thread(s, cmd, move from, eff_caller, "missing --from THREAD (or set VIZ_THREAD)")?
-            .Client { machine, action: .Message { from: .Some(resolved_from), to, text }, json }
         }
         other => .Client { machine, action: other, json }
     }

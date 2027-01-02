@@ -238,13 +238,6 @@ pub fn format_answer_command(q: PendingQuestion, machine: Option<MachineName> = 
 @std.Json(rename_all: "snake_case")
 pub enum TaskKind { Tool, Terminal }
 
-pub fn TaskKind.as_str(k: TaskKind) -> str {
-    match k {
-        .Tool => "tool"
-        .Terminal => "terminal"
-    }
-}
-
 /// Selector targeting either an exact `(kind, id)` task or an unambiguous bare `id`.
 @derive(Eq, std.Json)
 pub enum TaskSelector {
@@ -286,17 +279,6 @@ pub fn TaskId.parse(raw: str) -> TaskId fails { std.Malformed } {
 @std.Json(rename_all: "snake_case")
 pub enum TaskStatus { Pending, Running, Cancelling, Completed, Cancelled, Failed }
 
-pub fn TaskStatus.as_str(s: TaskStatus) -> str {
-    match s {
-        .Pending => "pending"
-        .Running => "running"
-        .Cancelling => "cancelling"
-        .Completed => "completed"
-        .Cancelled => "cancelled"
-        .Failed => "failed"
-    }
-}
-
 pub fn TaskStatus.is_terminal(s: TaskStatus) -> bool {
     s is .Completed | .Cancelled | .Failed
 }
@@ -317,15 +299,6 @@ pub fn TaskStatus.from_acp_str(raw: str) -> TaskStatus {
 @derive(Copy, Eq, Hash, Show, std.Json)
 @std.Json(rename_all: "snake_case")
 pub enum NoticeSeverity { Info, Warning, Error, Output }
-
-pub fn NoticeSeverity.as_str(s: NoticeSeverity) -> str {
-    match s {
-        .Info => "info"
-        .Warning => "warning"
-        .Error => "error"
-        .Output => "output"
-    }
-}
 
 pub fn NoticeSeverity.from_acp_str(raw: str) -> NoticeSeverity {
     match std.text.ascii_lower_str(raw.trim()) {

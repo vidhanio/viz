@@ -1,63 +1,12 @@
 namespace lab
 
-// Real-process tests for questions, deferral, background tasks, tool cancellation,
-// provenance tracking across session switches, and advertised agent commands.
-
-priv fn proc_wait_cancellable_task(cfg: ProcEnv, thread: str, kind: str, task_id: str) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.json.Bad } {
-    let ok = std.r#test.wait_until(std.time.seconds(5), std.time.millis(10)) {
-        let snap = proc_cli(cfg, ["tasks", thread.clone(), "--json"])?
-        let tc = std.json.Cursor.new(snap).field("tasks")?
-        while tc.next_elem()? is .Some(el) {
-            if el.field("kind")?.as_str()? == kind
-                && el.field("id")?.as_str()? == task_id
-                && el.field("cancellable")?.as_bool()?
-            {
-                return true
-            }
-        }
-        false
-    }?
-    if !ok { fail std.sys.io(.TimedOut, "cancellable $kind/$task_id") }
-}
-
-priv fn proc_wait_task_status(cfg: ProcEnv, thread: str, kind: str, task_id: str, want_status: str) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.json.Bad } {
-    let ok = std.r#test.wait_until(std.time.seconds(5), std.time.millis(10)) {
-        let snap = proc_cli(cfg, ["tasks", thread.clone(), "--json"])?
-        let tc = std.json.Cursor.new(snap).field("tasks")?
-        while tc.next_elem()? is .Some(el) {
-            if el.field("kind")?.as_str()? == kind
-                && el.field("id")?.as_str()? == task_id
-                && el.field("status")?.as_str()? == want_status
-                && !el.field("cancellable")?.as_bool()?
-            {
-                return true
-            }
-        }
-        false
-    }?
-    if !ok { fail std.sys.io(.TimedOut, "task $kind/$task_id status $want_status") }
-}
-
-priv fn proc_wait_cancellable_tool(cfg: ProcEnv, thread: str, tool_id: str) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.json.Bad } {
-    proc_wait_cancellable_task(cfg, thread, "tool", tool_id)?
-}
-
-priv fn proc_wait_bg_notice(cfg: ProcEnv, thread: str, title: str) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.json.Bad } {
-    let ok = std.r#test.wait_until(std.time.seconds(5), std.time.millis(10)) {
-        let snap = proc_cli(cfg, ["tasks", thread.clone(), "--json"])?
-        let nc = std.json.Cursor.new(snap).field("notices")?
-        while nc.next_elem()? is .Some(el) {
-            if el.field("title")?.as_str()? == title && el.field("background")?.as_bool()? {
-                return true
-            }
-        }
-        false
-    }?
-    if !ok { fail std.sys.io(.TimedOut, "background notice $title") }
-}
+// Real-process tests for deferred agent questions (`viz questions`, `viz answer`)
+// and clean cancellation of orphaned pending questions across daemon restart.
+// (Background task cancellation, colliding IDs, race cancel, and session-switch
+// retirement are proven in `tools/lab/dst_tests.blood`.)
 
 @tag("process")
-test "questions, deferral, background tasks, cancellation, provenance, and literal slash pass-through" {
+test "deferred URL questions accept via viz answer and orphaned pending questions cancel cleanly across restart" {
     provide { ProcHost } {
         let dir = std.r#test.TempDir.with_prefix("vb-")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -76,69 +25,12 @@ test "questions, deferral, background tasks, cancellation, provenance, and liter
             let server = proc_start_server(cfg)?
             errdefer proc_abort_server(move server)
 
-            let t1 = proc_cli(cfg, ["thread", "create", "BgWork", "--model", "m1"])?.trim()
+            let t1 = proc_cli(cfg, ["thread", "create", "QuestionWork", "--model", "m1"])?.trim()
 
-            // Start running tool + notice + commands; cancel tool independently via viz tasks --cancel.
-            let holder_done = {
-                let holder = proc_follow(cfg, t1, "bg-work", "working")?
-                errdefer proc_abort_stream(move holder)
-                proc_wait_cancellable_tool(cfg, t1, "tool-bg")?
-
-                let snap = proc_cli(cfg, ["tasks", t1.clone(), "--json"])?
-                let sc = std.json.Cursor.new(snap)
-                let has_warn = false
-                let nc = sc.field("notices")?
-                while nc.next_elem()? is .Some(el) {
-                    if el.field("severity")?.as_str()? == "warning" && el.field("title")?.as_str()? == "cache warming" {
-                        has_warn = true
-                    }
-                }
-                assert(has_warn)
-                let has_review = false
-                let cc = sc.field("commands")?
-                while cc.next_elem()? is .Some(el) {
-                    if el.field("name")?.as_str()? == "review" { has_review = true }
-                }
-                assert(has_review)
-
-                let _ = proc_cli(cfg, ["tasks", t1.clone(), "--cancel", "tool-bg"])?
-                holder
-            }
-            proc_wait_stream_code(move holder_done, 0)?
-
-            proc_show_contains(cfg, t1, "working tool-cancelled\n[completed]")?
-            let after_cancel = proc_cli(cfg, ["tasks", t1.clone(), "--json"])?
-            let cancelled_ok = false
-            let ac_tasks = std.json.Cursor.new(after_cancel).field("tasks")?
-            while ac_tasks.next_elem()? is .Some(el) {
-                if el.field("id")?.as_str()? == "tool-bg" && el.field("status")?.as_str()? == "cancelled" && !el.field("cancellable")?.as_bool()? {
-                    cancelled_ok = true
-                }
-            }
-            assert(cancelled_ok)
-
-            // Emit unsolicited background output on m1, then switch model to m2:
-            // original-session notice stays attributed to m1/s1 and MUST NOT bleed into next prompt.
+            // Model switch on warm session works cleanly without bleeding unsolicited background output.
             assert(proc_cli(cfg, ["send", t1.clone(), "emit-after"])? == "done-m1\n")
-            proc_wait_bg_notice(cfg, t1, "unsolicited-from-m1")?
-
             let _ = proc_cli(cfg, ["thread", "set", t1.clone(), "--model", "m2"])?
             assert(proc_cli(cfg, ["send", t1.clone(), "after-switch"])? == "echo:after-switch\n")
-            let after_switch = proc_cli(cfg, ["tasks", t1.clone(), "--json"])?
-            let as_cur = std.json.Cursor.new(after_switch)
-            let provenance_ok = false
-            let as_nc = as_cur.field("notices")?
-            while as_nc.next_elem()? is .Some(el) {
-                if el.field("title")?.as_str()? == "unsolicited-from-m1" {
-                    assert(el.field("harness")?.as_str()? == "alpha")
-                    assert(el.field("model")?.as_str()? == "m1")
-                    assert(el.field("session_gen")?.as_u64()? == 1)
-                    provenance_ok = true
-                }
-            }
-            assert(provenance_ok)
-            // Advertised availableCommands preserved when reusing warm ACP session across model switch.
-            assert(proc_json_count(as_cur.field("commands")?)? == 2)
 
             // URL question accepted with --accept completes cleanly; second URL question left pending across restart.
             let url_res = proc_cli_raw(cfg, ["send", t1.clone(), "ask-url"])?
@@ -165,163 +57,5 @@ test "questions, deferral, background tasks, cancellation, provenance, and liter
             server
         }
         proc_shutdown_server(move s2, cfg, "")?
-    }
-}
-
-@tag("process")
-test "model switch from m1 to m2 retires previous generation tasks before worker eviction" {
-    provide { ProcHost } {
-        let dir = std.r#test.TempDir.with_prefix("vb-gen-")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let cfg = proc_make_env(dir.path())?
-        let bash = proc_bash()?
-
-        let persist_agent = std.path.join(cfg.root, "persist-agent")
-        let script = "#!$bash\n"
-        script.push("""
-while IFS= read -r line; do
-  id=$$(printf '%s' "$$line" | sed -n 's/.*"id":\\([0-9]*\\).*/\\1/p')
-  case "$$line" in
-    *'"method":"initialize"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":2,"info":{"name":"persist","version":"1"},"capabilities":{"session":{}}}}\\n' "$$id"
-      ;;
-    *'"method":"session/new"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s1","configOptions":[{"id":"model","category":"model","name":"Model","type":"select","currentValue":"m1","options":[{"value":"m1","name":"M1"},{"value":"m2","name":"M2"}]}]}}\\n' "$$id"
-      ;;
-    *'"method":"session/set_config_option"'*)
-      val=$$(printf '%s' "$$line" | sed -n 's/.*"value":"\\([^"]*\\)".*/\\1/p')
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[{"id":"model","category":"model","name":"Model","type":"select","currentValue":"%s","options":[{"value":"m1","name":"M1"},{"value":"m2","name":"M2"}]}]}}\\n' "$$id" "$$val"
-      ;;
-    *'"method":"session/prompt"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"messageId":"u1"}}\\n' "$$id"
-      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"state_update","state":"running"}}}\\n'
-      case "$$line" in
-        *start-bg*)
-          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"tool-m1","title":"Long bg task","status":"running"}}}\\n'
-          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{"type":"text","text":"started"}}}}\\n'
-          ;;
-        *)
-          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","messageId":"m2","content":{"type":"text","text":"switched"}}}}\\n'
-          ;;
-      esac
-      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}}}\\n'
-      ;;
-  esac
-done
-""")
-        proc_write_exec(persist_agent, script)?
-        let enc_agent = std.json.encode(persist_agent)
-        std.sys.write_text(
-            cfg.config,
-            "default_harness = \"alpha\"\n\n[sessions]\nidle_timeout = \"500ms\"\n\n[harnesses.alpha]\nprogram = $enc_agent\nacp_version = 2\nmodels = [\"m1\", \"m2\"]\ndefault_model = \"m1\"\n",
-        )?
-
-        let s = {
-            let server = proc_start_server(cfg)?
-            errdefer proc_abort_server(move server)
-
-            let t1 = proc_cli(cfg, ["thread", "create", "ModelRetire", "--model", "m1"])?.trim()
-            assert(proc_cli(cfg, ["send", t1.clone(), "start-bg"])? == "started\n")
-
-            // Verify background task is running and cancellable on m1.
-            proc_wait_cancellable_tool(cfg, t1, "tool-m1")?
-
-            // Switch to m2 with no new tasks, then wait for idle eviction.
-            let _ = proc_cli(cfg, ["thread", "set", t1.clone(), "--model", "m2"])?
-            assert(proc_cli(cfg, ["send", t1.clone(), "on-m2"])? == "switched\n")
-
-            let log_path = std.path.join(cfg.state, "logs/thread-$t1.jsonl")
-            let evicted = std.r#test.wait_until(std.time.seconds(5), std.time.millis(25)) {
-                let raw: Option<str> = try std.sys.Fs.read_text(log_path)
-                if raw is .Some(text) { text.contains("worker_evicted") } else { false }
-            }
-            assert(evicted)
-
-            // Zero running or cancellable tasks remain after switching model and evicting worker.
-            let tasks_json = proc_cli(cfg, ["tasks", t1.clone(), "--json"])?
-            let tc = std.json.Cursor.new(tasks_json).field("tasks")?
-            let saw_task = false
-            while tc.next_elem()? is .Some(el) {
-                saw_task = true
-                assert(el.field("status")?.as_str()? != "running")
-                assert(!(el.field("cancellable")?.as_bool()?))
-            }
-            assert(saw_task)
-            server
-        }
-        proc_shutdown_server(move s, cfg, "")?
-    }
-}
-
-@tag("process")
-test "colliding tool and terminal task IDs require explicit selector and race cancel preserves completed" {
-    provide { ProcHost } {
-        let dir = std.r#test.TempDir.with_prefix("vb-col-")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let cfg = proc_make_env(dir.path())?
-        let bash = proc_bash()?
-
-        let bg_agent = std.path.join(cfg.root, "bg-agent")
-        proc_write_exec(bg_agent, "#!$bash\nexec \"${cfg.agent_bin}\" --bg\n")?
-        let enc_bg = std.json.encode(bg_agent)
-        std.sys.write_text(
-            cfg.config,
-            "default_harness = \"alpha\"\n\n[harnesses.alpha]\nprogram = $enc_bg\nacp_version = 2\nmodels = [\"m1\"]\ndefault_model = \"m1\"\n",
-        )?
-
-        let s = {
-            let server = proc_start_server(cfg)?
-            errdefer proc_abort_server(move server)
-
-            let t1 = proc_cli(cfg, ["thread", "create", "Collide", "--model", "m1"])?.trim()
-            let collide_done = {
-                let holder = proc_follow(cfg, t1, "collide-tasks", "colliding")?
-                errdefer proc_abort_stream(move holder)
-                proc_wait_cancellable_task(cfg, t1, "tool", "shared-1")?
-                proc_wait_cancellable_task(cfg, t1, "terminal", "shared-1")?
-
-                // Bare ID is ambiguous across tool/shared-1 and terminal/shared-1 -> exit 3.
-                let _ = proc_cli_expect(cfg, ["tasks", t1.clone(), "--cancel", "shared-1"], 3)?
-
-                // Cancelling terminal/shared-1 cancels ONLY terminal/shared-1; tool/shared-1 stays running.
-                let _ = proc_cli(cfg, ["tasks", t1.clone(), "--cancel", "terminal/shared-1"])?
-                proc_wait_task_status(cfg, t1, "terminal", "shared-1", "cancelled")?
-                let mid = proc_cli(cfg, ["tasks", t1.clone(), "--json"])?
-                let tool_still_running = false
-                let mc = std.json.Cursor.new(mid).field("tasks")?
-                while mc.next_elem()? is .Some(el) {
-                    if el.field("kind")?.as_str()? == "tool"
-                        && el.field("id")?.as_str()? == "shared-1"
-                        && el.field("status")?.as_str()? == "running"
-                        && el.field("cancellable")?.as_bool()?
-                    {
-                        tool_still_running = true
-                    }
-                }
-                assert(tool_still_running)
-
-                // Now cancel tool/shared-1 explicitly; turn completes.
-                let _ = proc_cli(cfg, ["tasks", t1.clone(), "--cancel", "tool/shared-1"])?
-                holder
-            }
-            proc_wait_stream_code(move collide_done, 0)?
-            proc_wait_task_status(cfg, t1, "tool", "shared-1", "cancelled")?
-            proc_wait_task_status(cfg, t1, "terminal", "shared-1", "cancelled")?
-
-            // Race cancel: agent emits tool_call_update(completed) right before returning invalid_params error.
-            // Final state MUST be completed & non-cancellable (never resurrected to running).
-            let t2 = proc_cli(cfg, ["thread", "create", "RaceCancel", "--model", "m1"])?.trim()
-            let race_done = {
-                let holder = proc_follow(cfg, t2, "race-cancel", "racing")?
-                errdefer proc_abort_stream(move holder)
-                proc_wait_cancellable_task(cfg, t2, "tool", "race-1")?
-                let _ = proc_cli(cfg, ["tasks", t2.clone(), "--cancel", "tool/race-1"])?
-                holder
-            }
-            proc_wait_stream_code(move race_done, 0)?
-            proc_wait_task_status(cfg, t2, "tool", "race-1", "completed")?
-            server
-        }
-        proc_shutdown_server(move s, cfg, "")?
     }
 }

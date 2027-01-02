@@ -49,34 +49,6 @@ pub fn Client.issue(mut c: Client, move intent: viz.core.Intent) -> viz.core.Com
     command
 }
 
-pub fn Client.queued_items(c: Client, target: Option<viz.core.Target> = .None) -> Vec<viz.core.QueueItem> {
-    let out: Vec<viz.core.QueueItem> = []
-    for item in c.view.queue {
-        if target is .Some(t) && item.target != t { continue }
-        out.push(item.clone())
-    }
-    out
-}
-
-pub fn Client.watches(c: Client, subscriber: Option<viz.core.Target> = .None) -> Vec<viz.core.WatchInfo> {
-    let out: Vec<viz.core.WatchInfo> = []
-    for w in c.view.watches {
-        if subscriber is .Some(sub) && w.subscriber != sub { continue }
-        out.push(w.clone())
-    }
-    out
-}
-
-pub fn Client.timers(c: Client, scope: viz.core.Scope = .All) -> Vec<viz.core.TimerInfo> {
-    let out: Vec<viz.core.TimerInfo> = []
-    for t in c.view.timers {
-        if scope.includes(t.target) {
-            out.push(t.clone())
-        }
-    }
-    out
-}
-
 pub fn Client.disconnect(mut c: Client) {
     c.connected = false
     c.resync = true
@@ -118,13 +90,6 @@ pub fn Client.disposition(c: Client, id: viz.core.Operation) -> Option<viz.core.
     match c.resolved.get_view(id) {
         .Some(rec) => rec.disposition
         .None => .None
-    }
-}
-
-pub fn Client.taken_by(c: Client, id: viz.core.Operation) -> Vec<viz.core.TakenBackItem> {
-    match c.resolved.get_view(id) {
-        .Some(rec) => rec.taken.clone()
-        .None => []
     }
 }
 

@@ -26,17 +26,9 @@ test "cli.Value parsers validate domain constraints and reject NUL/overflow/empt
     for bad_m in ["", "   ", "-bad", "bad slug!", "a/b"] {
         assert((try viz.core.MachineName.parse(bad_m)).is_err())
     }
-
-    // timer add --at accepts both RFC3339 and epoch seconds and converts identically to ns.
-    let .Client { action: .Timer { action: .Add { when: .Some(.At(at_rfc)), .. } }, .. } = parse(["timer", "add", "1", "ping", "--at", "2027-01-01T00:00:00Z"]) else { assert(false); return }
-    let .Client { action: .Timer { action: .Add { when: .Some(.At(at_epoch)), .. } }, .. } = parse(["timer", "add", "1", "ping", "--at", "1798761600"]) else { assert(false); return }
-    assert(at_rfc.nanos == 1_798_761_600_000_000_000u64 && at_rfc.nanos == at_epoch.nanos)
-    assert_usage_error(["timer", "add", "1", "ping", "--at", "not-a-timestamp"])
-
-    assert(format_unix_ns_rfc3339(10800000000000) == "1970-01-01T03:00:00Z")
 }
 
-test "semantic flag conflicts, worktree/discord target rules, and relative dir refusals" {
+test "semantic flag conflicts, worktree target rules, relative dir refusals, and cut CLI commands" {
     // Positional hyphenated prompt & '-' stdin
     assert(parse(["run", "-leading-dash"]) is .Client { action: .Run { prompt: "-leading-dash", .. }, .. })
     assert(parse(["run", "-", "--detach"]) is .Client { action: .Run { prompt: "-", detach: true, .. }, .. })
@@ -49,7 +41,6 @@ test "semantic flag conflicts, worktree/discord target rules, and relative dir r
         ["show", "1", "--before", "9", "--after", "1"],
         ["show", "1", "--at", "9", "--turn", "1"],
         ["search", "x", "--thread", "1", "--project", "Atlas"],
-        ["usage", "--thread", "1", "--project", "Atlas"],
         ["project", "create", "d"],
         ["project", "create", "d", "--dir", "rel"],
         ["thread", "move", "1", "--dir", "rel"],
@@ -57,32 +48,29 @@ test "semantic flag conflicts, worktree/discord target rules, and relative dir r
         ["captain", "create", "Ops", "--dir", "rel"],
         ["answer", "2", "1"],
         ["answer", "2", "1", "--choose", "yes", "--decline"],
-        ["timer", "add", "1", "hi", "--at", "100", "--in", "5m"],
-        ["timer", "cancel", "1", "--id", "4", "--name", "standup"],
-        ["blob", "get", "not-a-digest"],
-        ["blob", "get", std.text.repeat("A", 64)],
         ["captain", "set", "2", "--platform", "discord:main", "--no-platform", "discord"],
-        ["watch", "3", "--all", "--any", "--from", "2"],
         ["wait", "3", "--all", "--any"],
         ["send", "1", "hi", "--reply", "99"],
         ["send", "1", "hi", "--profile", "ops"],
-        ["discord", "send", "123", "hi", "--queue"],
-        ["discord", "send", "123", "hi", "--detach"],
-        ["discord", "send", "0", "hi"],
-        ["discord", "read", "0"],
-        ["discord", "read", "123", "--limit", "0"],
-        ["discord", "read", "123", "--limit", "101"],
-        ["discord", "read", "not-a-snowflake"],
-        ["discord", "react", "123", "0", "✅"],
-        ["read", "discord:123"],
-        ["react", "discord:123", "1", "✅"],
+        // Wave P3 cut agent-only CLI subcommands (zero backwards compatibility):
+        ["discord", "send", "123", "hi"],
+        ["discord", "read", "123"],
+        ["discord", "react", "123", "1", "✅"],
+        ["queue", "list"],
+        ["tasks", "1"],
+        ["usage"],
+        ["timer", "list"],
+        ["watch", "3", "--from", "2"],
+        ["message", "2", "hi", "--from", "1"],
+        ["blob", "gc"],
+        ["bot", "create", "Legacy"],
+        ["server", "connectors"],
     ]
     for bad in bad_args {
         assert_usage_error(bad)
     }
-    // `viz send` is strictly thread-only; thread titles with colons parse directly as .Thread.
+    // `viz send` is strictly thread-only; thread titles with colons parse directly as .Name.
     assert(parse(["send", "fix: auth", "hi"]) is .Client { action: .Send { thread: .Name("fix: auth"), .. }, .. })
-    assert(parse(["discord", "read", "123", "--limit", "100"]) is .Client { action: .Discord { action: .Read { .. } }, .. })
 
     // Wave P1: Captain subcommands, --crew-instructions, --platform, --activity, and server platforms.
     assert(parse(["captain", "create", "Ops", "--crew-instructions", "Always write tests", "--platform", "discord:main"]) is .Client {
@@ -99,9 +87,6 @@ test "semantic flag conflicts, worktree/discord target rules, and relative dir r
     assert(parse(["captain", "give-back", "2"]) is .Client { action: .Captain { action: .GiveBack { .. } }, .. })
     assert(parse(["show", "1", "--activity"]) is .Client { action: .Show { activity: true, .. }, .. })
     assert(parse(["server", "platforms"]) is .Client { action: .Server { action: .Platforms }, .. })
-    // Legacy `bot` and `server connectors` are rejected with zero backwards compatibility.
-    assert_usage_error(["bot", "create", "Legacy"])
-    assert_usage_error(["server", "connectors"])
 }
 
 test "VIZ_THREAD defaults read/spawn commands, rejects mutations without target, and isolates remote --machine" {
@@ -109,10 +94,9 @@ test "VIZ_THREAD defaults read/spawn commands, rejects mutations without target,
     assert(parse(["run", "child"], caller) is .Client { action: .Run { parent: .Some(.Id(42)), .. }, .. })
     assert(parse(["run", "root", "--root"], caller) is .Client { action: .Run { parent: .None, .. }, .. })
     assert(parse(["show"], caller) is .Client { action: .Show { thread: .Some(.Id(42)), .. }, .. })
-    assert(parse(["watch", "3", "4"], caller) is .Client { action: .Watch { action: .Add { from: .Some(.Id(42)), .. } }, .. })
-    assert(parse(["message", "2", "hi"], caller) is .Client { action: .Message { from: .Some(.Id(42)), to: .Id(2), text: "hi" }, .. })
+    assert(parse(["mcp"], caller) is .Mcp { thread: .Some(PositiveId { value: 42 }) })
 
-    let need_explicits: Vec<Vec<str>> = [["send", "-"], ["stop"], ["stop", "--tree"], ["queue", "take"], ["thread", "delete"], ["timer", "cancel", "--id", "4"]]
+    let need_explicits: Vec<Vec<str>> = [["send", "-"], ["stop"], ["stop", "--tree"], ["thread", "delete"]]
     for need_explicit in need_explicits {
         assert_usage_error(need_explicit, caller)
     }
@@ -121,10 +105,8 @@ test "VIZ_THREAD defaults read/spawn commands, rejects mutations without target,
     let bad = CallerEnv.from_raw(.Some("invalid"))
     assert(CallerEnv.from_raw(.None) == .Absent && CallerEnv.from_raw(.Some("")) == .Absent)
     assert(parse(["show", "6"], bad) is .Client { action: .Show { thread: .Some(.Id(6)), .. }, .. })
-    assert(parse(["discord", "send", "--profile", "ops", "123", "hi"], bad) is .Client { action: .Discord { action: .Send { .. } }, caller: .None, .. })
-    assert(parse(["discord", "read", "--profile", "ops", "123"], bad) is .Client { action: .Discord { action: .Read { .. } }, caller: .None, .. })
-    assert(parse(["discord", "react", "--profile", "ops", "123", "456", "ok"], bad) is .Client { action: .Discord { action: .React { .. } }, caller: .None, .. })
-    let consulted_cmds: Vec<Vec<str>> = [["show"], ["run", "hi"], ["run", "hi", "--worktree"], ["watch", "3"], ["message", "2", "hi"], ["discord", "send", "123", "hi"], ["discord", "read", "123"], ["discord", "react", "123", "456", "ok"]]
+    assert(parse(["mcp", "--thread", "6"], bad) is .Mcp { thread: .Some(PositiveId { value: 6 }) })
+    let consulted_cmds: Vec<Vec<str>> = [["show"], ["run", "hi"], ["run", "hi", "--worktree"], ["mcp"]]
     for consulted in consulted_cmds {
         let .Output { code, stdout, stderr } = parse(consulted, bad) else { assert(false); return }
         assert(code == 2 && stdout.is_empty() && stderr.contains("invalid VIZ_THREAD 'invalid'"))
@@ -151,20 +133,7 @@ test "VIZ_THREAD defaults read/spawn commands, rejects mutations without target,
     }
 }
 
-test "Platform terminal-safe rendering, stdin decoding, literal slash prompts, wait deleted, and exit codes" {
-    let rendered = render_discord_messages_human([viz.core.DiscordMessage {
-        id: viz.core.DiscordMessageId.parse(42u64)?,
-        channel_id: viz.core.DiscordChannelId.parse(300u64)?,
-        author_id: viz.core.DiscordUserId.parse(200u64)?,
-        author_name: "Mallory\x1b[31m",
-        timestamp: "2026-06-01T10:00:00Z",
-        content: "line1\x1b]0;pwn\x07\n[msg:999] spoofed\u{009B}2J",
-        reply_to: .None,
-        attachment_names: ["evil\x1b.txt"],
-    }])
-    assert(!rendered.contains("\x1b") && !rendered.contains("\x07") && !rendered.contains("\u{009B}"))
-    assert(rendered.contains("\\x1b") && rendered.contains("\n    [msg:999] spoofed"))
-
+test "stdin decoding, literal slash prompts, wait deleted, and exit codes" {
     let client = viz.core.client.Client.new(viz.core.SessionId { value: 9 }, viz.core.Machine { value: 1 })
     assert(plan_thread_target(client, .None, .None, .None)? == PlannedThread { project_id: .None, parent_thread: .None, parent_cwd: .None, title: "" })
     let bad_proj: Option<PlannedThread> = try plan_thread_target(client, .Some(.Name("missing")), .None, .None)

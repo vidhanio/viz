@@ -27,13 +27,6 @@ priv struct QuestionPendingRunJson {
 }
 
 @derive(std.Json)
-priv struct TasksOutputJson {
-    priv tasks: Vec<viz.core.BackgroundTask>
-    priv notices: Vec<viz.core.NoticeEntry>
-    priv commands: Vec<viz.core.AgentCommandInfo>
-}
-
-@derive(std.Json)
 priv struct AnswerResultJson {
     priv project: Option<u64>
     priv thread: u64
@@ -237,73 +230,4 @@ fn answer_command(
             kind,
         })?
     }
-}
-
-priv fn collect_tasks_output(c: viz.core.client.Client, target: Option<viz.core.Target>) -> TasksOutputJson {
-    TasksOutputJson {
-        tasks: c.background_tasks(target),
-        notices: c.notices(target),
-        commands: c.available_commands(target),
-    }
-}
-
-priv fn format_provenance(harness: Option<viz.core.HarnessName>, model: Option<viz.core.ModelName>, session_gen: viz.core.SessionGen) -> str {
-    match (harness, model) {
-        (.Some(h), .Some(m)) => "${h.value}/${m.value}#s${session_gen.value}"
-        (.Some(h), .None) => "${h.value}#s${session_gen.value}"
-        (.None, .Some(m)) => "${m.value}#s${session_gen.value}"
-        (.None, .None) => "#s${session_gen.value}"
-    }
-}
-
-priv fn write_tasks_human(data: TasksOutputJson) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let out = std.io.StdoutWriter.new()
-    if !data.tasks.is_empty() {
-        out.write_str("Tasks:\n")?
-        for t in data.tasks {
-            let bg = if t.background { " bg" } else { "" }
-            let cancel_tag = if t.cancellable { " [cancellable]" } else { "" }
-            let prov = format_provenance(t.harness, t.model, t.session_gen)
-            out.write_str("  thread ${t.target.thread.value}  ${t.kind.as_str()}/${t.id.value}  [${t.status.as_str()}$bg]  ${t.title}  ($prov)$cancel_tag\n")?
-        }
-    }
-    if !data.notices.is_empty() {
-        out.write_str("Notices:\n")?
-        for n in data.notices {
-            let bg = if n.background { " bg" } else { "" }
-            let prov = format_provenance(n.harness, n.model, n.session_gen)
-            out.write_str("  thread ${n.target.thread.value}  [${n.severity.as_str()}$bg]  ${n.title}  ($prov)\n")?
-        }
-    }
-    if !data.commands.is_empty() {
-        out.write_str("Commands:\n")?
-        for cmd in data.commands {
-            out.write_str("  thread ${cmd.target.thread.value}  /${cmd.name}  ${cmd.description}\n")?
-        }
-    }
-    out.finish()?
-}
-
-fn tasks_command(thread: Option<TargetRef>, cancel: Option<viz.core.TaskSelector>, json: bool, mut link: viz.runtime.HttpClient, mut c: viz.core.client.Client) needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Dns } fails { NotFound, viz.runtime.ClientFailure, std.sys.IoError } {
-    if cancel is .Some(selector) {
-        let .Some(thread_ref) = thread else { fail NotFound {} }
-        let t = c.locate(thread_ref.as_key())?
-        let cmd = c.issue(.CancelTask { thread: t.thread, task: selector.clone() })
-        link.perform(mut c, cmd)?
-        link.sync_snapshot(mut c)?
-        if json {
-            write_json_line(collect_tasks_output(c, .Some(t)))?
-        }
-        return
-    }
-    let filter: Option<viz.core.Target> = match thread {
-        .Some(key) => .Some(c.locate(key.as_key())?)
-        .None => .None
-    }
-    let data = collect_tasks_output(c, filter)
-    if json {
-        write_json_line(data)?
-        return
-    }
-    write_tasks_human(data)?
 }

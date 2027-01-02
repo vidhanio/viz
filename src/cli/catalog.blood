@@ -541,3 +541,68 @@ fn thread_command(action: ThreadAction, json: bool, mut link: viz.runtime.HttpCl
         .Delete { thread, confirm } => delete_target(thread, confirm, .Thread, if json { .Json } else { .Plain }, mut link, mut c, machine)?
     }
 }
+
+@derive(std.Json)
+priv struct StopResultJson {
+    priv project: Option<u64>
+    priv thread: u64
+    priv tree: bool
+    priv stopped: bool
+    priv halted: Vec<viz.core.HaltedGroup> = []
+}
+
+@derive(Copy, Eq)
+enum StopScope {
+    Thread
+    Tree
+}
+
+priv fn format_slots_suffix(slots: [viz.core.AttachmentSlot]) -> str {
+    if slots.is_empty() { return "" }
+    let parts: Vec<str> = []
+    for s in slots {
+        parts.push("@${s.position}:${s.blob.filename}")
+    }
+    "  [${std.text.join(parts, ", ")}]"
+}
+
+fn thread_meta(c: viz.core.client.Client, target: viz.core.Target) -> (str, bool) {
+    for conv in c.snapshot().catalog.threads {
+        if conv.target == target {
+            return (conv.title.clone(), conv.halted)
+        }
+    }
+    ("Thread ${target.thread.value}", false)
+}
+
+fn write_stop_output(
+    c: viz.core.client.Client,
+    target: viz.core.Target,
+    scope: StopScope,
+    op: viz.core.Operation,
+    json: bool,
+) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let halted = c.halted_by(op)
+    if json {
+        write_json_line(StopResultJson {
+            project: target.project_u64(),
+            thread: target.thread.value,
+            tree: scope == .Tree,
+            stopped: true,
+            halted,
+        })?
+        return
+    }
+    if halted.is_empty() { return }
+    let out = std.io.StdoutWriter.new()
+    for g in halted {
+        let g_tid = g.target.thread.value
+        let (title, _) = thread_meta(c, g.target)
+        out.write_str("thread $g_tid ($title) [halted]\n")?
+        for item in g.items {
+            let att_tag = format_slots_suffix(item.attachments.view_of())
+            out.write_str("  #${item.id.value}  ${item.prompt}$att_tag\n")?
+        }
+    }
+    out.finish()?
+}

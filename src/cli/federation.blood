@@ -656,15 +656,14 @@ fn run_on_machine(
     json: bool,
     state_dir: str,
     config_path: str,
-    caller: Option<PositiveId> = .None,
 ) -> u8 needs { http.Tls, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
     let targets = match load_machine_targets(state_dir, config_path) { .Ok(t) => t, .Err(code) => return code }
     let lower_target = std.text.ascii_lower_str(machine_name.value)
     for t in targets {
         if std.text.ascii_lower_str(t.name.value) != lower_target { continue }
         return match t.endpoint {
-            .Local { socket } => run_action(action, socket, json, .Some(t.id), caller)?
-            .Http { .. } | .Ssh { .. } => dispatch_action(action, t.endpoint, .Some(t.id), .Some(t.name.clone()), json, caller)?
+            .Local { socket } => run_action(action, socket, json, .Some(t.id))?
+            .Http { .. } | .Ssh { .. } => dispatch_action(action, t.endpoint, .Some(t.id), .Some(t.name.clone()), json)?
         }
     }
     std.sys.Stdio.eprintln("unknown machine '${machine_name.value}' (configure [machines.${machine_name.value}] in $config_path)")

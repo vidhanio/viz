@@ -70,7 +70,6 @@ priv fn wait_deadline_remaining(deadline: Option<u64>) -> Option<u64> needs { st
 
 priv fn execute(
     move action: Action,
-    caller: Option<PositiveId>,
     json: bool,
     deadline: Option<u64>,
     mut link: viz.runtime.HttpClient,
@@ -82,7 +81,7 @@ priv fn execute(
         .Some(rem) => { let _ = link.connect(mut client, rem)? }
         .None => { let _ = link.connect(mut client)? }
     }
-    if !(action is .Blob { .. } | .Server { action: .Platforms } | .Discord { .. }) {
+    if !(action is .Server { action: .Platforms }) {
         match wait_deadline_remaining(deadline) {
             .Some(0u64) => fail .Transport(.TimedOut)
             .Some(rem) => link.sync_snapshot(mut client, rem)?
@@ -102,19 +101,6 @@ priv fn execute(
             let mode: SubmitMode = if queue { .Queue } else { .Steer }
             return follow(thread.as_key(), move text, attach.view_of(), FollowOptions { mode, detach, json }, mut link, mut client, machine)?
         }
-        .Discord { action: d } => match d {
-            .Send { channel, profile, reply, text, attach } => {
-                return discord_send_command(channel, profile, caller, reply, resolve_prompt(move text), attach.view_of(), json, mut link)?
-            }
-            .Read { channel, profile, limit, before } => {
-                let effective_limit = limit ?? viz.core.DiscordReadLimit.default_page()
-                return discord_read_command(channel, profile, caller, effective_limit, before, json, mut link)?
-            }
-            .React { channel, profile, message, emoji } => {
-                return discord_react_command(channel, profile, caller, message, emoji, json, mut link)?
-            }
-        }
-        .Queue { action: q } => queue_command(q, json, mut link, mut client)?
         .Questions { thread, next } => questions_command(thread, next, if json { .Json } else { .Plain }, mut client, machine)?
         .Answer { thread, question, choose, field, accept, decline } => {
             let input: AnswerInput = if choose is .Some(opt) { .Choose(opt) }
@@ -124,7 +110,6 @@ priv fn execute(
                 else { fail .Denied(.Invalid) }
             answer_command(thread, question, input, json, mut link, mut client)?
         }
-        .Tasks { thread, cancel } => tasks_command(thread, cancel, json, mut link, mut client)?
         .Stop { thread, tree } => {
             let t = client.locate(thread.as_key())?
             let cmd = if tree {
@@ -147,24 +132,13 @@ priv fn execute(
         }
         .List { project, tree, archived, .. } => list_command(ListArgs { project, tree, include_archived: archived }, json, mut client)?
         .Models { harness } => models_command(harness, json, mut client)?
-        .Usage { thread, project } => {
-            let scope: TargetScope = if thread is .Some(k) { .Thread(k) } else if project is .Some(k) { .Project(k) } else { .All }
-            usage_command(scope, json, mut link, mut client)?
-        }
         .Project { action: p } => project_command(p, json, mut link, mut client, machine)?
         .Thread { action: th } => thread_command(th, json, mut link, mut client, machine)?
-        .Timer { action: tm } => timer_command(tm, json, mut link, mut client)?
         .Captain { action: cap } => captain_command(cap, json, mut link, mut client)?
-        .Watch { action: w } => watch_command(w, json, mut link, mut client)?
         .Wait { targets, mode, brief, .. } => {
             let wait_mode: WaitMode = mode ?? .All
             return wait_command(targets, wait_mode, brief, if json { .Json } else { .Plain }, deadline, mut link, mut client)?
         }
-        .Message { from, to, text } => {
-            let .Some(resolved_from) = from else { fail NotFound {} }
-            message_command(resolved_from, to, text, json, mut link, mut client)?
-        }
-        .Blob { action: bl } => return blob_command(bl, json, mut link)?
         .Server { action: .Platforms } => platforms_command(json, mut link)?
         .Server { .. } | .Mcp { .. } | .Machines | .Completions { .. } => fail .Denied(.Invalid)
     }
@@ -259,7 +233,6 @@ priv fn make_cli_client(session: viz.core.SessionId, expected_machine: Option<vi
 
 priv fn run_on_peer(
     move action: Action,
-    caller: Option<PositiveId>,
     move link: viz.runtime.HttpClient,
     expected_machine: Option<viz.core.Machine>,
     machine: Option<viz.core.MachineName>,
@@ -273,7 +246,7 @@ priv fn run_on_peer(
     let client = make_cli_client(viz.core.SessionId { value: std.bytes.load_u64_be(seed, 0) }, expected_machine)
     defer viz.runtime.HttpClient.close(move link)
     let deadline: Option<u64> = wait_meta.map { move m => m.0 }
-    try { execute(move action, caller, json, deadline, mut link, mut client, machine)? } catch {
+    try { execute(move action, json, deadline, mut link, mut client, machine)? } catch {
         Exit { code } => code
         NotFound {} => {
             std.sys.Stdio.eprintln("unknown or ambiguous target, or invalid number. Use a unique name or a positive ID")
@@ -498,7 +471,6 @@ priv fn dispatch_action(
     expected_machine: Option<viz.core.Machine>,
     machine_name: Option<viz.core.MachineName>,
     json: bool,
-    caller: Option<PositiveId>,
 ) -> u8 needs { http.Tls, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
     let ready_action = try { prepare_action_prompt(action.clone())? } catch {
         Exit { code } => return code
@@ -528,7 +500,7 @@ priv fn dispatch_action(
             }
         }
     }
-    run_on_peer(move ready_action, caller, move link, expected_machine, machine_name, json, wait_meta)?
+    run_on_peer(move ready_action, move link, expected_machine, machine_name, json, wait_meta)?
 }
 
 /// Execute a validated client action against the given local Unix socket path.
@@ -537,7 +509,6 @@ fn run_action(
     socket: str,
     json: bool = false,
     expected_machine: Option<viz.core.Machine> = .None,
-    caller: Option<PositiveId> = .None,
 ) -> u8 needs { http.Tls, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
-    dispatch_action(action, .Local { socket: socket.clone() }, expected_machine, .None, json, caller)?
+    dispatch_action(action, .Local { socket: socket.clone() }, expected_machine, .None, json)?
 }
