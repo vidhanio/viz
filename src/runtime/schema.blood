@@ -1,18 +1,19 @@
 namespace viz.runtime
 
-// Direct relational STRICT SQLite schema v7 (`viz_relational_v7`).
+// Direct relational STRICT SQLite schema v8 (`viz_relational_v8`).
 // Uniform INTEGER server-assigned IDs, optional projects (nullable threads.project_id),
 // normalized connector_bindings (1:1 per kind/profile on persistent Lead/Bot threads),
 // normalized child tables deriving project ownership strictly via JOIN threads through
-// FOREIGN KEY ... ON DELETE CASCADE, owner-specific FK attachment tables (with non-blocking
-// receipt_item_attachments digests so taken-back/halted blobs can be GC'd), single-write
+// FOREIGN KEY ... ON DELETE CASCADE, owner-specific FK attachment tables (preserving per-occurrence
+// mime/filename with non-blocking receipt_item_attachments digests so taken-back/halted blobs can
+// be GC'd), session continuity watermarks (last_turn, instructions_delivered), single-write
 // streaming (entries is the authoritative assistant output store with monotonic cursor),
 // partial unique active-turn index, XOR receipt CHECK with typed allocated/disposition,
 // thread_usage persistence, lean 3-state queue, and direct SQLite substring search.
 // Decimal TEXT is kept only for caller-supplied u64 IDs (machine, instance, session, sequence)
 // that can exceed i64::MAX.
-priv const SCHEMA_FORMAT: u64 = 7
-priv const MIGRATION_NAME: str = "viz_relational_v7"
+priv const SCHEMA_FORMAT: u64 = 8
+priv const MIGRATION_NAME: str = "viz_relational_v8"
 
 priv const SCHEMA: str = """
 CREATE TABLE head (
@@ -171,6 +172,8 @@ CREATE TABLE sessions (
     acp_version INTEGER NOT NULL,
     session_id TEXT NOT NULL,
     updated_version INTEGER NOT NULL,
+    last_turn INTEGER NOT NULL DEFAULT 0,
+    instructions_delivered INTEGER NOT NULL DEFAULT 0 CHECK (instructions_delivered IN (0, 1)),
     PRIMARY KEY (thread_id, harness)
 ) STRICT;
 CREATE TABLE thread_usage (
@@ -236,6 +239,8 @@ CREATE TABLE entry_attachments (
     ord INTEGER NOT NULL,
     position INTEGER NOT NULL,
     digest TEXT NOT NULL REFERENCES blobs(digest),
+    mime TEXT NOT NULL,
+    filename TEXT NOT NULL,
     PRIMARY KEY (entry_cursor, ord)
 ) STRICT;
 CREATE INDEX entry_attachments_by_digest ON entry_attachments(digest);
@@ -244,6 +249,8 @@ CREATE TABLE turn_attachments (
     ord INTEGER NOT NULL,
     position INTEGER NOT NULL,
     digest TEXT NOT NULL REFERENCES blobs(digest),
+    mime TEXT NOT NULL,
+    filename TEXT NOT NULL,
     PRIMARY KEY (turn_revision, ord)
 ) STRICT;
 CREATE INDEX turn_attachments_by_digest ON turn_attachments(digest);
@@ -252,6 +259,8 @@ CREATE TABLE queue_attachments (
     ord INTEGER NOT NULL,
     position INTEGER NOT NULL,
     digest TEXT NOT NULL REFERENCES blobs(digest),
+    mime TEXT NOT NULL,
+    filename TEXT NOT NULL,
     PRIMARY KEY (queue_id, ord)
 ) STRICT;
 CREATE INDEX queue_attachments_by_digest ON queue_attachments(digest);

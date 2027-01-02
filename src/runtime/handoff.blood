@@ -20,6 +20,7 @@ pub struct HandoffInput {
     pub to_harness: str
     pub original_goal: str
     pub recent_turns: Vec<TurnDigest>
+    pub incremental: bool = false
 }
 
 @derive(Eq)
@@ -55,19 +56,25 @@ priv fn TurnDigest.format(t: TurnDigest) -> str {
 // Builds a deterministic handoff summary from the thread's original goal and prior turns.
 pub fn build_handoff(input: HandoffInput) -> HandoffSummary {
     let turn_lines: Vec<str> = []
-    let seen_turns: Vec<TurnDigest> = []
+    let seen_revs = Set.new<u64>()
     for t in input.recent_turns {
-        if !seen_turns.contains(t) {
-            seen_turns.push(t.clone())
+        if seen_revs.insert(t.revision.value) {
             turn_lines.push(t.format())
         }
     }
     let header = format_header(input.reason, input.from_harness, input.to_harness)
-    let goal = if input.original_goal.is_empty() { "\n## Original Goal\n(none)\n" } else { "\n## Original Goal\n${input.original_goal}\n" }
-    let turns_sec = if turn_lines.is_empty() {
-        "\n## Recent Work\n(none)\n"
+    let goal = if input.incremental {
+        ""
+    } else if input.original_goal.is_empty() {
+        "\n## Original Goal\n(none)\n"
     } else {
-        let out = "\n## Recent Work\n"
+        "\n## Original Goal\n${input.original_goal}\n"
+    }
+    let section_title = if input.incremental { "Intervening Work" } else { "Recent Work" }
+    let turns_sec = if turn_lines.is_empty() {
+        "\n## $section_title\n(none)\n"
+    } else {
+        let out = "\n## $section_title\n"
         for line in turn_lines { out.push(line) }
         out
     }
@@ -83,10 +90,35 @@ pub fn compose_prompt(handoff: Option<HandoffSummary>, next_prompt: str) -> str 
     }
 }
 
+// Returns true when `prompt` begins with a literal agent slash command token rather than
+// a POSIX filesystem path (e.g. `/tmp/report.txt` or `/.env`).
+pub fn is_literal_slash_command(prompt: str, advertised: [str] = []) -> bool {
+    if !prompt.starts_with("/") { return false }
+    let bytes: [u8] = prompt
+    let end = bytes.len()
+    for i in 1u64..bytes.len() {
+        let b = bytes[i]
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            end = i
+            break
+        }
+    }
+    if end <= 1u64 { return false }
+    let cmd = prompt[1u64..end]
+    if !advertised.is_empty() {
+        for name in advertised {
+            if name == cmd { return true }
+        }
+        return false
+    }
+    if !std.text.is_ascii_alpha(cmd.byte(0)) { return false }
+    !cmd.contains("/") && !cmd.contains(".")
+}
+
 // Prepends bot/lead instructions ahead of the initial prompt on a fresh session.
 pub fn compose_instructions(instructions: str, prompt: str) -> str {
     let trimmed = instructions.trim()
-    if trimmed.is_empty() || prompt.starts_with("/") {
+    if trimmed.is_empty() {
         return prompt.clone()
     }
     "## Instructions\n$trimmed\n\n$prompt"
@@ -109,18 +141,20 @@ priv fn flush_turn(mut digests: Vec<TurnDigest>, rev: u64, prompt: str, reply: s
 }
 
 // Reads the initial prompt (`original_goal`) and prior turns for `target` strictly before
-// `exclude_rev` and within active context (`entry >= context_since`) in chronological order.
+// `exclude_rev`, strictly after `after_rev`, and within active context (`entry >= context_since`)
+// in chronological order.
 fn load_turn_digests(
     target: viz.core.Target,
     exclude_rev: viz.core.Revision,
     context_since: viz.core.EntryPos = viz.core.EntryPos { value: 0 },
+    after_rev: u64 = 0,
 ) -> (str, Vec<TurnDigest>) needs { sql.Db } fails { sql.Error } {
     let tid = target.thread.value
     let exclude = exclude_rev.value
     let since = context_since.value
     let prompt_k = EntryKind.as_str(.Prompt)
     let original_goal = sql"SELECT body FROM entries WHERE thread_id=$tid AND turn < $exclude AND entry >= $since AND kind=$prompt_k AND body <> '' ORDER BY turn ASC, entry ASC LIMIT 1".scalar_opt<str>()? ?? ""
-    let rows = sql"SELECT turn, kind, body FROM entries WHERE thread_id=$tid AND turn < $exclude AND entry >= $since ORDER BY turn ASC, entry ASC".query_as<TurnEntryRow>()?
+    let rows = sql"SELECT turn, kind, body FROM entries WHERE thread_id=$tid AND turn < $exclude AND turn > $after_rev AND entry >= $since ORDER BY turn ASC, entry ASC".query_as<TurnEntryRow>()?
     if rows.is_empty() {
         return (original_goal, [])
     }

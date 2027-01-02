@@ -436,31 +436,62 @@ priv fn Runtime.close_retired(
     }
 }
 
-priv fn build_wire_prompt(
+priv enum WorkerCompat {
+    Reuse { model_changed: bool, effort_changed: bool }
+    Evict(str)
+}
+
+priv fn Worker.compatibility(
+    w: Worker,
+    harness_name: str,
+    program: str,
+    pinned: Option<acp.Version>,
+    instructions: str,
+    model_name: Option<str>,
+    effort_name: Option<str>,
+) -> WorkerCompat {
+    let version_mismatch = if pinned is .Some(pv) { w.version != pv } else { false }
+    let instructions_changed = w.instructions != instructions
+    let model_cleared = w.model_name.is_some() && model_name.is_none()
+    let effort_cleared = w.effort_name.is_some() && effort_name.is_none()
+    if w.harness_name != harness_name
+        || w.program != program
+        || version_mismatch
+        || instructions_changed
+        || model_cleared
+        || effort_cleared
+    {
+        return .Evict(if instructions_changed { "instructions_changed" } else { "switched" })
+    }
+    .Reuse {
+        model_changed: w.model_name != model_name,
+        effort_changed: w.effort_name != effort_name,
+    }
+}
+
+priv fn build_pending_handoff(
     target: viz.core.Target,
     revision: viz.core.Revision,
     context_since: viz.core.EntryPos,
-    prompt: str,
+    after_rev: u64,
+    incremental: bool,
     reason: HandoffReason,
     from_harness: Option<str>,
     to_harness: str,
-) -> str needs { sql.Db, std.Log } {
-    if prompt.starts_with("/") {
-        return prompt.clone()
-    }
-    let .Ok((original_goal, recent_turns)) = try load_turn_digests(target, revision, context_since) else {
+) -> Option<HandoffSummary> needs { sql.Db, std.Log } {
+    let .Ok((original_goal, recent_turns)) = try load_turn_digests(target, revision, context_since, after_rev) else {
         std.Log.warn("failed to load handoff turn digests", [.Uint("thread", target.thread.value)])
-        return prompt.clone()
+        return .None
     }
-    if recent_turns.is_empty() { return prompt.clone() }
-    let summary = build_handoff(HandoffInput {
+    if recent_turns.is_empty() { return .None }
+    .Some(build_handoff(HandoffInput {
         reason,
         from_harness: from_harness.clone(),
         to_harness: to_harness.clone(),
         original_goal,
         recent_turns,
-    })
-    compose_prompt(.Some(summary), prompt)
+        incremental,
+    }))
 }
 
 priv fn load_attachment_bytes(blobs: BlobStore, attachments: [viz.core.AttachmentSlot]) -> Map<viz.core.BlobDigest, Vec<u8>> needs { std.sys.Fs } {
@@ -552,18 +583,13 @@ fn Runtime.dispatch(
             if workers[i].target == item.target { index = i }
         }
         if index < workers.len_linear() {
-            let version_mismatch = if item.pinned is .Some(pv) { workers[index].version != pv } else { false }
-            let instructions_changed = workers[index].instructions != item.instructions
-            let model_cleared = workers[index].model_name.is_some() && item.model_name.is_none()
-            let effort_cleared = workers[index].effort_name.is_some() && item.effort_name.is_none()
-            let reusable = workers[index].harness_name == item.harness_name
-                && workers[index].program == item.program
-                && !version_mismatch
-                && !instructions_changed
-                && !model_cleared
-                && !effort_cleared
-            if reusable && (workers[index].cancelling_task.is_some() || workers[index].protocol.has_side_pending()) {
-                continue
+            if Worker.compatibility(
+                workers[index], item.harness_name, item.program, item.pinned,
+                item.instructions, item.model_name, item.effort_name,
+            ) is .Reuse { .. } {
+                if workers[index].cancelling_task.is_some() || workers[index].protocol.has_side_pending() {
+                    continue
+                }
             }
         }
         progressed = true
@@ -580,41 +606,34 @@ fn Runtime.dispatch(
         }
         let session_switched = false
         if index < workers.len_linear() {
-            let version_mismatch = if item.pinned is .Some(pv) { workers[index].version != pv } else { false }
-            let instructions_changed = workers[index].instructions != item.instructions
-            let model_changed = workers[index].model_name != item.model_name
-            let effort_changed = workers[index].effort_name != item.effort_name
-            let model_cleared = workers[index].model_name.is_some() && item.model_name.is_none()
-            let effort_cleared = workers[index].effort_name.is_some() && item.effort_name.is_none()
-            if workers[index].harness_name != item.harness_name
-                || workers[index].program != item.program
-                || version_mismatch
-                || instructions_changed
-                || model_cleared
-                || effort_cleared
-            {
-                session_switched = true
-                let reason = if instructions_changed { "instructions_changed" } else { "switched" }
-                r.evict_worker(mut workers, mut pool, mut ops, index, .Stopped, reason, wall_now)?
-                index = workers.len_linear()
-            } else {
-                if model_changed {
+            match Worker.compatibility(
+                workers[index], item.harness_name, item.program, item.pinned,
+                item.instructions, item.model_name, item.effort_name,
+            ) {
+                .Evict(reason) => {
                     session_switched = true
-                    let old_gen = workers[index].session_gen
-                    r.store.state.retire_session_tasks(item.target, old_gen, wall_now)
-                    r.store.state.clear_commands(item.target)
-                    workers[index].session_gen = viz.core.SessionGen { value: next_session_gen }
-                    next_session_gen += 1
+                    r.evict_worker(mut workers, mut pool, mut ops, index, .Stopped, reason, wall_now)?
+                    index = workers.len_linear()
                 }
-                if model_changed || effort_changed {
-                    workers[index].model_name = item.model_name.clone()
-                    workers[index].effort_name = item.effort_name.clone()
+                .Reuse { model_changed, effort_changed } => {
+                    if model_changed {
+                        session_switched = true
+                        let old_gen = workers[index].session_gen
+                        r.store.state.retire_session_tasks(item.target, old_gen, wall_now)
+                        r.store.state.clear_commands(item.target)
+                        workers[index].session_gen = viz.core.SessionGen { value: next_session_gen }
+                        next_session_gen += 1
+                    }
+                    if model_changed || effort_changed {
+                        workers[index].model_name = item.model_name.clone()
+                        workers[index].effort_name = item.effort_name.clone()
+                    }
+                    workers[index].dispatched_selection = item.effective_selection.clone()
                 }
-                workers[index].dispatched_selection = item.effective_selection.clone()
             }
         }
         let warm_out = pool.take_warm_output(item.target)
-        let wire_prompt = prompt.clone()
+        let begin_warm = if session_switched { "" } else { warm_out }
         if index == workers.len_linear() {
             let offer = item.pinned ?? acp.Version.V2
             let .Ok(raw_saved) = try previous(item.target, item.harness_name, item.cwd) else { fail .Storage }
@@ -622,14 +641,23 @@ fn Runtime.dispatch(
                 .Some(b) if b.program == item.program => .Some(b)
                 _ => .None
             }
-            if saved.is_none() {
-                let from_harness: Option<str> = (try latest_session_harness(item.target, item.harness_name)).ok().unwrap_or(.None)
-                let reason: HandoffReason = if from_harness.is_some() { .HarnessSwitch } else { .SessionLost }
-                wire_prompt = build_wire_prompt(item.target, item.revision, item.context_since, prompt, reason, from_harness, item.harness_name)
+            let from_harness: Option<str> = (try latest_session_harness(item.target, item.harness_name)).ok().unwrap_or(.None)
+            let pending_handoff: Option<HandoffSummary> = match saved {
+                .Some(b) => build_pending_handoff(
+                    item.target, item.revision, item.context_since, b.last_turn, true,
+                    .HarnessSwitch, from_harness, item.harness_name,
+                )
+                .None => {
+                    let reason: HandoffReason = if from_harness.is_some() { .HarnessSwitch } else { .SessionLost }
+                    build_pending_handoff(
+                        item.target, item.revision, item.context_since, 0u64, false,
+                        reason, from_harness, item.harness_name,
+                    )
+                }
             }
             let gen = viz.core.SessionGen { value: next_session_gen }
             next_session_gen += 1
-            let .Ok(worker) = try Worker.launch(item, gen, offer, move saved, routing) else {
+            let .Ok(worker) = try Worker.launch(item, gen, offer, move saved, routing, move pending_handoff) else {
                 r.progress(job, .Interrupted("agent launch failed"), wall_now)?
                 ops.log_turn_finished(item.target, item.id, "interrupted")
                 continue
@@ -638,10 +666,7 @@ fn Runtime.dispatch(
             ops.log_worker_spawned(item.target, item.harness_name, gen.value, pid)
             workers.push_linear(move worker)
         }
-        if !session_switched && !warm_out.is_empty() && !wire_prompt.starts_with("/") {
-            wire_prompt = "## Unsolicited Output\n$warm_out\n\n$wire_prompt"
-        }
-        if (try Worker.begin(mut workers[index], job, move wire_prompt, move attachments, move blob_bytes)).is_err() {
+        if (try Worker.begin(mut workers[index], job, move prompt, item.revision.value, begin_warm, move attachments, move blob_bytes)).is_err() {
             r.evict_worker(mut workers, mut pool, mut ops, index, .Stopped, "begin_failed", wall_now)?
             r.progress(job, .Interrupted("cannot begin prompt"), wall_now)?
             ops.log_turn_finished(item.target, item.id, "interrupted")
@@ -904,23 +929,24 @@ fn Runtime.drive(
                     } else {
                         (viz.core.AgentSelection {}, "")
                     }
-                    if expected_instructions != workers[index].instructions {
-                        retire_reason = .Some(.Stopped)
-                    } else {
-                        match (try ops.config.resolve_endpoint(sel)) {
-                            .Ok(ep) => {
-                                let expected_harness: str = match s.agents.effective_harness(sel) {
-                                    .Some(h) => h.value.clone()
-                                    .None => ep.program.clone()
-                                }
-                                let version_mismatch = if ep.version is .Some(pv) { pv != workers[index].version } else { false }
-                                if expected_harness != workers[index].harness_name || ep.program != workers[index].program || version_mismatch {
-                                    retire_reason = .Some(.Stopped)
-                                }
+                    match (try ops.config.resolve_endpoint(sel)) {
+                        .Ok(ep) => {
+                            let eff = s.agents.effective_selection(sel)
+                            let expected_harness: str = match eff.harness {
+                                .Some(h) => h.value.clone()
+                                .None => ep.program.clone()
                             }
-                            .Err(_) => {
+                            let expected_model: Option<str> = eff.model.clone().map { move m => m.value }
+                            let expected_effort: Option<str> = eff.effort.clone().map { move e => e.value }
+                            if Worker.compatibility(
+                                workers[index], expected_harness, ep.program, ep.version,
+                                expected_instructions, expected_model, expected_effort,
+                            ) is .Evict(_) {
                                 retire_reason = .Some(.Stopped)
                             }
+                        }
+                        .Err(_) => {
+                            retire_reason = .Some(.Stopped)
                         }
                     }
                 }
@@ -1139,13 +1165,15 @@ fn Runtime.drive(
                 (viz.core.EntryPos { value: 0 }, "")
             }
             workers[index].instructions = conv_instr
-            let wire_prompt = build_wire_prompt(dest, rev, ctx_since, full_prompt, .SessionLost, .Some(to_harness.clone()), to_harness)
+            let pending_handoff = build_pending_handoff(
+                dest, rev, ctx_since, 0u64, false, .SessionLost, .Some(to_harness.clone()), to_harness,
+            )
             let blob_bytes = if full_attachments.is_empty() {
                 Map.new<viz.core.BlobDigest, Vec<u8>>()
             } else {
                 load_attachment_bytes(r.blobs, full_attachments.view_of())
             }
-            if (try Worker.reopen_fresh(mut workers[index], move wire_prompt, move full_attachments, move blob_bytes)).is_err() {
+            if (try Worker.reopen_fresh(mut workers[index], move full_prompt, rev.value, move pending_handoff, move full_attachments, move blob_bytes)).is_err() {
                 r.evict_worker(mut workers, mut pool, mut ops, index, .Stopped, "recovery_failed", wall_now)?
                 r.progress(job, .Interrupted("session recovery failed"), wall_now)?
                 ops.log_turn_finished(dest, job.id, "interrupted")
@@ -1168,7 +1196,15 @@ fn Runtime.drive(
                     ""
                 }
                 let save_binding: Option<Binding> = if current_instr == workers[index].instructions {
-                    .Some(binding.clone())
+                    .Some(Binding {
+                        program: binding.program.clone(),
+                        cwd: binding.cwd.clone(),
+                        version: binding.version,
+                        session: binding.session.clone(),
+                        harness: binding.harness.clone(),
+                        last_turn: workers[index].session_last_turn,
+                        instructions_delivered: workers[index].instructions_delivered,
+                    })
                 } else {
                     .None
                 }
@@ -1470,6 +1506,82 @@ priv fn compute_poll_wait_ns(
     wait_ns
 }
 
+@derive(Copy)
+struct ListenerPollState {
+    priv registered: bool = true
+    priv accept_needed: bool = true
+    priv backoff_until_ns: u64 = 0u64
+}
+
+fn ListenerPollState.step_accept(
+    mut st: ListenerPollState,
+    mut r: Runtime,
+    mut poller: std.sys.Poller,
+    ops: ServerOps,
+    mut ready_peers: Set<viz.runtime.wire.PeerId>,
+    loop_now: u64,
+) -> bool needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.Log, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let did_work = false
+    if st.backoff_until_ns > 0u64 && loop_now >= st.backoff_until_ns {
+        if !st.registered {
+            match (try std.sys.Poll.register_fd(mut poller, r.listener_fd(), std.sys.Token { raw: POLL_TOKEN_LISTENER }, std.sys.Interest.of(.Readable))) {
+                .Ok(_) => {
+                    st.registered = true
+                    st.backoff_until_ns = 0u64
+                    st.accept_needed = true
+                }
+                .Err(err) => {
+                    let err_msg = err.kind.message()
+                    let _ = ops.log_event(LogEvent {
+                        level: .Warn,
+                        thread_id: .None,
+                        component: "server",
+                        event: "listener_reregister_failed",
+                        detail: "error=$err_msg; re-arming listener accept backoff",
+                        fields: [],
+                    })
+                    st.backoff_until_ns = loop_now.saturating_add(ACCEPT_EXHAUSTED_BACKOFF_NS)
+                    st.accept_needed = true
+                    return false
+                }
+            }
+        } else {
+            st.backoff_until_ns = 0u64
+            st.accept_needed = true
+        }
+    }
+    if st.accept_needed && st.backoff_until_ns == 0u64 {
+        loop {
+            match r.try_accept_peer(loop_now)? {
+                .Accepted(pid) => {
+                    let _ = ready_peers.insert(pid)
+                    did_work = true
+                }
+                .Done => break
+                .Exhausted(code) => {
+                    let _ = ops.log_event(LogEvent {
+                        level: .Warn,
+                        thread_id: .None,
+                        component: "server",
+                        event: "accept_fd_exhausted",
+                        detail: "errno=$code; backing off listener accept",
+                        fields: [std.log.OwnedField.int("errno", code.to_i64())],
+                    })
+                    st.backoff_until_ns = loop_now.saturating_add(ACCEPT_EXHAUSTED_BACKOFF_NS)
+                    if st.registered {
+                        if deregister_poll_fd(mut poller, r.listener_fd().raw_fd()) {
+                            st.registered = false
+                        }
+                    }
+                    break
+                }
+            }
+        }
+        st.accept_needed = false
+    }
+    did_work
+}
+
 priv fn run_serve_loop(
     mut r: Runtime,
     mut workers: Vec<Worker>,
@@ -1497,53 +1609,13 @@ priv fn run_serve_loop(
     let ready = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
     let registered_peers = Map.new<i32, RegisteredPeerPoll>()
     let ready_peers = Set.new<viz.runtime.wire.PeerId>()
-    let listener_registered = true
-    let accept_needed = true
-    let accept_backoff_until_ns: u64 = 0u64
+    let listener_state = ListenerPollState {}
     let next_stall_sweep_ns: u64 = 0u64
     let next_session_gen: u64 = 1
 
     while std.sys.Signals.try_recv(watch)?.is_none() {
         let loop_now = std.sys.Clock.now()
-        let did_work = false
-        if accept_backoff_until_ns > 0u64 && loop_now >= accept_backoff_until_ns {
-            accept_backoff_until_ns = 0u64
-            accept_needed = true
-            if !listener_registered {
-                if (try std.sys.Poll.register_fd(mut poller, r.listener_fd(), std.sys.Token { raw: POLL_TOKEN_LISTENER }, std.sys.Interest.of(.Readable))).is_ok() {
-                    listener_registered = true
-                }
-            }
-        }
-        if accept_needed && accept_backoff_until_ns == 0u64 {
-            loop {
-                match r.try_accept_peer(loop_now)? {
-                    .Accepted(pid) => {
-                        let _ = ready_peers.insert(pid)
-                        did_work = true
-                    }
-                    .Done => break
-                    .Exhausted(code) => {
-                        let _ = ops.log_event(LogEvent {
-                            level: .Warn,
-                            thread_id: .None,
-                            component: "server",
-                            event: "accept_fd_exhausted",
-                            detail: "errno=$code; backing off listener accept",
-                            fields: [std.log.OwnedField.int("errno", code.to_i64())],
-                        })
-                        accept_backoff_until_ns = loop_now.saturating_add(ACCEPT_EXHAUSTED_BACKOFF_NS)
-                        if listener_registered {
-                            if deregister_poll_fd(mut poller, r.listener_fd().raw_fd()) {
-                                listener_registered = false
-                            }
-                        }
-                        break
-                    }
-                }
-            }
-            accept_needed = false
-        }
+        let did_work = listener_state.step_accept(mut r, mut poller, ops, mut ready_peers, loop_now)?
         let wall_now = clamped_wall_now()
         if !ready_peers.is_empty() {
             let batch = ready_peers.items_view().to_vec()
@@ -1627,7 +1699,7 @@ priv fn run_serve_loop(
         } else {
             compute_poll_wait_ns(
                 r, workers, pool, connectors, ops,
-                !entries.is_empty(), accept_backoff_until_ns, std.sys.Clock.now(), clamped_wall_now(),
+                !entries.is_empty(), listener_state.backoff_until_ns, std.sys.Clock.now(), clamped_wall_now(),
             )
         }
         ready.clear()
@@ -1638,7 +1710,7 @@ priv fn run_serve_loop(
         }
         for ev in ready {
             if ev.token.raw == POLL_TOKEN_LISTENER {
-                accept_needed = true
+                listener_state.accept_needed = true
                 continue
             }
             if ev.token.raw == POLL_TOKEN_SIGNAL || ev.token.raw == POLL_TOKEN_CONNECTORS {

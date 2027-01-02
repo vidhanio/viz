@@ -24,7 +24,7 @@ priv fn sub_rt_complete_turn(
     assert(store.persist_delivery_plan(ap)?)
     assert(store.state.commit_delivery(move ap))
     let sp = store.state.plan_advance(owner, .Started, now)?
-    let binding = Binding { program: "/bin/agent", cwd: "/work", version: 2, session: acp.SessionId { value: "sess-${target.thread.value}-${op.sequence}" } }
+    let binding = Binding { harness: "agent", program: "/bin/agent", cwd: "/work", version: 2, session: acp.SessionId { value: "sess-${target.thread.value}-${op.sequence}" } }
     assert(store.persist_delivery_plan(sp, .Some(binding))?)
     assert(store.state.commit_delivery(move sp))
     let cp = store.state.plan_advance(owner, .Chunk(reply_text.clone()), now)?

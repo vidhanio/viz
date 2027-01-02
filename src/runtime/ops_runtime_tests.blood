@@ -735,3 +735,82 @@ test "Runtime.dispatch defers new prompt during idle task cancel until side RPC 
         }
     }
 }
+
+priv layer opsrt_FailRegisterPoll(blocked_fd: i32): std.sys.Poll needs { std.sys.Poll } {
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        if fd == blocked_fd {
+            fail std.sys.IoError { path: "", kind: .Other { code: std.os.EMFILE } }
+        }
+        std.sys.Poll.register(mut p, fd, token, interest)?
+    }
+    ..
+}
+
+@tag("host")
+test "ListenerPollState keeps registered=false and re-arms backoff on failed re-registration, then accepts on recovery" {
+    provide { std.Log.Null, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Process.Test, opsrt_NoopDiscordTransport() } {
+        let dir = std.r#test.TempDir.with_prefix("vo-lst-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let state_dir = dir.join("st")?
+        std.sys.Fs.create_dir_mode(state_dir, 0o700)?
+        let db_path = std.path.join(state_dir, "viz.db")
+        let sock_path = std.path.join(state_dir, "s")
+        let blob_dir = std.path.join(state_dir, "blobs")
+        let config_path = dir.join("config.toml")?
+        std.sys.write_text(config_path, "harness = \"/bin/alpha\"\n")?
+
+        let ops = ServerOps.from_file(state_dir, config_path, SystemdBridge.disabled())?
+        let lock = StoreLock.acquire(db_path)?
+        defer StoreLock.release(move lock)
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            let r = Runtime.open(lock, sock_path, viz.core.Machine { value: 1 }, ops.config.agents, .Some(blob_dir))?
+            defer Runtime.close(move r)?
+            r.listener.polling()?
+            let poller = std.sys.Poll.open()?
+            defer { let _ = try std.sys.Poll.close(mut poller) }
+            let ready_peers = Set.new<viz.runtime.wire.PeerId>()
+            let workers = Vec.new_linear<Worker>()
+            defer std.Vec.drain_with(move workers) { move w => Worker.close(move w) }
+            let pool = WarmPool.new(60_000_000_000u64)
+            let connectors = ConnectorHub.new(ops.config)
+            defer ConnectorHub.close(move connectors)
+
+            let lfd = r.listener_fd().raw_fd()
+            let t0: u64 = 1_000_000_000u64
+            let state = ListenerPollState {
+                registered: false,
+                accept_needed: true,
+                backoff_until_ns: t0,
+            }
+
+            // 1. Backoff expired while register_fd fails: MUST stay unregistered and re-arm backoff.
+            provide { opsrt_FailRegisterPoll(lfd) } {
+                let did = state.step_accept(mut r, mut poller, ops, mut ready_peers, t0)?
+                assert(!did)
+            }
+            assert(!state.registered)
+            assert(state.accept_needed)
+            assert(state.backoff_until_ns == t0 + ACCEPT_EXHAUSTED_BACKOFF_NS)
+            let wait_ns = compute_poll_wait_ns(
+                r, workers, pool, connectors, ops,
+                false, state.backoff_until_ns, t0, opsrt_ts(1),
+            )
+            assert(wait_ns <= ACCEPT_EXHAUSTED_BACKOFF_NS)
+
+            let srv_logs = read_server_logs(state_dir, 10u64)?
+            assert(opsrt_has_event(srv_logs.view_of(), "listener_reregister_failed"))
+
+            // 2. Connect a client; on next backoff expiry with healthy Poll.register, listener re-registers and accepts!
+            let client = viz.runtime.wire.Stream.connect(sock_path)?
+            defer viz.runtime.wire.Stream.close(move client)
+            let t1 = state.backoff_until_ns
+            let did2 = state.step_accept(mut r, mut poller, ops, mut ready_peers, t1)?
+            assert(did2)
+            assert(state.registered)
+            assert(state.backoff_until_ns == 0u64)
+            assert(ready_peers.len() == 1u64)
+            let peer = ready_peers.items_view()[0]
+            opsrt_hello_via_socket(mut client, mut r, peer, opsrt_ts(2))?
+        }
+    }
+}

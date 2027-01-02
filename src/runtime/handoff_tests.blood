@@ -124,5 +124,47 @@ test "load_turn_digests preserves original_goal and all completed turns chronolo
         for idx in 1..digests.len() {
             assert(digests[idx].revision.value > digests[idx - 1].revision.value)
         }
+
+        // Incremental digest query filters strictly after `after_rev` while keeping `original_goal`.
+        let after_rev = digests[19].revision.value
+        let (inc_goal, inc_digests) = load_turn_digests(t1, exclude_rev, viz.core.EntryPos { value: 0 }, after_rev)?
+        assert(inc_goal == "prompt-1")
+        assert(inc_digests.len() == 5)
+        assert(inc_digests[0].prompt == "prompt-21")
+        assert(inc_digests[4].prompt == "prompt-25")
+
+        let inc_summary = build_handoff(HandoffInput {
+            reason: .HarnessSwitch,
+            from_harness: .Some("beta"),
+            to_harness: "alpha",
+            original_goal: inc_goal,
+            recent_turns: [inc_digests[0].clone(), inc_digests[0].clone(), inc_digests[4].clone()],
+            incremental: true,
+        })
+        assert(inc_summary.included_turns == 2)
+        assert(!inc_summary.text.contains("## Original Goal"))
+        assert(inc_summary.text.contains("## Intervening Work"))
+        assert(inc_summary.text.contains("prompt-21") && inc_summary.text.contains("prompt-25"))
     }
+}
+
+test "is_literal_slash_command distinguishes commands from POSIX paths and compose_instructions always prepends" {
+    assert(is_literal_slash_command("/review"))
+    assert(is_literal_slash_command("/compact"))
+    assert(is_literal_slash_command("/help"))
+    assert(is_literal_slash_command("/plan:edit now"))
+    assert(!is_literal_slash_command("/"))
+    assert(!is_literal_slash_command("/ review"))
+    assert(!is_literal_slash_command("/tmp/report.txt needs analysis"))
+    assert(!is_literal_slash_command("/.env"))
+    assert(!is_literal_slash_command("please /review"))
+
+    assert(is_literal_slash_command("/review", ["review", "help"]))
+    assert(is_literal_slash_command("/help me", ["review", "help"]))
+    assert(!is_literal_slash_command("/unknown", ["review", "help"]))
+    assert(!is_literal_slash_command("/tmp/report.txt", ["review", "help"]))
+
+    let instr = compose_instructions("Be concise.", "/tmp/report.txt needs analysis")
+    assert(instr == "## Instructions\nBe concise.\n\n/tmp/report.txt needs analysis")
+    assert(compose_instructions("   ", "hello") == "hello")
 }

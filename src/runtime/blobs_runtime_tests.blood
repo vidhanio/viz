@@ -569,3 +569,104 @@ test "P1-9: blob cleanup retains metadata on failed unlink and recovers on retry
         }
     }
 }
+
+@tag("host")
+test "identical bytes preserve per-occurrence filename and MIME across show, queue, and restart" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let dir = std.r#test.TempDir.with_prefix("viz-blob-meta-")?
+        defer std.r#test.TempDir.close(move dir)?
+
+        let db_path = dir.join("viz.db")?
+        let sock_path = dir.join("viz.sock")?
+        let blob_dir = dir.join("blobs")?
+        let machine = viz.core.Machine { value: 42 }
+        let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
+        let shared_bytes = std.bytes.of_str("identical payload\n")
+        let digest = viz.core.BlobDigest.from_bytes(shared_bytes)
+
+        {
+            let lock = StoreLock.acquire(db_path)?
+            defer StoreLock.release(move lock)
+            provide { sql.sqlite.Open(db_path, .{}) } {
+                let r = Runtime.open(lock, sock_path, machine, viz.core.AgentCatalog {}, .Some(blob_dir.clone()))?
+                defer { let _ = try Runtime.close(move r) }
+
+                let .BlobStored(stored) = r.put_blob(shared_bytes.view_of(), "before.txt", .Some("text/plain"), rt_blob_ts(1))? else {
+                    assert(false)
+                    return
+                }
+                assert(stored.digest == digest)
+                assert(stored.filename == "before.txt" && stored.mime == "text/plain")
+
+                // Deduplicated content keeps one blob row on disk and in SQLite.
+                let .BlobStored(second_put) = r.put_blob(shared_bytes.view_of(), "after.md", .Some("text/markdown"), rt_blob_ts(2))? else {
+                    assert(false)
+                    return
+                }
+                assert(second_put.digest == digest)
+                assert(sql"SELECT COUNT(*) FROM blobs".scalar<u64>()? == 1)
+
+                assert(rt_blob_submit(mut r.store, viz.core.Command {
+                    id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 },
+                    machine, intent: .StartThread { title: "DupNames" },
+                }, rt_blob_ts(3))?.result is .Accepted(_))
+
+                let before_ref = viz.core.BlobRef { digest: digest.clone(), size_bytes: 999, mime: "text/plain", filename: "before.txt" }
+                let after_ref = viz.core.BlobRef { digest: digest.clone(), size_bytes: 1, mime: "text/markdown", filename: "after.md" }
+                let empty_ref = viz.core.BlobRef { digest: digest.clone(), size_bytes: 1, mime: "", filename: "" }
+
+                let slots: Vec<viz.core.AttachmentSlot> = [
+                    viz.core.AttachmentSlot { position: 0, blob: before_ref },
+                    viz.core.AttachmentSlot { position: 1, blob: after_ref },
+                    viz.core.AttachmentSlot { position: 2, blob: empty_ref },
+                ]
+                assert(rt_blob_submit(mut r.store, viz.core.Command {
+                    id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 2 },
+                    machine, intent: .Send { thread: t1.thread, prompt: "compare", attachments: slots },
+                }, rt_blob_ts(4))?.result is .Accepted(_))
+
+                // Invalid caller filename/MIME is refused cleanly.
+                let bad_fn = viz.core.BlobRef { digest: digest.clone(), size_bytes: shared_bytes.len(), mime: "text/plain", filename: "../escape.txt" }
+                let bad_mime = viz.core.BlobRef { digest: digest.clone(), size_bytes: shared_bytes.len(), mime: "bad mime", filename: "ok.txt" }
+                assert(canonicalize_attachments([viz.core.AttachmentSlot { position: 0, blob: bad_fn }])?.is_none())
+                assert(canonicalize_attachments([viz.core.AttachmentSlot { position: 0, blob: bad_mime }])?.is_none())
+
+                // Queue another prompt referencing the same bytes as after.txt / text/markdown.
+                let q_ref = viz.core.BlobRef { digest: digest.clone(), size_bytes: shared_bytes.len(), mime: "text/markdown", filename: "after.txt" }
+                assert(rt_blob_submit(mut r.store, viz.core.Command {
+                    id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 3 },
+                    machine, intent: .Queue { thread: t1.thread, prompt: "queued compare", attachments: [viz.core.AttachmentSlot { position: 0, blob: q_ref }] },
+                }, rt_blob_ts(5))?.result is .Accepted(_))
+
+                let page = read_history(r.store.state.snapshot_view(), viz.core.Query { scope: .Thread(t1.thread), kind: .Page { direction: .Before }, limit: 10 })?
+                assert(page.entries[0].attachments.len() == 3)
+                assert(page.entries[0].attachments[0].blob.filename == "before.txt")
+                assert(page.entries[0].attachments[0].blob.mime == "text/plain")
+                assert(page.entries[0].attachments[0].blob.size_bytes == shared_bytes.len())
+                assert(page.entries[0].attachments[1].blob.filename == "after.md")
+                assert(page.entries[0].attachments[1].blob.mime == "text/markdown")
+                assert(page.entries[0].attachments[1].blob.size_bytes == shared_bytes.len())
+                assert(page.entries[0].attachments[2].blob.filename == "before.txt")
+                assert(page.entries[0].attachments[2].blob.mime == "text/plain")
+            }
+        }
+
+        // Restart: hydrated turn, queue, and entry attachments all preserve per-occurrence metadata.
+        {
+            let lock = StoreLock.acquire(db_path)?
+            defer StoreLock.release(move lock)
+            provide { sql.sqlite.Open(db_path, .{}) } {
+                let r = Runtime.open(lock, sock_path, machine, viz.core.AgentCatalog {}, .Some(blob_dir))?
+                defer { let _ = try Runtime.close(move r) }
+
+                let snap = r.store.state.snapshot_view()
+                assert(snap.turns[0].attachments[0].blob.filename == "before.txt")
+                assert(snap.turns[0].attachments[0].blob.mime == "text/plain")
+                assert(snap.turns[0].attachments[1].blob.filename == "after.md")
+                assert(snap.turns[0].attachments[1].blob.mime == "text/markdown")
+                assert(snap.queue[0].attachments[0].blob.filename == "after.txt")
+                assert(snap.queue[0].attachments[0].blob.mime == "text/markdown")
+            }
+        }
+    }
+}

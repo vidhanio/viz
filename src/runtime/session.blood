@@ -9,7 +9,9 @@ priv struct Binding {
     priv cwd: str
     priv version: u64
     priv session: acp.SessionId
-    priv harness: str = ""
+    priv harness: str
+    priv last_turn: u64 = 0
+    priv instructions_delivered: bool = false
 }
 
 @derive(sql.Row)
@@ -19,30 +21,36 @@ priv struct SessionRow {
     priv cwd: str
     priv acp_version: u64
     priv session_id: str
+    priv last_turn: u64
+    priv instructions_delivered: u64
 }
 
 fn save_session(mut tx: sql.Tx, target: viz.core.Target, binding: Binding, version: u64) needs { sql.Db } fails { sql.Error } {
     let tid = target.thread.value
-    let harness = if binding.harness.is_empty() { binding.program } else { binding.harness }
+    let harness = binding.harness
     let program = binding.program
     let cwd = binding.cwd
     let acp_version = binding.version
     let session_id = binding.session.value
+    let last_turn = binding.last_turn
+    let instructions_delivered: u64 = if binding.instructions_delivered { 1 } else { 0 }
     let _ = tx.exec(sql"""
-INSERT INTO sessions(thread_id, harness, program, cwd, acp_version, session_id, updated_version)
-VALUES($tid, $harness, $program, $cwd, $acp_version, $session_id, $version)
+INSERT INTO sessions(thread_id, harness, program, cwd, acp_version, session_id, updated_version, last_turn, instructions_delivered)
+VALUES($tid, $harness, $program, $cwd, $acp_version, $session_id, $version, $last_turn, $instructions_delivered)
 ON CONFLICT(thread_id, harness) DO UPDATE SET
     program = excluded.program,
     cwd = excluded.cwd,
     acp_version = excluded.acp_version,
     session_id = excluded.session_id,
-    updated_version = excluded.updated_version
+    updated_version = excluded.updated_version,
+    last_turn = excluded.last_turn,
+    instructions_delivered = excluded.instructions_delivered
 """)?
 }
 
 fn previous(target: viz.core.Target, harness: str, cwd: str) -> Option<Binding> needs { sql.Db } fails { sql.Error } {
     let tid = target.thread.value
-    let .Some(row) = sql"SELECT harness, program, cwd, acp_version, session_id FROM sessions WHERE thread_id=$tid AND harness=$harness".query_opt<SessionRow>()? else { return .None }
+    let .Some(row) = sql"SELECT harness, program, cwd, acp_version, session_id, last_turn, instructions_delivered FROM sessions WHERE thread_id=$tid AND harness=$harness".query_opt<SessionRow>()? else { return .None }
     if row.cwd != cwd { return .None }
     .Some(Binding {
         program: row.program.clone(),
@@ -50,6 +58,8 @@ fn previous(target: viz.core.Target, harness: str, cwd: str) -> Option<Binding> 
         version: row.acp_version,
         session: acp.SessionId { value: row.session_id.clone() },
         harness: row.harness.clone(),
+        last_turn: row.last_turn,
+        instructions_delivered: row.instructions_delivered == 1,
     })
 }
 

@@ -91,8 +91,16 @@ fn ingest_attachments(
 ) -> Vec<viz.core.AttachmentSlot> needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { Exit } {
     let slots: Vec<viz.core.AttachmentSlot> = Vec.with_capacity(paths.len)
     for i in 0..paths.len {
-        let (stored, _, _) = upload_attachment_file(paths[i].value, mut link)?
-        slots.push(viz.core.AttachmentSlot { position: i, blob: stored })
+        let (stored, name, mime) = upload_attachment_file(paths[i].value, mut link)?
+        slots.push(viz.core.AttachmentSlot {
+            position: i,
+            blob: viz.core.BlobRef {
+                digest: stored.digest,
+                size_bytes: stored.size_bytes,
+                mime: mime ?? stored.mime,
+                filename: name,
+            },
+        })
     }
     slots
 }

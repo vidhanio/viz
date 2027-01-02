@@ -715,14 +715,28 @@ test "multi-harness, handoff, session recovery, and dynamic configOptions" {
             // Second turn on beta reuses its warm v1 session without duplicating handoff.
             assert(proc_cli(cfg, ["send", tid.clone(), "protocol"])? == "started v1 new\n")
 
-            // Switch back to alpha: resumes alpha's saved v2 session cleanly.
+            // Introduce a unique decision exclusively on beta.
+            assert(proc_cli(cfg, ["send", tid.clone(), "Decision: use BLAKE3-256"])? == "started Decision: use BLAKE3-256\n")
+
+            // Switch back to alpha: resumes alpha's saved v2 session with an incremental handoff
+            // containing beta's intervening work (and omitting ## Original Goal).
             let _ = proc_cli(cfg, ["thread", "set", tid.clone(), "--harness", "alpha"])?
-            assert(proc_cli(cfg, ["send", tid.clone(), "protocol"])? == "started v2 resume\n")
+            let alpha_resumed = proc_cli(cfg, ["send", tid.clone(), "protocol"])?
+            assert(alpha_resumed.contains("Reason: harness switch") && alpha_resumed.contains("From: beta") && alpha_resumed.contains("To: alpha"))
+            assert(alpha_resumed.contains("\n## Intervening Work\n") && !alpha_resumed.contains("\n## Original Goal\n"))
+            assert(alpha_resumed.contains("Decision: use BLAKE3-256"))
+            assert(alpha_resumed.contains("## Next Request\nprotocol"))
             let ls3 = proc_read_launches(cfg.root)?
             assert(ls3[ls3.len() - 1].0 == "alpha")
 
-            // Switch back to beta again: cold-loads beta's saved v1 session cleanly.
+            // Subsequent turn on alpha genuinely resumed its v2 session and does NOT repeat handoff.
+            assert(proc_cli(cfg, ["send", tid.clone(), "protocol"])? == "started v2 resume\n")
+
+            // Switch back to beta again: cold-loads beta's saved v1 session with incremental handoff,
+            // then subsequent turn confirms session/load without repeating handoff.
             let _ = proc_cli(cfg, ["thread", "set", tid.clone(), "--harness", "beta"])?
+            let beta_resumed = proc_cli(cfg, ["send", tid.clone(), "protocol"])?
+            assert(beta_resumed.contains("\n## Intervening Work\n") && !beta_resumed.contains("\n## Original Goal\n"))
             assert(proc_cli(cfg, ["send", tid.clone(), "protocol"])? == "started v1 load\n")
             let ls4 = proc_read_launches(cfg.root)?
             assert(ls4[ls4.len() - 1].0 == "beta")
@@ -904,6 +918,91 @@ default_model = "script-default"
             assert(proc_read_launches(cfg.root)?.len() == launches_before)
             // Server is completely healthy and thread 2 (alpha) still executes normally!
             assert(proc_cli(cfg, ["send", "2", "after-removed-harness"])? == "started after-removed-harness\n")
+            server
+        }
+        proc_shutdown_server(move s2, cfg)?
+    }
+}
+
+@tag("process")
+test "slash commands defer instructions, POSIX paths deliver instructions, and identical attachment bytes keep filenames" {
+    provide { ProcHost } {
+        let dir = std.r#test.TempDir.with_prefix("vs20-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cfg = proc_make_env(dir.path())?
+        let bash = proc_bash()?
+
+        let harness = std.path.join(cfg.root, "agent")
+        proc_write_exec(harness, "#!$bash\nexec \"${cfg.agent_bin}\"\n")?
+        let enc_harness = std.json.encode(harness)
+        std.sys.write_text(cfg.config, "harness = $enc_harness\nacp_version = 2\n")?
+
+        let before_file = std.path.join(cfg.root, "before.txt")
+        let after_file = std.path.join(cfg.root, "after.txt")
+        std.sys.write_text(before_file, "same content for both files\n")?
+        std.sys.write_text(after_file, "same content for both files\n")?
+
+        let bot_warm = ""
+        let bot_restart = ""
+        let att_thread = ""
+
+        let s1 = {
+            let server = proc_start_server(cfg)?
+            errdefer proc_abort_server(move server)
+
+            // (a) Warm bot: first prompt `/review` stays untouched; second ordinary prompt gets `## Instructions`.
+            let bw_json = proc_cli(cfg, ["bot", "create", "WarmSlash", "--dir", cfg.root.clone(), "--instructions", "WARM-ROLE", "--json"])?
+            bot_warm = "${std.json.Cursor.new(bw_json).field("thread")?.as_u64()?}"
+            assert(proc_cli(cfg, ["send", bot_warm.clone(), "/review"])? == "started /review\n")
+            let warm_second = proc_cli(cfg, ["send", bot_warm.clone(), "explain"])?
+            assert(warm_second == "started ## Instructions\nWARM-ROLE\n\nexplain\n")
+            // Third turn does not repeat instructions.
+            assert(proc_cli(cfg, ["send", bot_warm.clone(), "again"])? == "started again\n")
+
+            // (a2) Restart bot: first prompt `/review` before restart leaves instructions_delivered=false in SQLite.
+            let br_json = proc_cli(cfg, ["bot", "create", "RestartSlash", "--dir", cfg.root.clone(), "--instructions", "RESTART-ROLE", "--json"])?
+            bot_restart = "${std.json.Cursor.new(br_json).field("thread")?.as_u64()?}"
+            assert(proc_cli(cfg, ["send", bot_restart.clone(), "/review"])? == "started /review\n")
+
+            // (b) Bot whose first prompt begins with a POSIX path delivers instructions immediately on turn 1.
+            let bp_json = proc_cli(cfg, ["bot", "create", "PathBot", "--dir", cfg.root.clone(), "--instructions", "PATH-ROLE", "--json"])?
+            let bot_path = "${std.json.Cursor.new(bp_json).field("thread")?.as_u64()?}"
+            let path_first = proc_cli(cfg, ["send", bot_path, "/tmp/report.txt needs analysis"])?
+            assert(path_first == "started ## Instructions\nPATH-ROLE\n\n/tmp/report.txt needs analysis\n")
+
+            // (c) Identical bytes attached as before.txt and after.txt preserve BOTH filenames across show & queue.
+            att_thread = proc_cli(cfg, ["thread", "create", "DupAttachments"])?.trim()
+            let _ = proc_cli(cfg, ["send", att_thread.clone(), "compare", "--attach", before_file.clone(), "--attach", after_file.clone()])?
+            let show1 = proc_cli(cfg, ["show", att_thread.clone(), "--json"])?
+            assert(show1.contains("before.txt") && show1.contains("after.txt"))
+
+            let holder_done = {
+                let holder = proc_follow(cfg, att_thread.clone())?
+                errdefer proc_abort_stream(move holder)
+                let _ = proc_cli(cfg, ["send", att_thread.clone(), "queued-compare", "--detach", "--attach", before_file.clone(), "--attach", after_file.clone()])?
+                let q1 = proc_cli(cfg, ["queue", "list", att_thread.clone(), "--json"])?
+                assert(q1.contains("before.txt") && q1.contains("after.txt"))
+                let _ = proc_cli(cfg, ["stop", att_thread.clone()])?
+                holder
+            }
+            proc_wait_stream_code(move holder_done, 5)?
+            server
+        }
+        proc_shutdown_server(move s1, cfg)?
+
+        // Restart: verify bot_restart STILL delivers instructions on its first ordinary turn,
+        // and BOTH attachment filenames persist in show and queue list!
+        let s2 = {
+            let server = proc_start_server(cfg)?
+            errdefer proc_abort_server(move server)
+
+            let restart_second = proc_cli(cfg, ["send", bot_restart, "after-restart"])?
+            assert(restart_second == "started ## Instructions\nRESTART-ROLE\n\nafter-restart\n")
+
+            let show2 = proc_cli(cfg, ["show", att_thread.clone(), "--json"])?
+            assert(show2.contains("before.txt") && show2.contains("after.txt"))
+            let q2 = proc_cli(cfg, ["queue", "list", att_thread, "--json"])?
+            assert(q2.contains("before.txt") && q2.contains("after.txt"))
             server
         }
         proc_shutdown_server(move s2, cfg)?

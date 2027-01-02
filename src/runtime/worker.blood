@@ -112,6 +112,11 @@ priv linear struct Worker {
     priv config_sync: ConfigSyncState = ConfigSyncState {}
     priv config_req: Option<acp.RequestId> = .None
     priv instructions: str = ""
+    priv instructions_delivered: bool = false
+    priv pending_handoff: Option<HandoffSummary> = .None
+    priv pending_warm_output: str = ""
+    priv session_last_turn: u64 = 0
+    priv current_turn_rev: u64 = 0
     priv opened_fresh: bool = false
     priv session_gen: viz.core.SessionGen
     priv version: acp.Version
@@ -198,6 +203,7 @@ fn Worker.launch(
     version: acp.Version,
     move binding: Option<Binding>,
     routing: WorkerRoutingEnv,
+    move pending_handoff: Option<HandoffSummary> = .None,
 ) -> Worker needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let command = std.sys.command(item.program)
     for arg in item.args {
@@ -208,6 +214,10 @@ fn Worker.launch(
     let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
         stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
     })?
+    let (session_last_turn, instructions_delivered) = match binding {
+        .Some(b) => (b.last_turn, b.instructions_delivered)
+        .None => (0u64, false)
+    }
     Worker {
         target: item.target,
         program: item.program.clone(),
@@ -216,6 +226,9 @@ fn Worker.launch(
         effort_name: item.effort_name.clone(),
         dispatched_selection: item.effective_selection.clone(),
         instructions: item.instructions.clone(),
+        instructions_delivered,
+        pending_handoff,
+        session_last_turn,
         session_gen,
         version,
         binding,
@@ -432,13 +445,36 @@ fn Worker.advance_config_or_prompt(mut w: Worker) fails { acp.Error } {
 }
 
 fn Worker.send_wire_prompt(mut w: Worker) fails { acp.Error } {
+    let advertised: Vec<str> = []
+    for c in w.protocol.offers.available_commands {
+        advertised.push(c.name.clone())
+    }
+    let is_slash = is_literal_slash_command(w.wire_prompt, advertised.view_of())
+    let outgoing = w.wire_prompt.clone()
+    if is_slash {
+        if w.pending_handoff.is_none() {
+            w.session_last_turn = std.num.max(w.session_last_turn, w.current_turn_rev)
+        }
+    } else {
+        if !w.pending_warm_output.is_empty() {
+            outgoing = "## Unsolicited Output\n${w.pending_warm_output}\n\n$outgoing"
+            w.pending_warm_output = ""
+        }
+        if std.mem.replace(mut w.pending_handoff, .None) is .Some(summary) {
+            outgoing = compose_prompt(.Some(summary), outgoing)
+        }
+        if !w.instructions_delivered && !w.instructions.is_empty() {
+            outgoing = compose_instructions(w.instructions, outgoing)
+            w.instructions_delivered = true
+        }
+        w.session_last_turn = std.num.max(w.session_last_turn, w.current_turn_rev)
+    }
     if w.wire_attachments.is_empty() {
-        let text = w.wire_prompt.clone()
-        w.prompt(text)?
+        w.prompt(outgoing)?
         return
     }
     let (blocks, notices) = render_acp_prompt(
-        w.wire_prompt,
+        outgoing,
         w.wire_attachments.view_of(),
         w.wire_blob_bytes,
         w.caps_image,
@@ -601,10 +637,17 @@ priv fn Worker.record_change(mut w: Worker, change: acp.Change, background: bool
 fn Worker.reopen_fresh(
     mut w: Worker,
     move prompt: str,
+    rev: u64 = 0,
+    move pending_handoff: Option<HandoffSummary> = .None,
     move attachments: Vec<viz.core.AttachmentSlot> = [],
     move blob_bytes: Map<viz.core.BlobDigest, Vec<u8>> = Map.new(),
 ) fails { acp.Error } {
     w.wire_prompt = move prompt
+    w.current_turn_rev = rev
+    w.instructions_delivered = false
+    w.session_last_turn = 0u64
+    w.pending_handoff = move pending_handoff
+    w.pending_warm_output = ""
     w.wire_attachments = move attachments
     w.wire_blob_bytes = move blob_bytes
     w.binding = .None
@@ -622,6 +665,8 @@ fn Worker.begin(
     mut w: Worker,
     owner: viz.core.server.Finished,
     move prompt: str,
+    rev: u64 = 0,
+    warm_output: str = "",
     move attachments: Vec<viz.core.AttachmentSlot> = [],
     move blob_bytes: Map<viz.core.BlobDigest, Vec<u8>> = Map.new(),
 ) fails { acp.Error } {
@@ -630,6 +675,8 @@ fn Worker.begin(
     w.config_req = .None
     w.config_sync.begin_turn(w.model_name.clone(), w.effort_name.clone())
     w.wire_prompt = move prompt
+    w.current_turn_rev = rev
+    w.pending_warm_output = warm_output.clone()
     w.wire_attachments = move attachments
     w.wire_blob_bytes = move blob_bytes
     w.stopping = false
@@ -732,6 +779,8 @@ priv fn Worker.step_once(
                 harness: w.harness_name.clone(),
                 program: w.program.clone(), cwd: w.cwd.clone(),
                 version: protocol_number(w.version), session: session.clone(),
+                last_turn: w.session_last_turn,
+                instructions_delivered: w.instructions_delivered,
             })
             if turn_status.is_none() { fail acp.Error.Mismatch }
             w.ready = true
@@ -746,9 +795,6 @@ priv fn Worker.step_once(
             }
             if !w.protocol.offers.config_options.is_empty() {
                 w.events.push(.ConfigOptions(w.protocol.offers.config_options.clone()))
-            }
-            if w.opened_fresh && !w.instructions.is_empty() {
-                w.wire_prompt = compose_instructions(w.instructions, w.wire_prompt)
             }
             w.advance_config_or_prompt()?
         }

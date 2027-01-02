@@ -168,6 +168,7 @@ test "in-memory store persists turns, history, and private session bindings with
 
         let secret_session = "secret-session-token"
         let binding = Binding {
+            harness: "/bin/agent",
             program: "/bin/agent",
             cwd: "/work",
             version: 1,
@@ -243,11 +244,11 @@ priv fn find_test_entries(store: Store, scope: viz.core.Scope, term: str) -> Vec
     read_history(store.state.snapshot_view(), viz.core.Query { scope, kind: .Search { term: term.clone() }, limit: 10 })?.entries
 }
 
-test "relational STRICT v7 tables hydrate directly, track hashed receipts and monotonic IDs via ON DELETE CASCADE" {
+test "relational STRICT v8 tables hydrate directly, track hashed receipts and monotonic IDs via ON DELETE CASCADE" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.core.Machine { value: 4 }
         let store = Store.open(false, machine, "/root")?
-        assert(sql"SELECT format FROM head WHERE singleton=1".scalar<u64>()? == 7)
+        assert(sql"SELECT format FROM head WHERE singleton=1".scalar<u64>()? == 8)
         assert(sql.sqlite.Sqlite.pragma_i64("foreign_keys")? == 1)
         assert(sql.sqlite.Sqlite.pragma_i64("busy_timeout")? == 5000)
         assert(sql"SELECT COUNT(*) FROM projects".scalar<u64>()? == 0)
@@ -304,7 +305,7 @@ test "relational STRICT v7 tables hydrate directly, track hashed receipts and mo
         assert(store.persist_delivery_plan(ap)?)
         assert(store.state.commit_delivery(move ap))
         let bp = store.state.plan_advance(owner, .Started)?
-        let b = Binding { program: "/bin/a", cwd: "/atlas", version: 2, session: acp.SessionId { value: "sid-1" } }
+        let b = Binding { harness: "/bin/a", program: "/bin/a", cwd: "/atlas", version: 2, session: acp.SessionId { value: "sid-1" } }
         assert(store.persist_delivery_plan(bp, .Some(b))?)
         assert(store.state.commit_delivery(move bp))
 
@@ -597,7 +598,7 @@ test "open_store enables PRAGMA foreign_keys = ON and enforces schema constraint
         // Foreign key enforcement rejects orphan thread referencing non-existent project.
         assert((try sql"INSERT INTO threads(id, project_id, title) VALUES(99, 99999, 'Orphan')".exec()).is_err())
         // Foreign key enforcement rejects turn_attachments referencing missing turn or blob digest.
-        assert((try sql"INSERT INTO turn_attachments(turn_revision, ord, position, digest) VALUES(1, 0, 0, '0000000000000000000000000000000000000000000000000000000000000000')".exec()).is_err())
+        assert((try sql"INSERT INTO turn_attachments(turn_revision, ord, position, digest, mime, filename) VALUES(1, 0, 0, '0000000000000000000000000000000000000000000000000000000000000000', 'text/plain', 'missing.txt')".exec()).is_err())
         // Receipt XOR CHECK rejects both-NULL and both-non-NULL revision/refusal rows.
         let zhash = Vec.filled<u8>(32, 0u8)
         assert((try sql"INSERT INTO receipts(session, sequence, command_hash, revision, refusal) VALUES('9', '1', $zhash, NULL, NULL)".exec()).is_err())
@@ -609,7 +610,7 @@ test "open_store enables PRAGMA foreign_keys = ON and enforces schema constraint
         // turns_one_running partial unique index rejects two active turns on the same thread.
         assert((try sql"INSERT INTO turns(revision, thread_id, session, sequence, status, prompt, diagnostic, accepted_at, pending, attempted) VALUES(1, 1, '1', '1', 'running', 'a', '', 1, 1, 1)".exec()).is_ok())
         assert((try sql"INSERT INTO turns(revision, thread_id, session, sequence, status, prompt, diagnostic, accepted_at, pending, attempted) VALUES(2, 1, '1', '2', 'accepted', 'b', '', 2, 1, 0)".exec()).is_err())
-        // Schema v7 hygiene CHECKs: head singleton, receipts NULL-discriminator, timers nullable kind.
+        // Schema v8 hygiene CHECKs: head singleton, receipts NULL-discriminator, timers nullable kind.
         assert((try sql"UPDATE head SET singleton = 2".exec()).is_err())
         assert((try sql"INSERT INTO receipts(session, sequence, command_hash, revision, refusal, allocated_kind, allocated_project, allocated_id, disposition_kind, disposition_session, disposition_sequence, disposition_queue_id) VALUES('99', '1', zeroblob(32), 1, NULL, NULL, NULL, 3, NULL, NULL, NULL, NULL)".exec()).is_err())
         assert((try sql"INSERT INTO receipts(session, sequence, command_hash, revision, refusal, allocated_kind, allocated_project, allocated_id, disposition_kind, disposition_session, disposition_sequence, disposition_queue_id) VALUES('99', '2', zeroblob(32), 1, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 7)".exec()).is_err())
@@ -665,6 +666,8 @@ test "sessions key by harness_name so harnesses sharing npx never hijack each ot
             cwd: "/work",
             version: 2,
             session: acp.SessionId { value: "sid-claude" },
+            last_turn: 7,
+            instructions_delivered: true,
         }
         let b_codex = Binding {
             harness: "codex",
@@ -672,6 +675,8 @@ test "sessions key by harness_name so harnesses sharing npx never hijack each ot
             cwd: "/work",
             version: 2,
             session: acp.SessionId { value: "sid-codex" },
+            last_turn: 12,
+            instructions_delivered: false,
         }
         sql.tx_write(|mut tx: sql.Tx| {
             save_session(mut tx, t1, b_claude, 10)?
@@ -682,8 +687,10 @@ test "sessions key by harness_name so harnesses sharing npx never hijack each ot
         let .Some(got_codex) = previous(t1, "codex", "/work")? else { assert(false); return }
         assert(got_claude.session.value == "sid-claude")
         assert(got_claude.program == "npx")
+        assert(got_claude.last_turn == 7 && got_claude.instructions_delivered)
         assert(got_codex.session.value == "sid-codex")
         assert(got_codex.program == "npx")
+        assert(got_codex.last_turn == 12 && !got_codex.instructions_delivered)
         assert(latest_session_harness(t1, "claude")? == .Some("codex"))
         assert(latest_session_harness(t1, "codex")? == .Some("claude"))
         delete_session(t1, "claude")?
@@ -692,7 +699,7 @@ test "sessions key by harness_name so harnesses sharing npx never hijack each ot
     }
 }
 
-test "attachment slot metadata is canonicalized from SQLite blobs before persist and commit" {
+test "attachment slot metadata uses authoritative blob size and preserves validated per-occurrence filename and MIME" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.core.Machine { value: 24 }
         let store = Store.open(false, machine, "/work")?
@@ -707,25 +714,35 @@ test "attachment slot metadata is canonicalized from SQLite blobs before persist
             filename: "note.txt",
         }, viz.core.Timestamp { value: 100 })?
 
-        let spoofed = viz.core.BlobRef {
+        let custom = viz.core.BlobRef {
             digest: digest.clone(),
             size_bytes: 999_999,
-            mime: "application/x-evil",
-            filename: "spoofed.exe",
+            mime: "text/markdown",
+            filename: "copy.md",
+        }
+        let expected_custom = viz.core.BlobRef {
+            digest: digest.clone(),
+            size_bytes: 12,
+            mime: "text/markdown",
+            filename: "copy.md",
         }
         let send_cmd = viz.core.Command {
             machine,
             id: viz.core.Operation { session: viz.core.SessionId { value: 5 }, sequence: 2 },
             intent: .Send {
                 thread: t1.thread,
-                prompt: "check spoof",
-                attachments: [viz.core.AttachmentSlot { position: 0, blob: spoofed.clone() }],
+                prompt: "check per-occurrence",
+                attachments: [
+                    viz.core.AttachmentSlot { position: 0, blob: custom.clone() },
+                    viz.core.AttachmentSlot { position: 1, blob: viz.core.BlobRef { digest: digest.clone(), size_bytes: 1, mime: "", filename: "" } },
+                ],
             },
         }
         let reply = submit_cmd(mut store, send_cmd, viz.core.Timestamp { value: 101 })?
         assert(reply.result is .Accepted(_))
         assert(store.state.snapshot_view().turns.len() == 1)
-        assert(store.state.snapshot_view().turns[0].attachments[0].blob == canonical)
+        assert(store.state.snapshot_view().turns[0].attachments[0].blob == expected_custom)
+        assert(store.state.snapshot_view().turns[0].attachments[1].blob == canonical)
         assert(sql"SELECT length(command_hash) FROM receipts WHERE sequence='2'".scalar<u64>()? == 32)
 
         let q_cmd = viz.core.Command {
@@ -733,16 +750,29 @@ test "attachment slot metadata is canonicalized from SQLite blobs before persist
             id: viz.core.Operation { session: viz.core.SessionId { value: 5 }, sequence: 3 },
             intent: .Queue {
                 thread: t1.thread,
-                prompt: "queued spoof",
-                attachments: [viz.core.AttachmentSlot { position: 3, blob: spoofed }],
+                prompt: "queued custom",
+                attachments: [viz.core.AttachmentSlot { position: 3, blob: custom }],
             },
         }
         assert(submit_cmd(mut store, q_cmd, viz.core.Timestamp { value: 102 })?.result is .Accepted(_))
-        assert(store.state.snapshot_view().queue[0].attachments[0].blob == canonical)
+        assert(store.state.snapshot_view().queue[0].attachments[0].blob == expected_custom)
+
+        // Path-traversal filename and invalid MIME are refused cleanly.
+        let bad_cmd = viz.core.Command {
+            machine,
+            id: viz.core.Operation { session: viz.core.SessionId { value: 5 }, sequence: 4 },
+            intent: .Queue {
+                thread: t1.thread,
+                prompt: "bad filename",
+                attachments: [viz.core.AttachmentSlot { position: 0, blob: viz.core.BlobRef { digest, size_bytes: 12, mime: "text/plain", filename: "../evil.txt" } }],
+            },
+        }
+        assert(submit_cmd(mut store, bad_cmd, viz.core.Timestamp { value: 103 })?.result == .Refused(.Invalid))
 
         let reopened = Store.open(true, machine, "")?
-        assert(reopened.state.snapshot_view().turns[0].attachments[0].blob == canonical)
-        assert(reopened.state.snapshot_view().queue[0].attachments[0].blob == canonical)
+        assert(reopened.state.snapshot_view().turns[0].attachments[0].blob == expected_custom)
+        assert(reopened.state.snapshot_view().turns[0].attachments[1].blob == canonical)
+        assert(reopened.state.snapshot_view().queue[0].attachments[0].blob == expected_custom)
     }
 }
 

@@ -148,7 +148,27 @@ priv fn canonicalize_attachments(attachments: [viz.core.AttachmentSlot]) -> Opti
     let out: Vec<viz.core.AttachmentSlot> = Vec.with_capacity(attachments.len)
     for slot in attachments {
         let .Some(canonical_blob) = by_digest.lookup(slot.blob.digest.value) else { return .None }
-        out.push(viz.core.AttachmentSlot { position: slot.position, blob: canonical_blob })
+        let filename = if slot.blob.filename.is_empty() {
+            canonical_blob.filename.clone()
+        } else {
+            let .Ok(valid_name) = try validate_blob_filename(slot.blob.filename) else { return .None }
+            valid_name
+        }
+        let mime = if slot.blob.mime.is_empty() {
+            canonical_blob.mime.clone()
+        } else {
+            let .Ok(valid_mime) = try validate_explicit_mime(slot.blob.mime) else { return .None }
+            valid_mime
+        }
+        out.push(viz.core.AttachmentSlot {
+            position: slot.position,
+            blob: viz.core.BlobRef {
+                digest: canonical_blob.digest,
+                size_bytes: canonical_blob.size_bytes,
+                mime,
+                filename,
+            },
+        })
     }
     .Some(out)
 }
@@ -263,14 +283,14 @@ fn insert_attachments(mut tx: sql.Tx, owner: AttachmentOwner, attachments: [viz.
         let slot = attachments[i]
         let pos = slot.position
         let d: str = slot.blob.digest.value
+        let m = slot.blob.mime
+        let fn_name = slot.blob.filename
         let _ = match owner {
-            .Entry(owner_id) => tx.exec(sql"INSERT INTO entry_attachments(entry_cursor, ord, position, digest) VALUES($owner_id,$i,$pos,$d)")?
-            .Turn(owner_id) => tx.exec(sql"INSERT INTO turn_attachments(turn_revision, ord, position, digest) VALUES($owner_id,$i,$pos,$d)")?
-            .Queue(owner_id) => tx.exec(sql"INSERT INTO queue_attachments(queue_id, ord, position, digest) VALUES($owner_id,$i,$pos,$d)")?
+            .Entry(owner_id) => tx.exec(sql"INSERT INTO entry_attachments(entry_cursor, ord, position, digest, mime, filename) VALUES($owner_id,$i,$pos,$d,$m,$fn_name)")?
+            .Turn(owner_id) => tx.exec(sql"INSERT INTO turn_attachments(turn_revision, ord, position, digest, mime, filename) VALUES($owner_id,$i,$pos,$d,$m,$fn_name)")?
+            .Queue(owner_id) => tx.exec(sql"INSERT INTO queue_attachments(queue_id, ord, position, digest, mime, filename) VALUES($owner_id,$i,$pos,$d,$m,$fn_name)")?
             .ReceiptItem(owner_id) => {
                 let sz = slot.blob.size_bytes
-                let m = slot.blob.mime
-                let fn_name = slot.blob.filename
                 tx.exec(sql"INSERT INTO receipt_item_attachments(receipt_item_id, ord, position, digest, size, mime, filename) VALUES($owner_id,$i,$pos,$d,$sz,$m,$fn_name)")?
             }
         }
