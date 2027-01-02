@@ -1,24 +1,5 @@
 namespace viz.core.client
 
-/// Validated non-empty machine slug/label (`[A-Za-z0-9][A-Za-z0-9._-]*`).
-@sealed
-@derive(Eq, Ord, Hash)
-pub struct MachineName { pub value: str }
-
-/// Parses and validates a non-empty machine name slug/label.
-pub fn MachineName.parse(raw: str) -> MachineName fails { std.Malformed } {
-    let trimmed = raw.trim()
-    let n = trimmed.len()
-    if n == 0 || !std.text.is_ascii_alnum(trimmed.byte(0)) {
-        fail std.Malformed { at: 0 }
-    }
-    for i in 1u64..n {
-        let b = trimmed.byte(i)
-        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' { fail std.Malformed { at: i } }
-    }
-    MachineName { value: trimmed.clone() }
-}
-
 /// Connection and compatibility state of one registered machine peer.
 @derive(Eq)
 pub enum MachineStatus {
@@ -31,7 +12,7 @@ pub enum MachineStatus {
 @derive(Eq)
 pub struct PeerSummary {
     pub machine: viz.core.Machine
-    pub name: MachineName
+    pub name: viz.core.MachineName
     pub is_local: bool
     pub status: MachineStatus
     pub revision: viz.core.Revision
@@ -42,7 +23,7 @@ pub struct PeerSummary {
 @derive(Eq)
 pub struct FederatedHit {
     pub machine: viz.core.Machine
-    pub machine_name: MachineName
+    pub machine_name: viz.core.MachineName
     pub entry: viz.core.Entry
 }
 
@@ -57,7 +38,7 @@ pub struct FederatedSearchResult {
 @derive(Eq)
 pub struct FederatedThread {
     pub machine: viz.core.Machine
-    pub machine_name: MachineName
+    pub machine_name: viz.core.MachineName
     pub is_local: bool
     pub conversation: viz.core.Conversation
 }
@@ -66,7 +47,7 @@ pub struct FederatedThread {
 @derive(Eq)
 pub struct FederatedProject {
     pub machine: viz.core.Machine
-    pub machine_name: MachineName
+    pub machine_name: viz.core.MachineName
     pub is_local: bool
     pub workspace: viz.core.Workspace
 }
@@ -91,7 +72,7 @@ pub enum RouteError {
 }
 
 priv struct PeerEntry {
-    priv name: MachineName
+    priv name: viz.core.MachineName
     priv is_local: bool
     priv session: viz.core.SessionId
     priv status: MachineStatus
@@ -127,7 +108,7 @@ priv fn FederatedClient.sorted_machines(f: FederatedClient) -> Vec<viz.core.Mach
 
 /// Registers a local or remote machine peer with its own isolated `Client`.
 pub fn FederatedClient.register_machine(
-    mut f: FederatedClient, machine: viz.core.Machine, name: MachineName, is_local: bool, session_id: viz.core.SessionId,
+    mut f: FederatedClient, machine: viz.core.Machine, name: viz.core.MachineName, is_local: bool, session_id: viz.core.SessionId,
 ) -> bool {
     let client = Client.new(session_id, machine)
     f.register_online(name, is_local, move client)
@@ -136,7 +117,7 @@ pub fn FederatedClient.register_machine(
 /// Transfers an already-populated `Client` directly into `FederatedClient` as an `.Online` peer
 /// without creating a throwaway client or cloning its snapshot.
 pub fn FederatedClient.register_online(
-    mut f: FederatedClient, name: MachineName, is_local: bool, move client: Client,
+    mut f: FederatedClient, name: viz.core.MachineName, is_local: bool, move client: Client,
 ) -> bool {
     let machine = client.view.machine
     if machine.value == 0 || f.peers.contains(machine) { return false }
@@ -171,7 +152,8 @@ pub fn FederatedClient.missed_names(f: FederatedClient) -> Vec<str> {
     for machine in f.sorted_machines() {
         if f.peers.get_view(machine) is .Some(peer) {
             if !(peer.status is .Online) {
-                missed.push(peer.name.value.clone())
+                let s: str = peer.name.value
+                missed.push(s.clone())
             }
         }
     }

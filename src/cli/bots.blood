@@ -61,12 +61,12 @@ priv enum ThreadOutputMode {
 
 priv fn write_thread_output(
     c: viz.core.client.Client,
-    thread_id: u64,
+    thread: viz.core.Thread,
     mode: ThreadOutputMode,
 ) needs { std.sys.Stdio } fails { viz.runtime.wire.Failure, std.sys.IoError } {
     match mode {
-        .Json => write_thread_json(c, thread_id)?
-        .PlainId => std.sys.Stdio.write_out("$thread_id\n")?
+        .Json => write_thread_json(c, thread)?
+        .PlainId => std.sys.Stdio.write_out("${thread.value}\n")?
         .Silent => {}
     }
 }
@@ -130,7 +130,7 @@ fn bot_command(
             let .Some(resolved) = c.take_outcome(cmd.id) else { fail .Transport(.Closed("")) }
             refresh_to_sync(mut link, mut c, resolved.sync_seq)?
             let .Some(.Thread(created)) = resolved.allocated else { fail .Transport(.Closed("")) }
-            write_thread_output(c, created.thread.value, if json { .Json } else { .PlainId })?
+            write_thread_output(c, created.thread, if json { .Json } else { .PlainId })?
         }
         .Set { instructions, connector, no_connector, thread } => {
             let t = c.locate(thread.as_key())?
@@ -147,28 +147,28 @@ fn bot_command(
             let cmd = c.issue(.UpdateBot { thread: t.thread, instructions: instructions.clone(), connector: patch })
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, cmd.id)?
-            write_thread_output(c, t.thread.value, if json { .Json } else { .Silent })?
+            write_thread_output(c, t.thread, if json { .Json } else { .Silent })?
         }
         .Pause { thread } => {
             let t = c.locate(thread.as_key())?
             let cmd = c.issue(.Pause(t.thread))
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, cmd.id)?
-            write_thread_output(c, t.thread.value, if json { .Json } else { .Silent })?
+            write_thread_output(c, t.thread, if json { .Json } else { .Silent })?
         }
         .Resume { thread } => {
             let t = c.locate(thread.as_key())?
             let cmd = c.issue(.Resume(t.thread))
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, cmd.id)?
-            write_thread_output(c, t.thread.value, if json { .Json } else { .Silent })?
+            write_thread_output(c, t.thread, if json { .Json } else { .Silent })?
         }
         .Wipe { thread } => {
             let t = c.locate(thread.as_key())?
             let cmd = c.issue(.Wipe(t.thread))
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, cmd.id)?
-            write_thread_output(c, t.thread.value, if json { .Json } else { .Silent })?
+            write_thread_output(c, t.thread, if json { .Json } else { .Silent })?
         }
     }
 }
@@ -246,12 +246,12 @@ fn message_command(
     }
 }
 
-priv fn wait_state_row(c: viz.core.client.Client, project_id: Option<u64>, thread_id: u64) -> WaitThreadJson {
+priv fn wait_state_row(c: viz.core.client.Client, target: viz.core.Target) -> WaitThreadJson {
     let snap = c.snapshot()
     let exists = false
-    let title = "$thread_id"
+    let title = "${target.thread.value}"
     for conv in snap.catalog.threads {
-        if conv.target.project_u64() == project_id && conv.target.thread.value == thread_id {
+        if conv.target == target {
             title = conv.title.clone()
             exists = true
             break
@@ -259,8 +259,8 @@ priv fn wait_state_row(c: viz.core.client.Client, project_id: Option<u64>, threa
     }
     if !exists {
         return WaitThreadJson {
-            project: project_id,
-            thread: thread_id,
+            project: target.project_u64(),
+            thread: target.thread.value,
             title,
             status: "deleted",
             ready: true,
@@ -269,15 +269,15 @@ priv fn wait_state_row(c: viz.core.client.Client, project_id: Option<u64>, threa
         }
     }
     for q in snap.questions {
-        if q.target.project_u64() == project_id && q.target.thread.value == thread_id {
+        if q.target == target {
             let prompt = match q.kind {
                 .Permission { title: qtitle, .. } => qtitle.clone()
                 .Form { message, .. } => message.clone()
                 .Url { message, .. } => message.clone()
             }
             return WaitThreadJson {
-                project: project_id,
-                thread: thread_id,
+                project: target.project_u64(),
+                thread: target.thread.value,
                 title,
                 status: "question",
                 ready: true,
@@ -292,7 +292,7 @@ priv fn wait_state_row(c: viz.core.client.Client, project_id: Option<u64>, threa
     let latest_output = ""
     let latest_diag = ""
     for turn in snap.turns {
-        if turn.target.project_u64() != project_id || turn.target.thread.value != thread_id { continue }
+        if turn.target != target { continue }
         if turn.status is .Accepted | .Running | .Stopping {
             has_active_turn = true
         }
@@ -304,7 +304,7 @@ priv fn wait_state_row(c: viz.core.client.Client, project_id: Option<u64>, threa
         }
     }
     let has_pending_queue = for item in snap.queue {
-        if item.target.project_u64() == project_id && item.target.thread.value == thread_id {
+        if item.target == target {
             if item.state is .Waiting | .Steering {
                 break true
             }
@@ -314,8 +314,8 @@ priv fn wait_state_row(c: viz.core.client.Client, project_id: Option<u64>, threa
     }
     let ready = !has_active_turn && !has_pending_queue
     WaitThreadJson {
-        project: project_id,
-        thread: thread_id,
+        project: target.project_u64(),
+        thread: target.thread.value,
         title,
         status: latest_status,
         ready,
@@ -399,16 +399,15 @@ fn wait_command(
     mut c: viz.core.client.Client,
 ) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
     let json = format == .Json
-    let resolved: Vec<(Option<u64>, u64)> = []
+    let resolved: Vec<viz.core.Target> = []
     for key in targets {
         let t = c.locate(key.as_key())?
-        let pair = (t.project_u64(), t.thread.value)
-        if !resolved.contains(pair) { resolved.push(pair) }
+        if !resolved.contains(t) { resolved.push(t) }
     }
     loop {
         let states: Vec<WaitThreadJson> = []
-        for (pid, tid) in resolved {
-            states.push(wait_state_row(c, pid, tid))
+        for t in resolved {
+            states.push(wait_state_row(c, t))
         }
         let has_deleted = wait_has_deleted(states.view_of())
         if has_deleted || wait_satisfied(mode, states.view_of()) {

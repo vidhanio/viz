@@ -43,7 +43,12 @@ priv fn has_sealed_attr(code: str) -> bool {
 priv fn is_single_str_value_body(body: str) -> bool {
     let trimmed = body.trim()
     let clean = if trimmed.ends_with(",") { trimmed[0..(trimmed.len() - 1)].trim() } else { trimmed }
-    clean == "pub value: str"
+    if clean == "pub value: str" { return true }
+    if clean.starts_with("pub value: ") && clean.ends_with("Str") {
+        let ty = clean[11u64..clean.len()].trim()
+        return !ty.is_empty() && !ty.contains(" ") && !ty.contains(",")
+    }
+    false
 }
 
 priv fn check_sealed_newtypes(path: str, lines: [str], mut violations: Vec<str>) {

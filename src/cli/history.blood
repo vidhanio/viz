@@ -74,7 +74,7 @@ fn search_command(args: SearchArgs, json: bool, mut link: viz.runtime.wire.PeerL
         .Thread(key) => .Thread(c.locate(key.as_key())?.thread)
         .Project(key) => .Project(c.locate_project(key.as_key())?)
     }
-    let cursor: u64 = if args.before is .Some(parsed) { parsed.value } else { 0 }
+    let cursor: u64 = args.before ?? 0u64
     let limit: u64 = if args.limit is .Some(parsed) { parsed.value } else { 24 }
     let query = viz.core.client.search(scope, args.term, cursor, limit)?
     let page = link.read(mut c, query)?
@@ -161,9 +161,9 @@ priv fn turn_state_from_page(page: view viz.core.Page) -> TurnState fails { viz.
     }
 }
 
-priv fn follow_state(c: viz.core.client.Client, project_id: Option<u64>, thread_id: u64, turn: u64) -> Option<TurnState> {
+priv fn follow_state(c: viz.core.client.Client, target: viz.core.Target, turn: viz.core.Revision) -> Option<TurnState> {
     for item in c.snapshot().turns {
-        if item.target.project_u64() != project_id || item.target.thread.value != thread_id || item.revision.value != turn {
+        if item.target != target || item.revision != turn {
             continue
         }
         let exit_code: Option<u8> = match item.status {
@@ -206,8 +206,7 @@ priv fn format_disposition_text(c: viz.core.client.Client, disp: viz.core.Submis
 
 priv fn write_disposition_json(
     c: viz.core.client.Client,
-    project_id: Option<u64>,
-    thread_id: u64,
+    target: viz.core.Target,
     disp: viz.core.SubmissionDisposition,
 ) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let (status, qid, note) = match disp {
@@ -216,22 +215,22 @@ priv fn write_disposition_json(
         .Started(_) => ("started", viz.core.QueueId { value: 0 }, "")
     }
     write_json_line(SendQueuedJson {
-        project: project_id,
-        thread: thread_id,
+        project: target.project_u64(),
+        thread: target.thread.value,
         status,
         queue_id: .Some(qid.value),
         note,
     })?
 }
 
-priv fn write_send_detached_json(project_id: Option<u64>, thread_id: u64, mode: SubmitMode) needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn write_send_detached_json(target: viz.core.Target, mode: SubmitMode) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let mode_str = match mode {
         .Steer => "steer"
         .Queue => "queue"
     }
     write_json_line(SendDetachedJson {
-        project: project_id,
-        thread: thread_id,
+        project: target.project_u64(),
+        thread: target.thread.value,
         status: "accepted",
         mode: mode_str,
     })?
@@ -249,27 +248,25 @@ priv fn emit_follow_slice(text: str, json: bool, mut full_output: str) needs { s
 priv const FOLLOW_LONG_POLL_MS: u64 = 5_000u64
 
 fn follow_sent(
-    project_id: Option<u64>,
-    thread_id: u64,
+    target: viz.core.Target,
     op: viz.core.Operation,
-    turn: u64,
+    turn: viz.core.Revision,
     json: bool,
     mut link: viz.runtime.wire.PeerLink,
     mut c: viz.core.client.Client,
-    machine_label: str = "",
+    machine: Option<viz.core.MachineName> = .None,
 ) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { viz.runtime.wire.Failure, std.sys.IoError } {
-    let thread = viz.core.Thread { value: thread_id }
     c.watch_chunks(.Some(op))
     defer c.watch_chunks(.None)
     let offset: u64 = 0
     let full_output = ""
     loop {
         let chunks = c.take_streamed_chunks(op)
-        let maybe_state: Option<TurnState> = match follow_state(c, project_id, thread_id, turn) {
+        let maybe_state: Option<TurnState> = match follow_state(c, target, turn) {
             .Some(live) => .Some(live)
             .None => {
-                if c.snapshot().revision.value >= turn {
-                    let page = link.read(mut c, viz.core.client.page(thread, .Turn, turn, std.i64.MAX.to_u64()))?
+                if c.snapshot().revision >= turn {
+                    let page = link.read(mut c, viz.core.client.page(target.thread, .Turn, turn.value, std.i64.MAX.to_u64()))?
                     .Some(turn_state_from_page(page)?)
                 } else {
                     .None
@@ -299,15 +296,15 @@ fn follow_sent(
                 emit_follow_slice(state.output[offset..state.output.len()], json, mut full_output)?
                 offset = state.output.len()
             }
-            if state.exit_code.is_none() && has_pending_question(c, project_id, thread_id) {
+            if state.exit_code.is_none() && has_pending_question(c, target) {
                 let current_out: view str = if json { full_output } else { state.output }
-                if check_pending_question_exit(c, project_id, thread_id, turn, current_out, json, machine_label)? {
+                if check_pending_question_exit(c, target, turn, current_out, json, machine)? {
                     return EXIT_REFUSED
                 }
             }
             if state.exit_code is .Some(code) {
                 if json {
-                    write_json_line(RunResult { project: project_id, thread: thread_id, turn, status: state.label, output: full_output, diagnostic: state.diagnostic.clone() })?
+                    write_json_line(RunResult { project: target.project_u64(), thread: target.thread.value, turn: turn.value, status: state.label, output: full_output, diagnostic: state.diagnostic.clone() })?
                 } else if code == EXIT_OK {
                     std.sys.Stdio.write_out("\n")?
                 }
@@ -318,7 +315,7 @@ fn follow_sent(
                 }
                 return code
             }
-        } else if has_pending_question(c, project_id, thread_id) && check_pending_question_exit(c, project_id, thread_id, turn, "", json, machine_label)? {
+        } else if has_pending_question(c, target) && check_pending_question_exit(c, target, turn, "", json, machine)? {
             return EXIT_REFUSED
         }
         // Long-poll directly on server `.Next { wait_ms }` — zero Clock.sleep polling!
@@ -327,23 +324,22 @@ fn follow_sent(
 }
 
 fn complete_submission(
-    project_id: Option<u64>,
-    thread_id: u64,
+    target: viz.core.Target,
     cmd_id: viz.core.Operation,
     json: bool,
     mut link: viz.runtime.wire.PeerLink,
     mut c: viz.core.client.Client,
-    machine_label: str = "",
+    machine: Option<viz.core.MachineName> = .None,
 ) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { viz.runtime.wire.Failure, std.sys.IoError } {
     let .Some(resolved) = c.take_outcome(cmd_id) else { fail .Transport(.Closed("")) }
     let .Accepted(turn_rev) = resolved.result else { fail .Transport(.Closed("")) }
     refresh_to_sync(mut link, mut c, resolved.sync_seq)?
     let .Some(disp) = resolved.disposition else { fail .Transport(.Closed("")) }
     match disp {
-        .Started(started_op) => follow_sent(project_id, thread_id, started_op, turn_rev.value, json, mut link, mut c, machine_label)?
+        .Started(started_op) => follow_sent(target, started_op, turn_rev, json, mut link, mut c, machine)?
         .Steering(_) | .Queued(_) => {
             if json {
-                write_disposition_json(c, project_id, thread_id, disp)?
+                write_disposition_json(c, target, disp)?
             } else {
                 std.sys.Stdio.write_out(format_disposition_text(c, disp))?
             }
@@ -362,7 +358,7 @@ struct FollowOptions {
     json: bool
 }
 
-fn follow(key: str, move prompt: str, attachments: [PathArg], options: FollowOptions, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client, machine_label: str = "") -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, Exit, viz.runtime.wire.Failure, std.sys.IoError } {
+fn follow(key: str, move prompt: str, attachments: [PathArg], options: FollowOptions, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client, machine: Option<viz.core.MachineName> = .None) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, Exit, viz.runtime.wire.Failure, std.sys.IoError } {
     let t = c.locate(key)?
     let slots = ingest_attachments(attachments, mut link)?
     let cmd = match options.mode {
@@ -373,9 +369,9 @@ fn follow(key: str, move prompt: str, attachments: [PathArg], options: FollowOpt
     if options.detach {
         let _ = c.take_outcome(cmd.id)
         if options.json {
-            write_send_detached_json(t.project_u64(), t.thread.value, options.mode)?
+            write_send_detached_json(t, options.mode)?
         }
         return 0
     }
-    complete_submission(t.project_u64(), t.thread.value, cmd.id, options.json, mut link, mut c, machine_label)?
+    complete_submission(t, cmd.id, options.json, mut link, mut c, machine)?
 }

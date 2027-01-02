@@ -14,10 +14,8 @@ priv fn fed_target(project: u64, thread_id: u64) -> viz.core.Target {
     }
 }
 
-priv fn fed_name(raw: str) -> MachineName {
-    try { MachineName.parse(raw)? } catch {
-        std.Malformed { .. } => MachineName { value: "invalid" }
-    }
+priv fn fed_name(raw: str) -> viz.core.MachineName fails { std.Malformed } {
+    viz.core.MachineName.parse(raw)?
 }
 
 priv fn fed_snapshot(
@@ -56,33 +54,35 @@ priv fn fed_entry(target: viz.core.Target, title: str, cursor: u64, text: str) -
 
 priv fn fed_setup_pair() -> FederatedClient {
     let fc = FederatedClient.new()
-    assert(fc.register_machine(FED_M1, fed_name("local"), true, viz.core.SessionId { value: 1 }))
-    assert(fc.register_machine(FED_M2, fed_name("gpu-box"), false, viz.core.SessionId { value: 2 }))
+    let .Ok(m1) = try fed_name("local") else { assert(false); return fc }
+    let .Ok(m2) = try fed_name("gpu-box") else { assert(false); return fc }
+    assert(fc.register_machine(FED_M1, m1, true, viz.core.SessionId { value: 1 }))
+    assert(fc.register_machine(FED_M2, m2, false, viz.core.SessionId { value: 2 }))
     let _: Option<ReconnectReport> = try fc.reconnect(FED_M1, FED_STORE1, fed_snapshot(FED_M1, 1, "local-proj", "Thread One Local"))
     let _: Option<ReconnectReport> = try fc.reconnect(FED_M2, FED_STORE2, fed_snapshot(FED_M2, 1, "remote-proj", "Thread One Remote"))
     fc
 }
 
 test "MachineName parses valid slugs and rejects empty or malformed inputs" {
-    assert(MachineName.parse("local")? == MachineName { value: "local" })
-    assert(MachineName.parse("  gpu-box_01.lan  ")? == MachineName { value: "gpu-box_01.lan" })
-    assert((try MachineName.parse("")).is_err())
-    assert((try MachineName.parse("   ")).is_err())
-    assert((try MachineName.parse("-bad")).is_err())
-    assert((try MachineName.parse(".hidden")).is_err())
-    assert((try MachineName.parse("bad host")).is_err())
-    assert((try MachineName.parse("bad/host")).is_err())
-    assert((try MachineName.parse("bad@host")).is_err())
+    assert(viz.core.MachineName.parse("local")?.value == "local")
+    assert(viz.core.MachineName.parse("  gpu-box_01.lan  ")?.value == "gpu-box_01.lan")
+    assert((try viz.core.MachineName.parse("")).is_err())
+    assert((try viz.core.MachineName.parse("   ")).is_err())
+    assert((try viz.core.MachineName.parse("-bad")).is_err())
+    assert((try viz.core.MachineName.parse(".hidden")).is_err())
+    assert((try viz.core.MachineName.parse("bad host")).is_err())
+    assert((try viz.core.MachineName.parse("bad/host")).is_err())
+    assert((try viz.core.MachineName.parse("bad@host")).is_err())
 }
 
 test "same-numbered threads on Machine 1 and Machine 2 stay strictly isolated across views and search" {
     let fc = fed_setup_pair()
 
     // Registration guards reject duplicate machine, second local, duplicate name, and machine 0.
-    assert(!fc.register_machine(viz.core.Machine { value: 0 }, fed_name("zero"), false, viz.core.SessionId { value: 9 }))
-    assert(!fc.register_machine(FED_M2, fed_name("dup-id"), false, viz.core.SessionId { value: 9 }))
-    assert(!fc.register_machine(viz.core.Machine { value: 3 }, fed_name("local"), false, viz.core.SessionId { value: 9 }))
-    assert(!fc.register_machine(viz.core.Machine { value: 3 }, fed_name("second-local"), true, viz.core.SessionId { value: 9 }))
+    assert(!fc.register_machine(viz.core.Machine { value: 0 }, fed_name("zero")?, false, viz.core.SessionId { value: 9 }))
+    assert(!fc.register_machine(FED_M2, fed_name("dup-id")?, false, viz.core.SessionId { value: 9 }))
+    assert(!fc.register_machine(viz.core.Machine { value: 3 }, fed_name("local")?, false, viz.core.SessionId { value: 9 }))
+    assert(!fc.register_machine(viz.core.Machine { value: 3 }, fed_name("second-local")?, true, viz.core.SessionId { value: 9 }))
 
     // Both Thread 1 entries appear distinctly in visible views with their own machines.
     let peers = fc.peers()

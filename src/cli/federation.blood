@@ -39,12 +39,7 @@ priv struct FederatedSearchJson {
     priv missed_machines: Vec<str>
 }
 
-priv fn fed_now_ns() -> u64 needs { std.sys.Clock } {
-    let ns = std.sys.Clock.wall().ns
-    if ns < 0i64 { 0u64 } else { ns.to_u64() }
-}
-
-priv fn fed_peer_reason(err: viz.runtime.wire.Error, stderr: str) -> str {
+priv fn peer_reason(err: viz.runtime.wire.Error, stderr: str) -> str {
     let msg = std.text.show(err)
     if !stderr.is_empty() && !msg.contains(stderr) {
         if msg.is_empty() { stderr } else { "$msg ($stderr)" }
@@ -53,35 +48,18 @@ priv fn fed_peer_reason(err: viz.runtime.wire.Error, stderr: str) -> str {
     }
 }
 
-priv fn fed_missed_names(fed: viz.core.client.FederatedClient) -> Vec<str> {
-    let missed: Vec<str> = []
-    for peer in fed.peers() {
-        if !(peer.status is .Online) {
-            missed.push(peer.name.value.clone())
-        }
-    }
-    missed
-}
-
-priv fn fed_any_online(fed: viz.core.client.FederatedClient) -> bool {
-    for peer in fed.peers() {
-        if peer.status is .Online { return true }
-    }
-    false
-}
-
-priv fn fed_warn_missed(missed: [str]) needs { std.sys.Stdio } {
+priv fn warn_missed(missed: [str]) needs { std.sys.Stdio } {
     if missed.is_empty() { return }
     let list = std.text.join(missed.to_vec(), ", ")
     std.sys.Stdio.eprintln("warning: unreachable machines omitted: $list")
 }
 
-priv fn fed_remaining_ns(deadline: u64) -> Option<u64> needs { std.sys.Clock } {
+priv fn remaining_ns(deadline: u64) -> Option<u64> needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
     if now >= deadline { .None } else { .Some(deadline - now) }
 }
 
-priv fn fed_open_endpoint(
+priv fn open_endpoint(
     endpoint: MachineEndpoint,
     timeout_ns: u64,
 ) -> viz.runtime.wire.PeerLink needs { std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Poll } fails { viz.runtime.wire.Error } {
@@ -114,7 +92,7 @@ priv enum PeerProbeOutcome {
     Incompatible(str)
 }
 
-priv fn fed_count_named_projects(c: viz.core.client.Client, name: str) -> u64 {
+priv fn count_named_projects(c: viz.core.client.Client, name: str) -> u64 {
     let count: u64 = 0u64
     for p in c.snapshot().catalog.projects {
         if p.name == name { count += 1u64 }
@@ -128,10 +106,10 @@ priv enum ProbeResultTag {
     Incompatible(str)
 }
 
-priv fn fed_probe_query(
+priv fn probe_query(
     mut link: viz.runtime.wire.PeerLink,
     mut tmp: viz.core.client.Client,
-    machine_name: str,
+    machine_name: viz.core.MachineName,
     s_args: FederatedSearchArgs,
     deadline: u64,
 ) -> ProbeResultTag needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
@@ -140,7 +118,7 @@ priv fn fed_probe_query(
         .None => .All
         .Some(ref_key) => {
             let pname = ref_key.as_key()
-            let matches = fed_count_named_projects(tmp, pname)
+            let matches = count_named_projects(tmp, pname)
             if matches == 0u64 { return .Online(.NoProject) }
             if matches > 1u64 { return .Online(.AmbiguousProject(pname)) }
             let .Ok(pid) = try tmp.locate_project(pname) else { return .Online(.NoProject) }
@@ -151,50 +129,50 @@ priv fn fed_probe_query(
         .Ok(query) => query
         .Err(_) => return .Online(.Refused("invalid search query")),
     }
-    let .Some(rem) = fed_remaining_ns(deadline) else {
+    let .Some(rem) = remaining_ns(deadline) else {
         return .Partitioned("timed out")
     }
     match (try link.read_within(mut tmp, q, rem)) {
         .Ok(page) => .Online(.Matched(move page))
         .Err(.Transport(.Incompatible(reason))) => .Incompatible(reason.clone())
-        .Err(.Transport(.Busy)) => .Online(.Refused("search request refused on '$machine_name'"))
+        .Err(.Transport(.Busy)) => .Online(.Refused("search request refused on '${machine_name.value}'"))
         .Err(.Transport(err)) => {
-            let reason = fed_peer_reason(err, link.recent_stderr())
+            let reason = peer_reason(err, link.recent_stderr())
             .Partitioned(if reason.is_empty() { "search read failed" } else { reason })
         }
-        .Err(.Denied(reason)) => .Online(.Refused("search request refused on '$machine_name': ${std.text.show(reason)}"))
-        .Err(.Blob(_) | .Connector { .. }) => .Online(.Refused("search request refused on '$machine_name'"))
+        .Err(.Denied(reason)) => .Online(.Refused("search request refused on '${machine_name.value}': ${std.text.show(reason)}"))
+        .Err(.Blob(_) | .Connector { .. }) => .Online(.Refused("search request refused on '${machine_name.value}'"))
     }
 }
 
-priv fn fed_probe_one(
+priv fn probe_one(
     target: MachineTarget,
     sess_id: u64,
     timeout_ns: u64,
     search_opt: Option<FederatedSearchArgs>,
 ) -> PeerProbeOutcome needs { std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Poll } {
     let deadline = std.u64.saturating_add(std.sys.Clock.now(), timeout_ns)
-    let .Some(open_rem) = fed_remaining_ns(deadline) else {
+    let .Some(open_rem) = remaining_ns(deadline) else {
         return .Partitioned("timed out")
     }
-    let opened = try fed_open_endpoint(target.endpoint, open_rem)
+    let opened = try open_endpoint(target.endpoint, open_rem)
     let link = match move opened {
         .Ok(l) => move l
         .Err(.Incompatible(reason)) => return .Incompatible(reason.clone())
         .Err(err) => return .Partitioned(std.text.show(err))
     }
-    let tmp = viz.core.client.Client.new(viz.core.SessionId { value: sess_id }, viz.core.Machine { value: target.id })
+    let tmp = viz.core.client.Client.new(viz.core.SessionId { value: sess_id }, target.id)
     let tag: ProbeResultTag = {
         defer viz.runtime.wire.PeerLink.close(move link, mut tmp)
 
         // 1. Hello -> Welcome handshake (bounded by overall probe deadline).
-        let hello_step: ProbeStep = match fed_remaining_ns(deadline) {
+        let hello_step: ProbeStep = match remaining_ns(deadline) {
             .None => .Partitioned("timed out")
             .Some(rem) => try {
                 .Ok(link.exchange_within(mut tmp, rem)?)
             } catch {
                 viz.runtime.wire.Failure.Transport(.Incompatible(reason)) => .Incompatible(reason.clone())
-                viz.runtime.wire.Failure.Transport(err) => .Partitioned(fed_peer_reason(err, link.recent_stderr()))
+                viz.runtime.wire.Failure.Transport(err) => .Partitioned(peer_reason(err, link.recent_stderr()))
                 viz.runtime.wire.Failure.Denied(reason) => .Partitioned("handshake refused: ${std.text.show(reason)}")
                 viz.runtime.wire.Failure.Blob(err) => .Partitioned("handshake error: ${std.text.show(err)}")
                 viz.runtime.wire.Failure.Connector { message, .. } => .Partitioned(message.clone())
@@ -210,13 +188,13 @@ priv fn fed_probe_one(
             early
         } else {
             // 2. Subscribe -> authoritative Snapshot (bounded by remaining probe deadline).
-            let sub_step: ProbeStep = match fed_remaining_ns(deadline) {
+            let sub_step: ProbeStep = match remaining_ns(deadline) {
                 .None => .Partitioned("timed out")
                 .Some(rem) => try {
                     .Ok(link.refresh_within(mut tmp, rem)?)
                 } catch {
                     viz.runtime.wire.Failure.Transport(.Incompatible(reason)) => .Incompatible(reason.clone())
-                    viz.runtime.wire.Failure.Transport(err) => .Partitioned(fed_peer_reason(err, link.recent_stderr()))
+                    viz.runtime.wire.Failure.Transport(err) => .Partitioned(peer_reason(err, link.recent_stderr()))
                     viz.runtime.wire.Failure.Denied(reason) => .Partitioned("subscribe refused: ${std.text.show(reason)}")
                     viz.runtime.wire.Failure.Blob(err) => .Partitioned("subscribe error: ${std.text.show(err)}")
                     viz.runtime.wire.Failure.Connector { message, .. } => .Partitioned(message.clone())
@@ -233,7 +211,7 @@ priv fn fed_probe_one(
             } else if tmp.store_id().is_none() {
                 .Partitioned("missing store ID after handshake")
             } else if search_opt is .Some(s_args) {
-                fed_probe_query(mut link, mut tmp, target.name.value, s_args, deadline)
+                probe_query(mut link, mut tmp, target.name, s_args, deadline)
             } else {
                 .Online(.Skipped)
             }
@@ -253,7 +231,7 @@ priv struct ProbeBatch {
     priv matched_search_project: bool
 }
 
-priv fn fed_probe_peers(
+priv fn probe_peers(
     targets: [MachineTarget],
     timeout_ns: u64,
     search_opt: Option<FederatedSearchArgs>,
@@ -262,12 +240,13 @@ priv fn fed_probe_peers(
         .Ok(b) => std.bytes.load_u64_be(b, 0)
         .Err(_) => 1u64
     }
-    let now_ts = viz.core.Timestamp { value: fed_now_ns() }
+    let wall_ns = std.sys.Clock.wall().ns
+    let now_ts = viz.core.Timestamp { value: if wall_ns < 0i64 { 0u64 } else { wall_ns.to_u64() } }
     let outcomes: Vec<PeerProbeOutcome> = scope {
         let tasks = Vec.new_linear()
         for idx in 0u64..targets.len {
             let sess_id = base_seed ^ (idx + 1u64)
-            tasks.push_linear(fork { fed_probe_one(targets[idx], sess_id, timeout_ns, search_opt) })
+            tasks.push_linear(fork { probe_one(targets[idx], sess_id, timeout_ns, search_opt) })
         }
         let joined: Vec<PeerProbeOutcome> = Vec.with_capacity(targets.len)
         std.Vec.drain_with(move tasks) { move task =>
@@ -285,7 +264,7 @@ priv fn fed_probe_peers(
     std.Vec.drain_with(move outcomes) { move outcome =>
         let target = targets[idx]
         idx += 1u64
-        let m = viz.core.Machine { value: target.id }
+        let m = target.id
         let sess = viz.core.SessionId { value: base_seed ^ idx }
         let is_local = target.endpoint is .Local { .. }
 
@@ -336,7 +315,7 @@ priv fn write_machines_output(
     targets: [MachineTarget],
     json: bool,
 ) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let hosts_by_id: Map<u64, str> = Map.new()
+    let hosts_by_id: Map<viz.core.Machine, str> = Map.new()
     for t in targets {
         if t.endpoint is .Remote { host, .. } {
             hosts_by_id.insert(t.id, host.clone())
@@ -350,9 +329,9 @@ priv fn write_machines_output(
             .Incompatible { reason: r } => ("incompatible", .Some(r.clone()))
         }
         let store_id: Option<u64> = peer.store_id.map { move sid => sid.value }
-        let host = hosts_by_id.lookup(peer.machine.value)
+        let host = hosts_by_id.lookup(peer.machine)
         rows.push(MachineStatusJson {
-            name: peer.name.value.clone(),
+            name: { let s: str = peer.name.value; s.clone() },
             id: peer.machine.value,
             is_local: peer.is_local,
             status: status_str,
@@ -390,44 +369,35 @@ priv fn write_machines_output(
     out.finish()?
 }
 
-priv fn fed_peer_project_name(fed: viz.core.client.FederatedClient, machine_id: u64, project_id: Option<u64>) -> str {
-    let .Some(pid) = project_id else { return "-" }
-    let .Some(snap) = fed.peer_snapshot(viz.core.Machine { value: machine_id }) else { return "$pid" }
-    for p in snap.catalog.projects {
-        if p.id.value == pid { return p.name.clone() }
-    }
-    "$pid"
-}
-
 priv enum ProjectFilterCheck {
-    Ok(Map<u64, u64>)
+    Ok(Map<viz.core.Machine, viz.core.Project>)
     NotFound(str)
     Ambiguous { name: str, machine: str }
 }
 
 /// Validates a `--project NAME` filter across online peers: rejects ambiguity on any peer
 /// and returns `.NotFound` when at least one peer is online yet none holds the named project.
-priv fn fed_resolve_project_filter(
+priv fn resolve_project_filter(
     fed: viz.core.client.FederatedClient,
     project_name: str,
 ) -> ProjectFilterCheck {
-    let matched_ids: Map<u64, u64> = Map.new()
+    let matched_ids: Map<viz.core.Machine, viz.core.Project> = Map.new()
     let online_count: u64 = 0u64
     for peer in fed.peers() {
         if !(peer.status is .Online) { continue }
         online_count += 1u64
         let .Some(snap) = fed.peer_snapshot(peer.machine) else { continue }
-        let found: Option<u64> = .None
+        let found: Option<viz.core.Project> = .None
         for p in snap.catalog.projects {
             if p.name == project_name {
                 if found.is_some() {
-                    return .Ambiguous { name: project_name.clone(), machine: peer.name.value.clone() }
+                    return .Ambiguous { name: project_name.clone(), machine: { let s: str = peer.name.value; s.clone() } }
                 }
-                found = .Some(p.id.value)
+                found = .Some(p.id)
             }
         }
         if found is .Some(pid) {
-            matched_ids.insert(peer.machine.value, pid)
+            matched_ids.insert(peer.machine, pid)
         }
     }
     if online_count > 0u64 && matched_ids.len() == 0u64 {
@@ -436,23 +406,24 @@ priv fn fed_resolve_project_filter(
     .Ok(matched_ids)
 }
 
-priv fn fed_collect_threads(
+priv fn collect_threads(
     fed: viz.core.client.FederatedClient,
-    project_filter: Option<Map<u64, u64>>,
+    project_filter: Option<Map<viz.core.Machine, viz.core.Project>>,
 ) -> Vec<Thread> {
     let out: Vec<Thread> = []
     for ft in fed.visible_threads() {
         let t = ft.conversation
         if project_filter is .Some(by_machine) {
-            let .Some(want_pid) = by_machine.lookup(ft.machine.value) else { continue }
-            if t.target.project_u64() != .Some(want_pid) { continue }
+            let .Some(want_pid) = by_machine.lookup(ft.machine) else { continue }
+            if t.target.project != .Some(want_pid) { continue }
         }
         let cwd = if fed.peer_snapshot(ft.machine) is .Some(snap) {
             snap.catalog.directory(t.target)
         } else {
             t.cwd.clone()
         }
-        out.push(build_thread_record(t, cwd, .Some((ft.machine_name.value.clone(), ft.machine.value, ft.is_local))))
+        let mname: str = ft.machine_name.value
+        out.push(build_thread_record(t, cwd, .Some((mname.clone(), ft.machine.value, ft.is_local))))
     }
     out
 }
@@ -462,8 +433,8 @@ priv fn write_federated_list(
     args: ListArgs,
     json: bool,
 ) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let filter_map: Option<Map<u64, u64>> = match args.project {
-        .Some(ref_key) => match fed_resolve_project_filter(fed, ref_key.as_key()) {
+    let filter_map: Option<Map<viz.core.Machine, viz.core.Project>> = match args.project {
+        .Some(ref_key) => match resolve_project_filter(fed, ref_key.as_key()) {
             .Ok(m) => .Some(m)
             .NotFound(name) => {
                 std.sys.Stdio.eprintln("unknown project '$name' across online machines")
@@ -476,11 +447,11 @@ priv fn write_federated_list(
         }
         .None => .None
     }
-    let threads = fed_collect_threads(fed, filter_map)
-    let missed = fed_missed_names(fed)
+    let threads = collect_threads(fed, filter_map)
+    let missed = fed.missed_names()
     if json {
         write_json_line(FederatedListJson { threads, missed_machines: missed })?
-        return if fed_any_online(fed) { EXIT_OK } else { EXIT_CONNECTION }
+        return if fed.any_online() { EXIT_OK } else { EXIT_CONNECTION }
     }
     let rows: Vec<ThreadRowView> = Vec.with_capacity(threads.len())
     for t in threads {
@@ -489,7 +460,7 @@ priv fn write_federated_list(
         rows.push(ThreadRowView {
             machine_prefix: t.machine.clone() ?? "",
             machine_id: mid,
-            project_name: fed_peer_project_name(fed, mid, conv.target.project_u64()),
+            project_name: fed.peer_project_name(viz.core.Machine { value: mid }, conv.target.project),
             thread: conv.target.thread.value,
             parent: if conv.parent is .Some(p) { p.value } else { 0u64 },
             title: conv.title.clone(),
@@ -503,8 +474,8 @@ priv fn write_federated_list(
         })
     }
     write_thread_rows(rows, ThreadListViewOptions { tree: args.tree, include_archived: args.include_archived })?
-    fed_warn_missed(missed.view_of())
-    if fed_any_online(fed) { EXIT_OK } else { EXIT_CONNECTION }
+    warn_missed(missed.view_of())
+    if fed.any_online() { EXIT_OK } else { EXIT_CONNECTION }
 }
 
 priv fn write_federated_projects(
@@ -514,16 +485,17 @@ priv fn write_federated_projects(
     let projects: Vec<Project> = []
     for fp in fed.visible_projects() {
         let lead = fed.peer_project_lead(fp.machine, fp.workspace.id.value)
+        let mname: str = fp.machine_name.value
         projects.push(build_project_record(
             fp.workspace,
             lead,
-            .Some((fp.machine_name.value.clone(), fp.machine.value, fp.is_local)),
+            .Some((mname.clone(), fp.machine.value, fp.is_local)),
         ))
     }
-    let missed = fed_missed_names(fed)
+    let missed = fed.missed_names()
     if json {
         write_json_line(FederatedProjectListJson { projects, missed_machines: missed })?
-        return if fed_any_online(fed) { EXIT_OK } else { EXIT_CONNECTION }
+        return if fed.any_online() { EXIT_OK } else { EXIT_CONNECTION }
     }
     let out = std.io.StdoutWriter.new()
     for p in projects {
@@ -531,8 +503,8 @@ priv fn write_federated_projects(
         out.write_str("[$mname]  ${p.workspace.id.value}  ${p.workspace.name}  ${p.workspace.cwd}\n")?
     }
     out.finish()?
-    fed_warn_missed(missed.view_of())
-    if fed_any_online(fed) { EXIT_OK } else { EXIT_CONNECTION }
+    warn_missed(missed.view_of())
+    if fed.any_online() { EXIT_OK } else { EXIT_CONNECTION }
 }
 
 priv fn write_federated_search(
@@ -544,7 +516,7 @@ priv fn write_federated_search(
         std.sys.Stdio.eprintln(err_msg)
         return EXIT_REFUSED
     }
-    let any_online = fed_any_online(batch.fed)
+    let any_online = batch.fed.any_online()
     if any_online && args.project is .Some(ref_key) && !batch.matched_search_project {
         std.sys.Stdio.eprintln("unknown project '${ref_key.as_key()}' across online machines")
         return EXIT_REFUSED
@@ -554,8 +526,9 @@ priv fn write_federated_search(
     let max_hits = if args.limit is .Some(l) { l.value } else { DEFAULT_FEDERATED_SEARCH_SIZE }
     for h in merged.hits {
         if hits.len() >= max_hits { break }
+        let mname: str = h.machine_name.value
         hits.push(FederatedEntry {
-            machine: h.machine_name.value.clone(),
+            machine: mname.clone(),
             machine_id: h.machine.value,
             entry: h.entry.clone(),
         })
@@ -563,7 +536,8 @@ priv fn write_federated_search(
     let missed: Vec<str> = []
     for m in merged.missed_machines {
         if batch.fed.peer(m) is .Some(peer) {
-            missed.push(peer.name.value.clone())
+            let mname: str = peer.name.value
+            missed.push(mname.clone())
         } else {
             missed.push("machine-${m.value}")
         }
@@ -579,7 +553,7 @@ priv fn write_federated_search(
         out.write_str("[${h.machine}] [$proj_label/${e.title} #${e.target.thread.value} e${e.entry.value} c${e.cursor.value} ${e.kind.as_str()}] ${e.text}\n")?
     }
     out.finish()?
-    fed_warn_missed(missed.view_of())
+    warn_missed(missed.view_of())
     if any_online { EXIT_OK } else { EXIT_CONNECTION }
 }
 
@@ -593,16 +567,16 @@ fn run_federated(
     try {
         match command {
             .Machines => {
-                let batch = fed_probe_peers(targets.view_of(), viz.runtime.wire.SSH_PROBE_TIMEOUT_NS, .None)?
+                let batch = probe_peers(targets.view_of(), viz.runtime.wire.SSH_PROBE_TIMEOUT_NS, .None)?
                 write_machines_output(batch.fed, targets.view_of(), json)?
                 EXIT_OK
             }
             .List(args) => {
-                let batch = fed_probe_peers(targets.view_of(), viz.runtime.wire.SSH_PROBE_TIMEOUT_NS, .None)?
+                let batch = probe_peers(targets.view_of(), viz.runtime.wire.SSH_PROBE_TIMEOUT_NS, .None)?
                 write_federated_list(batch.fed, args, json)?
             }
             .ProjectList => {
-                let batch = fed_probe_peers(targets.view_of(), viz.runtime.wire.SSH_PROBE_TIMEOUT_NS, .None)?
+                let batch = probe_peers(targets.view_of(), viz.runtime.wire.SSH_PROBE_TIMEOUT_NS, .None)?
                 write_federated_projects(batch.fed, json)?
             }
             .Search(args) => {
@@ -611,7 +585,7 @@ fn run_federated(
                     std.sys.Stdio.eprintln("invalid search query (check term length and limits)")
                     return EXIT_REFUSED
                 }
-                let batch = fed_probe_peers(targets.view_of(), viz.runtime.wire.SSH_COMMAND_TIMEOUT_NS, .Some(args.clone()))?
+                let batch = probe_peers(targets.view_of(), viz.runtime.wire.SSH_COMMAND_TIMEOUT_NS, .Some(args.clone()))?
                 write_federated_search(batch, args, json)?
             }
         }
@@ -647,18 +621,22 @@ fn run_on_machine(
     let sock_path = std.path.join(state_dir, "viz.sock")
     let lower_target = std.text.ascii_lower_str(machine_arg.inner.value)
     if lower_target == "local" {
-        return run_action(command, sock_path, json, .Some(local_machine.value))?
+        return run_action(command, sock_path, json, .Some(local_machine))?
     }
     for remote in remotes {
         if std.text.ascii_lower_str(remote.name) == lower_target {
-            let ssh_cmd = match (try viz.runtime.wire.build_ssh_command(remote.ssh)) {
+            let .Ok(r_name) = try viz.core.MachineName.parse(remote.name) else {
+                std.sys.Stdio.eprintln("invalid machine name '${remote.name}'")
+                return EXIT_USAGE
+            }
+            let ssh_cmd = match (try remote.ssh.build_command()) {
                 .Ok(c) => c
                 .Err(_) => {
                     std.sys.Stdio.eprintln("invalid SSH configuration for machine '${remote.name}'")
                     return EXIT_USAGE
                 }
             }
-            return run_action_ssh(command, ssh_cmd, remote.name, remote.id.value, json)?
+            return run_action_ssh(command, ssh_cmd, r_name, remote.id, json)?
         }
     }
     std.sys.Stdio.eprintln("unknown machine '${machine_arg.inner.value}' (configure [machines.${machine_arg.inner.value}] in $config_path)")
@@ -682,23 +660,23 @@ fn run_federated_command(
         }
     }
     let sock_path = std.path.join(state_dir, "viz.sock")
-    let .Ok(local_name) = try viz.core.client.MachineName.parse("local") else {
+    let .Ok(local_name) = try viz.core.MachineName.parse("local") else {
         std.sys.Stdio.eprintln("internal error: invalid local machine name")
         return EXIT_FAILURE
     }
     let targets: Vec<MachineTarget> = [
         MachineTarget {
-            id: local_machine.value,
+            id: local_machine,
             name: local_name,
             endpoint: .Local { socket: sock_path },
         },
     ]
     for remote in remotes {
-        let .Ok(r_name) = try viz.core.client.MachineName.parse(remote.name) else {
+        let .Ok(r_name) = try viz.core.MachineName.parse(remote.name) else {
             std.sys.Stdio.eprintln("invalid machine name '${remote.name}'")
             return EXIT_USAGE
         }
-        let ssh_cmd = match (try viz.runtime.wire.build_ssh_command(remote.ssh)) {
+        let ssh_cmd = match (try remote.ssh.build_command()) {
             .Ok(c) => c
             .Err(_) => {
                 std.sys.Stdio.eprintln("invalid SSH configuration for machine '${remote.name}'")
@@ -706,7 +684,7 @@ fn run_federated_command(
             }
         }
         targets.push(MachineTarget {
-            id: remote.id.value,
+            id: remote.id,
             name: r_name,
             endpoint: .Remote { host: remote.ssh.destination(), ssh_cmd },
         })

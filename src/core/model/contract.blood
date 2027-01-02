@@ -6,6 +6,37 @@ pub const DELTA_RING_CAPACITY: u64 = 512
 @std.Json(transparent)
 pub struct Machine { pub value: u64 }
 
+/// Returns whether `s` is a valid machine slug/label (`[A-Za-z0-9][A-Za-z0-9._-]*`).
+pub fn is_valid_machine_name(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 || !std.text.is_ascii_alnum(s.byte(0u64)) { return false }
+    for i in 1u64..n {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' { return false }
+    }
+    true
+}
+
+/// Refined non-empty machine slug/label string.
+pub type MachineNameStr = str where is_valid_machine_name(self)
+
+impl std.Show for MachineNameStr {
+    fn show(x: MachineNameStr, mut s: str) { s.push(x) }
+}
+
+/// Validated non-empty machine slug/label (`[A-Za-z0-9][A-Za-z0-9._-]*`).
+@sealed
+@derive(Eq, Ord, Hash, Show, bind.Pack, std.Json)
+@std.Json(transparent)
+pub struct MachineName { pub value: MachineNameStr }
+
+/// Parses and validates a non-empty machine name slug/label (trims outer whitespace).
+pub fn MachineName.parse(raw: str) -> MachineName fails { std.Malformed } {
+    let trimmed = raw.trim()
+    if !is_valid_machine_name(trimmed) { fail std.Malformed { at: 0 } }
+    MachineName { value: MachineNameStr(trimmed.clone()) }
+}
+
 @derive(Copy, Eq, Ord, Hash, bind.Pack, std.Json)
 @std.Json(transparent)
 pub struct StoreId { pub value: u64 }

@@ -56,12 +56,11 @@ pub struct PendingQuestion {
 }
 
 /// Formats a runnable CLI command a waiting script can invoke to answer `q`.
-/// When `machine` is non-empty, prefixes `--machine <machine>` so remote suggestions remain runnable.
-pub fn format_answer_command(q: PendingQuestion, machine: str = "") -> str {
-    let prefix = if machine.is_empty() {
-        "viz answer ${q.target.thread.value} ${q.id.value}"
-    } else {
-        "viz --machine $machine answer ${q.target.thread.value} ${q.id.value}"
+/// When `machine` is `.Some(m)`, prefixes `--machine <m>` so remote suggestions remain runnable.
+pub fn format_answer_command(q: PendingQuestion, machine: Option<MachineName> = .None) -> str {
+    let prefix = match machine {
+        .Some(m) => "viz --machine ${m.value} answer ${q.target.thread.value} ${q.id.value}"
+        .None => "viz answer ${q.target.thread.value} ${q.id.value}"
     }
     match q.kind {
         .Permission { options, .. } => {
@@ -94,45 +93,13 @@ pub fn TaskKind.as_str(k: TaskKind) -> str {
 
 /// Identifier of a live tool or terminal task reported by an agent worker.
 @sealed
-@derive(Eq, Ord, Hash, Show)
-pub struct TaskId { pub value: str }
+@derive(Eq, Ord, Hash, Show, bind.Pack, std.Json)
+@std.Json(transparent)
+pub struct TaskId { pub value: LabelStr }
 
 pub fn TaskId.parse(raw: str) -> TaskId fails { std.Malformed } {
     if !is_valid_label(raw) { fail std.Malformed { at: 0 } }
-    TaskId { value: raw.clone() }
-}
-
-impl bind.Pack for TaskId {
-    fn pack(id: TaskId, mut out: buf<u8>) {
-        bind.Pack.pack(id.value, mut out)
-    }
-
-    fn unpack(bytes: [u8], mut r: bind.Reader) -> TaskId fails { std.Malformed } {
-        let raw: str = bind.Pack.unpack(bytes, mut r)?
-        TaskId.parse(raw)?
-    }
-}
-
-impl std.Json for TaskId {
-    fn to_json(x: TaskId, mut out: [u8], mut at: u64) {
-        std.Json.to_json(x.value, mut out, mut at)
-    }
-
-    fn from_json(bytes: [u8], mut at: u64) -> TaskId fails { std.json.Bad } {
-        std.Json.from_json_at(bytes, mut at, 0)?
-    }
-
-    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> TaskId fails { std.json.Bad } {
-        let start = at
-        let raw: str = std.Json.from_json_at(bytes, mut at, depth)?
-        TaskId.parse(raw) catch {
-            _ => fail std.json.Bad { at: start, expected: "task id", found: .Str }
-        }
-    }
-
-    fn absent() -> TaskId fails { std.json.Bad } {
-        fail std.json.Bad { at: 0, expected: "task id", found: .Missing }
-    }
+    TaskId { value: LabelStr(raw.clone()) }
 }
 
 /// Lifecycle status of a live background task.

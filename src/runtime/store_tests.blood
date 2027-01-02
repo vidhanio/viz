@@ -75,7 +75,7 @@ test "SQLite receipt persists refusals across reopen and rejects duplicate bot p
             let restored = Store.open(true, machine, "")?
             assert(restored.state.snapshot_view().revision == viz.core.Revision { value: 4 })
             let lead_found = for t in restored.state.snapshot_view().catalog.threads {
-                if t.kind == .Lead { break t.connector_for(.Discord).map { move p => p.value } == .Some("lead") && t.instructions == "Lead role" }
+                if t.kind == .Lead { break t.connector_for(.Discord).map { move p => let s: str = p.value; s } == .Some("lead") && t.instructions == "Lead role" }
             } else {
                 false
             }

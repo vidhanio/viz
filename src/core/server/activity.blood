@@ -2,7 +2,6 @@ namespace viz.core.server
 
 /// Records or updates a live tool/terminal task tagged with session provenance.
 pub fn State.record_task(mut s: State, move task: viz.core.BackgroundTask) {
-    if task.id.value.is_empty() { return }
     let clean = viz.core.BackgroundTask {
         id: task.id,
         target: task.target,
@@ -98,7 +97,6 @@ fn State.clear_activity_for_scope(mut s: State, scope: viz.core.Scope) {
 /// superseded generation can never be cancelled after a newer generation has taken over.
 fn State.validate_cancel_task(s: State, target: viz.core.Target, task_id: viz.core.TaskId) -> (viz.core.TaskKind, viz.core.SessionGen) fails { viz.core.Refusal } {
     if !s.snapshot.catalog.has_thread(target) { fail .UnknownThread }
-    if task_id.value.is_empty() { fail .Invalid }
     let latest_gen: u64 = 0u64
     let has_any = false
     for task in s.snapshot.tasks {

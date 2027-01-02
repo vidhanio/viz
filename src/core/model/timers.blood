@@ -7,58 +7,14 @@ pub struct TimerId { pub value: u64 }
 
 /// Validated per-thread name for a repeating cron schedule.
 @sealed
-@derive(Eq, Ord, Hash, Show)
-pub struct ScheduleName { pub value: str }
+@derive(Eq, Ord, Hash, Show, bind.Pack, std.Json)
+@std.Json(transparent)
+pub struct ScheduleName { pub value: LabelStr }
 
 /// Parses and validates a repeating schedule name.
 pub fn ScheduleName.parse(raw: str) -> ScheduleName fails { std.Malformed } {
-    if !is_valid_schedule_name(raw) { fail std.Malformed { at: 0 } }
-    ScheduleName { value: raw.clone() }
-}
-
-impl bind.Pack for ScheduleName {
-    fn pack(n: ScheduleName, mut out: buf<u8>) {
-        bind.Pack.pack(n.value, mut out)
-    }
-
-    fn unpack(bytes: [u8], mut r: bind.Reader) -> ScheduleName fails { std.Malformed } {
-        let raw: str = bind.Pack.unpack(bytes, mut r)?
-        ScheduleName.parse(raw)?
-    }
-}
-
-impl std.Json for ScheduleName {
-    fn to_json(x: ScheduleName, mut out: [u8], mut at: u64) {
-        std.Json.to_json(x.value, mut out, mut at)
-    }
-
-    fn from_json(bytes: [u8], mut at: u64) -> ScheduleName fails { std.json.Bad } {
-        std.Json.from_json_at(bytes, mut at, 0)?
-    }
-
-    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ScheduleName fails { std.json.Bad } {
-        let start = at
-        let raw: str = std.Json.from_json_at(bytes, mut at, depth)?
-        ScheduleName.parse(raw) catch {
-            _ => fail std.json.Bad { at: start, expected: "schedule name", found: .Str }
-        }
-    }
-
-    fn absent() -> ScheduleName fails { std.json.Bad } {
-        fail std.json.Bad { at: 0, expected: "schedule name", found: .Missing }
-    }
-}
-
-/// Validates a repeating schedule name (non-empty, no leading/trailing whitespace or control bytes).
-pub fn is_valid_schedule_name(raw: str) -> bool {
-    if raw.is_empty() { return false }
-    if raw.trim().len() != raw.len() { return false }
-    let bytes: [u8] = raw
-    for i in 0u64..bytes.len() {
-        let b = bytes[i]
-        if b < 0x20u8 || b == 0x7fu8 { return false }
-    }
-    true
+    if !is_valid_label(raw) { fail std.Malformed { at: 0 } }
+    ScheduleName { value: LabelStr(raw.clone()) }
 }
 
 /// Kind of scheduled timer: one-shot reminder or named repeating cron schedule.

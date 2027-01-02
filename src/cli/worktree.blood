@@ -63,11 +63,7 @@ priv fn sanitize_branch_dir(branch: str) -> str {
 
 priv fn repo_hash_dir(repo_root_path: str) -> str {
     let digest = std.hash.blake3(repo_root_path)
-    let prefix: Vec<u8> = Vec.with_capacity(8u64)
-    for i in 0u64..8u64 {
-        prefix.push(digest[i])
-    }
-    std.enc.hex_str(prefix.view_of())
+    std.enc.hex_str(digest[0..8])
 }
 
 /// Create a fresh linked worktree under `<VIZ_STATE>/worktrees/<repo-hash>/<sanitized-branch>`
@@ -82,7 +78,7 @@ fn run_in_worktree(
     json: bool,
     state_dir: str,
     socket: str,
-    expected_machine: Option<u64> = .None,
+    expected_machine: Option<viz.core.Machine> = .None,
 ) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
     let prepared = match prepare_worktree_run(run_args, socket, json, expected_machine)? {
         .Ok(p) => move p

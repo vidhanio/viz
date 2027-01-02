@@ -498,7 +498,7 @@ priv fn Runtime.dispatch(
             let ep = match (try ops.config.resolve_endpoint(sel)) {
                 .Ok(found) => found
                 .Err(_) => {
-                    let missing_harness = match sel.harness {
+                    let missing_harness: str = match sel.harness {
                         .Some(h) => h.value.clone()
                         .None => "default"
                     }
@@ -507,7 +507,7 @@ priv fn Runtime.dispatch(
                 }
             }
             let eff = s.agents.effective_selection(sel)
-            let harness_name = match s.agents.effective_harness(sel) {
+            let harness_name: str = match s.agents.effective_harness(sel) {
                 .Some(h) => h.value.clone()
                 .None => ep.program.clone()
             }
@@ -883,7 +883,7 @@ priv fn Runtime.drive(
                     } else {
                         match (try ops.config.resolve_endpoint(sel)) {
                             .Ok(ep) => {
-                                let expected_harness = match s.agents.effective_harness(sel) {
+                                let expected_harness: str = match s.agents.effective_harness(sel) {
                                     .Some(h) => h.value.clone()
                                     .None => ep.program.clone()
                                 }

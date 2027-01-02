@@ -12,7 +12,7 @@ pub struct RemoteMachineConfig {
 }
 
 priv fn validate_machine_slug(raw: str) -> str fails { ConfigError } {
-    let .Ok(parsed) = try viz.core.client.MachineName.parse(raw) else {
+    let .Ok(parsed) = try viz.core.MachineName.parse(raw) else {
         fail .InvalidField { section: "machines", field: raw.clone(), detail: "invalid machine name" }
     }
     if parsed.value != raw {

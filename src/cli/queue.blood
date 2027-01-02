@@ -25,13 +25,13 @@ priv fn format_slots_suffix(slots: [viz.core.AttachmentSlot]) -> str {
     "  [${std.text.join(parts, ", ")}]"
 }
 
-priv fn thread_meta(c: viz.core.client.Client, project_id: Option<u64>, thread_id: u64) -> (str, bool) {
+priv fn thread_meta(c: viz.core.client.Client, target: viz.core.Target) -> (str, bool) {
     for conv in c.snapshot().catalog.threads {
-        if conv.target.project_u64() == project_id && conv.target.thread.value == thread_id {
+        if conv.target == target {
             return (conv.title.clone(), conv.halted)
         }
     }
-    ("Thread $thread_id", false)
+    ("Thread ${target.thread.value}", false)
 }
 
 priv fn write_queue_list(c: viz.core.client.Client, items: Vec<viz.core.QueueItem>, json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -51,7 +51,7 @@ priv fn write_queue_list(c: viz.core.client.Client, items: Vec<viz.core.QueueIte
         for e in items {
             if e.target.thread.value != tid { continue }
             if !header_written {
-                let (title, halted) = thread_meta(c, e.target.project_u64(), tid)
+                let (title, halted) = thread_meta(c, e.target)
                 let halted_tag = if halted { " [halted]" } else { "" }
                 out.write_str("thread $tid ($title)$halted_tag\n")?
                 header_written = true
@@ -72,8 +72,7 @@ enum StopScope {
 
 fn write_stop_output(
     c: viz.core.client.Client,
-    project_id: Option<u64>,
-    thread_id: u64,
+    target: viz.core.Target,
     scope: StopScope,
     op: viz.core.Operation,
     json: bool,
@@ -81,8 +80,8 @@ fn write_stop_output(
     let halted = c.halted_by(op)
     if json {
         write_json_line(StopResultJson {
-            project: project_id,
-            thread: thread_id,
+            project: target.project_u64(),
+            thread: target.thread.value,
             tree: scope == .Tree,
             stopped: true,
             halted,
@@ -93,7 +92,7 @@ fn write_stop_output(
     let out = std.io.StdoutWriter.new()
     for g in halted {
         let g_tid = g.target.thread.value
-        let (title, _) = thread_meta(c, g.target.project_u64(), g_tid)
+        let (title, _) = thread_meta(c, g.target)
         out.write_str("thread $g_tid ($title) [halted]\n")?
         for item in g.items {
             let att_tag = format_slots_suffix(item.attachments.view_of())

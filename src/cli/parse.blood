@@ -214,7 +214,6 @@ priv fn validate_cli(s: cli.Spec, cmd: cli.CmdId, move decoded: Cli, caller: Cal
         }
         .Run { project, dir, title, parent, root, harness, model, effort, preset, worktree, branch, attach, detach, prompt } => {
             if worktree && machine.is_some() { refuse(s, cmd, "--machine cannot be used with --worktree")? }
-            if !worktree && branch.is_some() { refuse(s, cmd, "--branch requires --worktree")? }
             if prompt.trim().is_empty() { refuse(s, cmd, "PROMPT must be non-empty")? }
             let effective_parent = resolve_caller_parent(project.clone(), move parent, root, effective_caller)?
             let resolved_cwd = resolve_default_cwd(move dir, !worktree && !is_remote && project.is_none() && effective_parent.is_none(), cwd)
@@ -271,9 +270,6 @@ priv fn validate_cli(s: cli.Spec, cmd: cli.CmdId, move decoded: Cli, caller: Cal
             .Client { machine, command: .Answer { thread, question, choice }, json }
         }
         .Tasks { cancel, thread } => {
-            if cancel.is_some() && thread.is_none() {
-                refuse(s, cmd, "--cancel requires an explicit THREAD")?
-            }
             .Client { machine, command: .Tasks { thread, cancel: cancel.map { move c => c.value } }, json }
         }
         .Stop { tree, thread } => .Client { machine, command: .Stop { thread, tree }, json }

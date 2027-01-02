@@ -71,7 +71,7 @@ pub fn compute_repeating_next_due(
     gap: schedule.GapPolicy = .ShiftForward,
     fold: schedule.FoldPolicy = .First,
 ) -> Option<viz.core.Timestamp> {
-    if !viz.core.is_valid_schedule_name(name) { return .None }
+    if !viz.core.is_valid_label(name) { return .None }
     if !time.is_valid_zone_name(tz) { return .None }
     let .Ok(parsed) = try parse_cron_expr(cron) else { return .None }
     next_cron_due(parsed, now, zone, gap, fold)
@@ -302,7 +302,7 @@ pub fn hydrate_timers(
             let _ = book.fired.insert(OccurrenceKey { timer: entry.id, scheduled_at: ts })
         }
         if entry.kind is .Repeating { name, cron, tz } {
-            if !viz.core.is_valid_schedule_name(name.value) { fail .InvalidName }
+            if !viz.core.is_valid_label(name.value) { fail .InvalidName }
             if !time.is_valid_zone_name(tz) { fail .InvalidTimezone }
             let parsed = parse_cron_expr(cron)?
             book.crons.insert(entry.id, parsed)

@@ -6,9 +6,9 @@ priv fn opt_arg_val(arg: Option<NonBlankArg>) -> Option<str> {
 
 priv fn format_selection(sel: viz.core.AgentSelection) -> str {
     let parts: Vec<str> = []
-    if sel.harness is .Some(h) { parts.push(h.value.clone()) }
-    if sel.model is .Some(m) { parts.push(m.value.clone()) }
-    if sel.effort is .Some(e) { parts.push(e.value.clone()) }
+    if sel.harness is .Some(h) { let s: str = h.value; parts.push(s.clone()) }
+    if sel.model is .Some(m) { let s: str = m.value; parts.push(s.clone()) }
+    if sel.effort is .Some(e) { let s: str = e.value; parts.push(s.clone()) }
     std.text.join(parts, "/")
 }
 
@@ -49,8 +49,8 @@ fn resolve_validated_selection(
         for h in agents.harnesses {
             if h.name.value == name {
                 found_harness = true
-                for m in h.models { matched_models.push(m.value.clone()) }
-                for e in h.efforts { matched_efforts.push(e.value.clone()) }
+                for m in h.models { let s: str = m.value; matched_models.push(s.clone()) }
+                for e in h.efforts { let s: str = e.value; matched_efforts.push(s.clone()) }
                 break
             }
         }
@@ -109,10 +109,10 @@ fn models_command(harness: Option<NonBlankArg>, json: bool, mut c: viz.core.clie
         let avail = if h.available { "available" } else { "unavailable" }
         let acp_label = if h.acp_version is .Some(v) { "v$v" } else { "auto" }
         out.write_str("${h.name.value}$mark  acp=$acp_label  $avail\n")?
-        let models = [m.value.clone() for m in h.models]
-        let efforts = [e.value.clone() for e in h.efforts]
-        let def_model = h.default_model.clone().map { move m => m.value }
-        let def_effort = h.default_effort.clone().map { move e => e.value }
+        let models: Vec<str> = [{ let s: str = m.value; s.clone() } for m in h.models]
+        let efforts: Vec<str> = [{ let s: str = e.value; s.clone() } for e in h.efforts]
+        let def_model: Option<str> = h.default_model.clone().map { move m => let s: str = m.value; s }
+        let def_effort: Option<str> = h.default_effort.clone().map { move e => let s: str = e.value; s }
         out.write_str("  models:  ${format_named_list(models, def_model)}\n")?
         out.write_str("  efforts: ${format_named_list(efforts, def_effort)}\n")?
     }

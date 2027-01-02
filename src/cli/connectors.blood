@@ -73,45 +73,18 @@ fn discord_send_command(
     EXIT_OK
 }
 
-priv fn escape_terminal_char(mut out: str, c: std.text.Char) {
-    let u: u32 = c
-    if u == 0x09u32 {
-        out.push("  ")
-    } else if u < 0x20u32 || u == 0x7fu32 || (u >= 0x80u32 && u <= 0x9fu32) {
-        let hex = std.enc.hex_str([u.to_u8()])
-        out.push("\\x$hex")
-    } else {
-        std.text.push_char(mut out, c)
-    }
-}
-
-priv fn escape_terminal_inline(s: str) -> str {
-    let out = ""
-    for c in s.chars() {
-        escape_terminal_char(mut out, c)
-    }
-    out
-}
-
 priv fn format_external_content_human(content: str) -> str {
-    let out = ""
-    let first = true
+    let lines: Vec<str> = []
     for line in content.split("\n") {
-        if !first { out.push("\n    ") }
-        first = false
-        for c in line.chars() {
-            let u: u32 = c
-            if u == 0x0du32 { continue }
-            escape_terminal_char(mut out, c)
-        }
+        lines.push(std.text.escape_term_hazards(line.replace("\r", "")))
     }
-    out
+    std.text.join(lines, "\n    ")
 }
 
 priv fn render_discord_messages_human(items: [viz.core.DiscordMessage]) -> str {
     let out = ""
     for m in items {
-        let ts_tag = if m.timestamp.is_empty() { "" } else { " ${escape_terminal_inline(m.timestamp)}" }
+        let ts_tag = if m.timestamp.is_empty() { "" } else { " ${std.text.escape_term_hazards(m.timestamp)}" }
         let reply_tag = match m.reply_to {
             .Some(rid) => " reply:${rid.value}"
             .None => ""
@@ -119,10 +92,10 @@ priv fn render_discord_messages_human(items: [viz.core.DiscordMessage]) -> str {
         let att_tag = if m.attachment_names.is_empty() {
             ""
         } else {
-            let safe_atts = [escape_terminal_inline(a) for a in m.attachment_names]
+            let safe_atts = [std.text.escape_term_hazards(a) for a in m.attachment_names]
             " [attachments: ${std.text.join(safe_atts, ", ")}]"
         }
-        let safe_author = escape_terminal_inline(m.author_name)
+        let safe_author = std.text.escape_term_hazards(m.author_name)
         let safe_content = format_external_content_human(m.content)
         out.push("[msg:${m.id.value}$ts_tag$reply_tag] $safe_author (user:${m.author_id.value}): $safe_content$att_tag\n")
     }

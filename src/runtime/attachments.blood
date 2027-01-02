@@ -75,7 +75,7 @@ pub fn prepare_attachment(blob: viz.core.BlobRef, bytes: [u8], target_supports_i
 }
 
 priv fn push_fallback_line(mut text_buf: str, blob: viz.core.BlobRef, reason: str) {
-    let label = if blob.filename.trim().is_empty() { blob.digest.value } else { blob.filename }
+    let label: str = if blob.filename.trim().is_empty() { blob.digest.value } else { blob.filename }
     if !text_buf.is_empty() && !text_buf.ends_with("\n") {
         text_buf.push("\n")
     }
@@ -109,13 +109,13 @@ pub fn render_acp_prompt(
             .Some(raw) => {
                 let rendered = prepare_attachment(blob, raw.view_of(), target_supports_image)
                 if rendered is .FileFallback { blob: fb_blob, reason } && !reason.is_empty() {
-                    let label = if fb_blob.filename.trim().is_empty() { fb_blob.digest.value } else { fb_blob.filename }
+                    let label: str = if fb_blob.filename.trim().is_empty() { fb_blob.digest.value } else { fb_blob.filename }
                     notices.push("$label: $reason")
                 }
                 delivery.push(move rendered)
             }
             .None => {
-                let label = if blob.filename.trim().is_empty() { blob.digest.value } else { blob.filename }
+                let label: str = if blob.filename.trim().is_empty() { blob.digest.value } else { blob.filename }
                 notices.push("$label: $BLOB_MISSING_FALLBACK")
                 delivery.push(.FileFallback {
                     blob: blob.clone(),
@@ -140,7 +140,7 @@ pub fn render_acp_prompt(
                         blocks.push(.Image { data, mime_type: mime.clone() })
                     }
                     .None => {
-                        let label = if blob.filename.trim().is_empty() { blob.digest.value } else { blob.filename }
+                        let label: str = if blob.filename.trim().is_empty() { blob.digest.value } else { blob.filename }
                         notices.push("$label: $BLOB_MISSING_FALLBACK")
                         push_fallback_line(mut text_buf, blob, BLOB_MISSING_FALLBACK)
                     }

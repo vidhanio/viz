@@ -57,23 +57,6 @@ impl cli.Value for PageLimit {
     fn choices() -> Vec<str> { [] }
 }
 
-/// Search cursor argument (`>= 0`; `0` starts fresh).
-@derive(Copy, Eq)
-pub struct CursorArg { pub value: u64 }
-
-pub fn CursorArg.parse(text: str) -> CursorArg fails { cli.ValueError } {
-    let n = parse_unsigned(text, "a non-negative integer")?
-    CursorArg { value: n }
-}
-
-impl cli.Value for CursorArg {
-    fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        CursorArg.parse(last_text(move texts, "a non-negative integer")?)?
-    }
-    fn choices() -> Vec<str> { [] }
-}
-
 /// Project or thread reference: either a positive numeric ID or a non-blank name.
 @derive(Eq)
 pub enum TargetRef {
@@ -564,12 +547,12 @@ impl cli.Value for UnbindConnectorArg {
     fn choices() -> Vec<str> { [] }
 }
 
-/// CLI `Value` adapter preserving a validated `viz.core.client.MachineName`.
+/// CLI `Value` adapter preserving a validated `viz.core.MachineName`.
 @derive(Eq)
-pub struct MachineArg { pub inner: viz.core.client.MachineName }
+pub struct MachineArg { pub inner: viz.core.MachineName }
 
 pub fn MachineArg.parse(text: str) -> MachineArg fails { cli.ValueError } {
-    let inner = viz.core.client.MachineName.parse(text) catch {
+    let inner = viz.core.MachineName.parse(text) catch {
         std.Malformed { .. } => fail cli.ValueError {
             text: text.clone(),
             expected: "a valid machine name (ASCII [A-Za-z0-9][A-Za-z0-9._-]*)",

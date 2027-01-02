@@ -626,12 +626,12 @@ pub fn DiscordDriver.start_peer_rpc(
                 if total_bytes > discord.MAX_FILE_BYTES {
                     return .Some(.ConnectorError { kind: .Refused, message: "total attachment size exceeds ${discord.MAX_FILE_BYTES} bytes (25 MiB) Discord limit" })
                 }
-                let eff_name = att.filename.value.clone()
+                let eff_name: str = att.filename.value
                 let eff_mime: Option<str> = match att.mime {
                     .Some(m) if !m.trim().is_empty() => .Some(m.clone())
                     _ => if meta.mime.is_empty() { .None } else { .Some(meta.mime.clone()) }
                 }
-                resolved_uploads.push((move meta, eff_name, eff_mime))
+                resolved_uploads.push((move meta, eff_name.clone(), eff_mime))
             }
             // 4. Read raw bytes once per distinct blob digest, preserving each upload's requested filename & MIME.
             let counts = Map.new<viz.core.BlobDigest, u64>()

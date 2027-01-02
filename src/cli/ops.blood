@@ -25,7 +25,7 @@ priv struct ServerValidateJson {
     priv warm_idle_ttl_ms: u64
 }
 
-priv fn ops_record_to_json(rec: viz.runtime.LogRecord) -> LogRecordJson {
+priv fn record_to_json(rec: viz.runtime.LogRecord) -> LogRecordJson {
     let thread_num: Option<u64> = match rec.thread_id {
         .Some(t) => .Some(t.value)
         .None => .None
@@ -40,7 +40,7 @@ priv fn ops_record_to_json(rec: viz.runtime.LogRecord) -> LogRecordJson {
     }
 }
 
-priv fn ops_format_log_line(rec: viz.runtime.LogRecord) -> str {
+priv fn format_log_line(rec: viz.runtime.LogRecord) -> str {
     let ts = std.time.format_rfc3339(rec.timestamp)
     let lvl = std.text.ascii_lower_str(rec.level.as_str())
     let scope = match rec.thread_id {
@@ -54,7 +54,7 @@ priv fn ops_format_log_line(rec: viz.runtime.LogRecord) -> str {
     }
 }
 
-priv fn ops_report_log_error(err: viz.runtime.LogError, log_path: str) -> u8 needs { std.sys.Stdio } {
+priv fn report_log_error(err: viz.runtime.LogError, log_path: str) -> u8 needs { std.sys.Stdio } {
     match err {
         .InvalidPath => std.sys.Stdio.eprintln("invalid diagnostic log path: $log_path")
         .InvalidRecord => std.sys.Stdio.eprintln("corrupt diagnostic log record in $log_path")
@@ -72,24 +72,24 @@ fn run_server_logs(thread: Option<PositiveId>, limit: u64, json: bool, state_dir
     let records = match thread {
         .Some(tid) => match (try viz.runtime.read_thread_logs(state_dir, .{ value: tid.value }, limit)) {
             .Ok(recs) => recs
-            .Err(err) => return ops_report_log_error(err, log_path)
+            .Err(err) => return report_log_error(err, log_path)
         }
         .None => match (try viz.runtime.read_server_logs(state_dir, limit)) {
             .Ok(recs) => recs
-            .Err(err) => return ops_report_log_error(err, log_path)
+            .Err(err) => return report_log_error(err, log_path)
         }
     }
     if json {
         let rows: Vec<LogRecordJson> = Vec.with_capacity(records.len())
         for rec in records {
-            rows.push(ops_record_to_json(rec))
+            rows.push(record_to_json(rec))
         }
         write_json_line(rows)?
         return EXIT_OK
     }
     let out = std.io.StdoutWriter.new()
     for rec in records {
-        out.write_str(ops_format_log_line(rec))?
+        out.write_str(format_log_line(rec))?
     }
     out.finish()?
     EXIT_OK
@@ -111,9 +111,9 @@ fn run_server_validate(config: Option<PathArg>, json: bool, default_config: str)
     }
     let discord_connectors: Vec<str> = [d.name.clone() for d in loaded.discord]
     let machines: Vec<str> = [m.name.clone() for m in loaded.machines]
-    let default_harness: Option<str> = loaded.agents.default_harness.clone().map { move h => h.value }
-    let harnesses: Vec<str> = [h.name.value.clone() for h in loaded.agents.harnesses]
-    let presets: Vec<str> = [p.name.value.clone() for p in loaded.agents.presets]
+    let default_harness: Option<str> = loaded.agents.default_harness.clone().map { move h => let s: str = h.value; s }
+    let harnesses: Vec<str> = [{ let s: str = h.name.value; s.clone() } for h in loaded.agents.harnesses]
+    let presets: Vec<str> = [{ let s: str = p.name.value; s.clone() } for p in loaded.agents.presets]
     let machine_id = loaded.machine.value
     if json {
         write_json_line(ServerValidateJson {

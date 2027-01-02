@@ -551,7 +551,8 @@ allowed_channels = ["300"]
         let put_res = r.handle_request(.PutBlob { bytes: std.bytes.of_str("hello blob"), filename: "note.txt", mime: .Some("text/plain") }, drt_ts(1u64))?
         let .BlobStored(small_ref) = put_res else { assert(false); return }
         let big_digest = viz.core.BlobDigest.parse(std.text.repeat("a", 64u64))?
-        sql"INSERT INTO blobs (digest, size, mime, filename, created_at) VALUES (${big_digest.value}, ${discord.MAX_FILE_BYTES + 1u64}, 'application/octet-stream', 'huge.bin', 1)".exec()?
+        let big_d: str = big_digest.value
+        sql"INSERT INTO blobs (digest, size, mime, filename, created_at) VALUES ($big_d, ${discord.MAX_FILE_BYTES + 1u64}, 'application/octet-stream', 'huge.bin', 1)".exec()?
         let too_big = d.start_peer_rpc(
             viz.runtime.wire.PeerId { value: 1u64 },
             .None,

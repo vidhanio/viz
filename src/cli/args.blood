@@ -48,7 +48,7 @@ pub enum ShowMode {
 pub struct SearchArgs {
     pub term: str
     pub scope: TargetScope
-    pub before: Option<CursorArg>
+    pub before: Option<u64>
     pub limit: Option<PageLimit>
 }
 
@@ -172,8 +172,8 @@ pub enum MachineEndpoint {
 
 /// Configured local or remote machine target passed to `run_federated`.
 pub struct MachineTarget {
-    pub id: u64
-    pub name: viz.core.client.MachineName
+    pub id: viz.core.Machine
+    pub name: viz.core.MachineName
     pub endpoint: MachineEndpoint
 }
 

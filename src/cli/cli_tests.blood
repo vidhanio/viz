@@ -12,8 +12,6 @@ test "cli.Value parsers validate domain constraints and reject NUL/overflow/empt
     assert(PageLimit.parse("1")? == PageLimit { value: 1 } && PageLimit.parse("500")? == PageLimit { value: 500 })
     assert((try PageLimit.parse("0")).is_err() && (try PageLimit.parse("-1")).is_err())
 
-    assert(CursorArg.parse("0")? == CursorArg { value: 0 } && (try CursorArg.parse("-1")).is_err())
-
     assert(TargetRef.parse("7")? == .Id(7) && TargetRef.parse("Atlas")? == .Name("Atlas"))
     for bad_t in ["0", "", "   ", "bad\0name", "99999999999999999999999999999"] {
         assert((try TargetRef.parse(bad_t)).is_err())
@@ -151,7 +149,7 @@ test "Connector terminal-safe rendering, stdin decoding, literal slash prompts, 
     let bad_preset: Option<Option<viz.core.AgentSelection>> = try resolve_validated_selection(client, SelectionArgs { preset: .Some(NonBlankArg { value: "missing" }) })
     assert(bad_proj.is_none() && bad_preset.is_none())
 
-    let deleted = wait_state_row(client, .None, 42)
+    let deleted = wait_state_row(client, viz.core.client.destination(.None, 42))
     assert(deleted.status == "deleted" && deleted.ready && wait_has_deleted([deleted]))
 
     assert(decode_stdin_prompt(['h', 'i'])? == "hi")
@@ -160,9 +158,9 @@ test "Connector terminal-safe rendering, stdin decoding, literal slash prompts, 
     assert((try validate_prompt_text("hello\0world")) is .Err(.ContainsNul))
 
     provide { std.sys.Stdio.Capture } {
-        assert(report_connection_failure(.Transport(.TimedOut), "ssh timeout", "remote") == EXIT_TIMEOUT)
-        assert(report_connection_failure(.Transport(.Closed("")), "", "") == EXIT_CONNECTION)
-        assert(report_connection_failure(.Denied(.Invalid), "", "") == EXIT_REFUSED)
+        assert(report_connection_failure(.Transport(.TimedOut), "ssh timeout", .Some(viz.core.MachineName.parse("remote")?)) == EXIT_TIMEOUT)
+        assert(report_connection_failure(.Transport(.Closed("")), "", .None) == EXIT_CONNECTION)
+        assert(report_connection_failure(.Denied(.Invalid), "", .None) == EXIT_REFUSED)
         assert(std.sys.Stdio.Capture.stdout_text()?.is_empty() && std.sys.Stdio.Capture.stderr_text()?.contains("timed out"))
 
         std.sys.Stdio.Capture.clear_stdout()
@@ -355,9 +353,10 @@ test "format_answer_command and CLI question outputs propagate --machine label" 
     assert(viz.core.format_answer_command(url_q) == "viz answer 4 3 --accept | --decline")
 
     // Remote machine prefixes --machine <name> for all question kinds.
-    assert(viz.core.format_answer_command(perm_q, "prod") == "viz --machine prod answer 2 1 --choose <allow-once|allow-always> | --decline")
-    assert(viz.core.format_answer_command(form_q, "prod") == "viz --machine prod answer 3 2 --field <key=value>... | --decline")
-    assert(viz.core.format_answer_command(url_q, "prod") == "viz --machine prod answer 4 3 --accept | --decline")
+    let prod = viz.core.MachineName.parse("prod")?
+    assert(viz.core.format_answer_command(perm_q, .Some(prod.clone())) == "viz --machine prod answer 2 1 --choose <allow-once|allow-always> | --decline")
+    assert(viz.core.format_answer_command(form_q, .Some(prod.clone())) == "viz --machine prod answer 3 2 --field <key=value>... | --decline")
+    assert(viz.core.format_answer_command(url_q, .Some(prod.clone())) == "viz --machine prod answer 4 3 --accept | --decline")
 
     let machine = viz.core.Machine { value: 7 }
     let client = viz.core.client.Client.new(viz.core.SessionId { value: 11 }, machine)
@@ -377,7 +376,7 @@ test "format_answer_command and CLI question outputs propagate --machine label" 
     let local_qs = collect_questions(client, .None)
     assert(local_qs.len() == 3)
     assert(local_qs[0].answer_command == "viz answer 2 1 --choose <allow-once|allow-always> | --decline")
-    let remote_qs = collect_questions(client, .None, "prod")
+    let remote_qs = collect_questions(client, .None, .Some(prod.clone()))
     assert(remote_qs.len() == 3)
     assert(remote_qs[0].answer_command == "viz --machine prod answer 2 1 --choose <allow-once|allow-always> | --decline")
     assert(remote_qs[1].answer_command == "viz --machine prod answer 3 2 --field <key=value>... | --decline")
@@ -392,7 +391,7 @@ test "format_answer_command and CLI question outputs propagate --machine label" 
 
         // Remote questions_command human output includes --machine prod.
         std.sys.Stdio.Capture.clear_stdout()
-        questions_command(.None, false, .Plain, mut client, "prod")?
+        questions_command(.None, false, .Plain, mut client, .Some(prod.clone()))?
         let remote_human = std.sys.Stdio.Capture.stdout_text()?
         assert(remote_human.contains("Answer: viz --machine prod answer 2 1 --choose <allow-once|allow-always> | --decline"))
         assert(remote_human.contains("Answer: viz --machine prod answer 3 2 --field <key=value>... | --decline"))
@@ -400,14 +399,14 @@ test "format_answer_command and CLI question outputs propagate --machine label" 
 
         // Remote questions_command --next --json includes --machine prod in answer_command.
         std.sys.Stdio.Capture.clear_stdout()
-        questions_command(.None, true, .Json, mut client, "prod")?
+        questions_command(.None, true, .Json, mut client, .Some(prod.clone()))?
         let next_json = std.sys.Stdio.Capture.stdout_text()?
         assert(next_json.contains("\"answer_command\":\"viz --machine prod answer 2 1 --choose <allow-once|allow-always> | --decline\""))
 
         // Remote check_pending_question_exit propagates --machine prod in both JSON stdout and stderr.
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
-        assert(check_pending_question_exit(client, .None, 3, 5, "partial", true, "prod")?)
+        assert(check_pending_question_exit(client, target3, viz.core.Revision { value: 5 }, "partial", true, .Some(prod))?)
         let exit_json = std.sys.Stdio.Capture.stdout_text()?
         let exit_err = std.sys.Stdio.Capture.stderr_text()?
         assert(exit_json.contains("\"answer_command\":\"viz --machine prod answer 3 2 --field <key=value>... | --decline\""))

@@ -86,7 +86,7 @@ priv struct DigestRow {
 
 priv fn save_blob_metadata(info: viz.core.BlobRef, created_at: viz.core.Timestamp) -> viz.core.BlobRef needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> viz.core.BlobRef {
-        let d = info.digest.value
+        let d: str = info.digest.value
         let sz = info.size_bytes
         let m = info.mime
         let fn_name = info.filename
@@ -104,7 +104,7 @@ priv fn save_blob_metadata(info: viz.core.BlobRef, created_at: viz.core.Timestam
 }
 
 priv fn load_blob_metadata(digest: viz.core.BlobDigest) -> Option<viz.core.BlobRef> needs { sql.Db } fails { sql.Error } {
-    let d = digest.value
+    let d: str = digest.value
     let .Some(row) = sql"SELECT digest, size, mime, filename, created_at FROM blobs WHERE digest=$d".query_opt<BlobMetaRow>()? else {
         return .None
     }
@@ -123,8 +123,9 @@ priv fn canonicalize_attachments(attachments: [viz.core.AttachmentSlot]) -> Opti
     if attachments.is_empty() { return .Some([]) }
     let digests: Vec<str> = []
     for slot in attachments {
-        if !digests.contains(slot.blob.digest.value) {
-            digests.push(slot.blob.digest.value.clone())
+        let dv: str = slot.blob.digest.value
+        if !digests.contains(dv) {
+            digests.push(dv.clone())
         }
     }
     let by_digest = Map.new<str, viz.core.BlobRef>()
@@ -215,7 +216,7 @@ UNION SELECT digest FROM queue_attachments
             if referenced.contains(digest) { continue }
             if now.value < row.created_at { continue }
             if now.value - row.created_at < retention_ns { continue }
-            let dv = digest.value
+            let dv: str = digest.value
             let n = tx.exec(sql"""
 DELETE FROM blobs
 WHERE digest=$dv
@@ -243,7 +244,7 @@ fn insert_attachments(mut tx: sql.Tx, owner: AttachmentOwner, attachments: [viz.
     for i in 0..attachments.len {
         let slot = attachments[i]
         let pos = slot.position
-        let d = slot.blob.digest.value
+        let d: str = slot.blob.digest.value
         let _ = match owner {
             .Entry(owner_id) => tx.exec(sql"INSERT INTO entry_attachments(entry_cursor, ord, position, digest) VALUES($owner_id,$i,$pos,$d)")?
             .Turn(owner_id) => tx.exec(sql"INSERT INTO turn_attachments(turn_revision, ord, position, digest) VALUES($owner_id,$i,$pos,$d)")?
@@ -333,7 +334,7 @@ priv fn insert_thread_row(mut tx: sql.Tx, conv: view viz.core.Conversation) need
     let _ = tx.exec(sql"INSERT INTO threads(id, project_id, title, parent_id, cwd, kind, instructions, harness, model, effort) VALUES($tid, $pid_opt, $title, $parent_id, $cwd, $kind, $instr, $h, $m, $e)")?
     for conn in conv.connectors {
         let kind_str = conn.kind.as_str()
-        let prof = conn.profile.value
+        let prof: str = conn.profile.value
         let _ = tx.exec(sql"INSERT INTO connector_bindings(thread_id, kind, profile) VALUES($tid, $kind_str, $prof)")?
     }
 }
@@ -696,7 +697,7 @@ priv fn Store.persist_command_plan(s: Store, plan: viz.core.server.Plan) -> bool
                         .Unchanged => {}
                         .Bind(cref) => {
                             let kind_str = cref.kind.as_str()
-                            let prof = cref.profile.value
+                            let prof: str = cref.profile.value
                             let _ = tx.exec(sql"""
 INSERT INTO connector_bindings(thread_id, kind, profile)
 VALUES($tid, $kind_str, $prof)

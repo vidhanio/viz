@@ -99,7 +99,7 @@ pub enum Action {
         preset: Option<NonBlankArg>
         @cli.Command(help: "Create a fresh linked Git worktree for this thread and run inside it")
         worktree: bool
-        @cli.Command(value_name: "NAME", help: "Branch name for --worktree (auto-generated if omitted; requires --worktree)")
+        @cli.Command(value_name: "NAME", require: "worktree", help: "Branch name for --worktree (auto-generated if omitted)")
         branch: Option<BranchNameArg>
         @cli.Command(value_name: "PATH", help: "Attach a local file to this prompt (repeatable, preserves order)")
         attach: Vec<PathArg>
@@ -149,7 +149,7 @@ pub enum Action {
     }
     /// Inspect background tasks, notices, and agent commands, or cancel a running task.
     Tasks {
-        @cli.Command(value_name: "ID", help: "Cancel a running tool or terminal task by ID (requires THREAD)")
+        @cli.Command(value_name: "ID", require: "thread", help: "Cancel a running tool or terminal task by ID")
         cancel: Option<NonBlankArg>
         @cli.Command(positional: true, value_name: "THREAD", help: "Optional thread ID or unique exact title")
         thread: Option<TargetRef>
@@ -183,7 +183,7 @@ pub enum Action {
         @cli.Command(value_name: "PROJECT", conflicts: "thread", help: "Limit search to one project")
         project: Option<TargetRef>
         @cli.Command(value_name: "CURSOR", help: "Continue strictly before global search CURSOR (0 starts fresh)")
-        before: Option<CursorArg>
+        before: Option<u64>
         @cli.Command(value_name: "N", help: "Maximum number of matches to return (1-200, default 24)")
         limit: Option<PageLimit>
         @cli.Command(long: "all-machines", help: "Search across local and all configured remote machines")

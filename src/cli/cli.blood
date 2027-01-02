@@ -103,7 +103,7 @@ priv fn execute(
     deadline: Option<u64>,
     mut link: viz.runtime.wire.PeerLink,
     mut client: viz.core.client.Client,
-    machine_label: str = "",
+    machine: Option<viz.core.MachineName> = .None,
 ) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, Exit, viz.runtime.wire.Failure, std.sys.IoError } {
     match wait_deadline_remaining(deadline) {
         .Some(0u64) => fail .Transport(.TimedOut)
@@ -118,11 +118,11 @@ priv fn execute(
         }
     }
     match command {
-        .Run(args) => return run_command(args, json, mut link, mut client, machine_label)?
+        .Run(args) => return run_command(args, json, mut link, mut client, machine)?
         .Send { thread, prompt, attachments, queue, detach } => {
             let text = read_prompt(prompt)?
             let mode: SubmitMode = if queue { .Queue } else { .Steer }
-            return follow(thread.as_key(), move text, attachments.view_of(), FollowOptions { mode, detach, json }, mut link, mut client, machine_label)?
+            return follow(thread.as_key(), move text, attachments.view_of(), FollowOptions { mode, detach, json }, mut link, mut client, machine)?
         }
         .DiscordSend { channel, profile, caller, reply, prompt, attachments } => {
             return discord_send_command(channel, profile, caller, reply, prompt, attachments.view_of(), json, mut link)?
@@ -134,7 +134,7 @@ priv fn execute(
             return discord_react_command(channel, profile, caller, message, emoji, json, mut link)?
         }
         .Queue(action) => queue_command(action, json, mut link, mut client)?
-        .Questions { thread, next } => questions_command(thread, next, if json { .Json } else { .Plain }, mut client, machine_label)?
+        .Questions { thread, next } => questions_command(thread, next, if json { .Json } else { .Plain }, mut client, machine)?
         .Answer { thread, question, choice } => answer_command(thread, question, choice, json, mut link, mut client)?
         .Tasks { thread, cancel } => tasks_command(thread, cancel, json, mut link, mut client)?
         .Stop { thread, tree } => {
@@ -147,7 +147,7 @@ priv fn execute(
             }
             link.perform(mut client, cmd)?
             let scope = if tree { StopScope.Tree } else { StopScope.Thread }
-            write_stop_output(client, t.project_u64(), t.thread.value, scope, cmd.id, json)?
+            write_stop_output(client, t, scope, cmd.id, json)?
         }
         .Show { thread, mode, limit } => show_command(thread, mode, limit, json, mut link, mut client)?
         .Search(args) => search_command(args, json, mut link, mut client)?
@@ -177,26 +177,26 @@ fn write_stderr(text: str) needs { std.sys.Stdio } {
 priv fn report_connection_failure(
     err: viz.runtime.wire.Failure,
     remote_diag: str,
-    machine_label: str,
+    machine: Option<viz.core.MachineName>,
 ) -> u8 needs { std.sys.Stdio } {
     match err {
         .Transport(.Incompatible(reason)) => {
-            if !machine_label.is_empty() {
-                std.sys.Stdio.eprintln("remote machine '$machine_label' is incompatible: $reason")
-            } else {
-                std.sys.Stdio.eprintln("server is incompatible: $reason")
+            match machine {
+                .Some(m) => std.sys.Stdio.eprintln("remote machine '${m.value}' is incompatible: $reason")
+                .None => std.sys.Stdio.eprintln("server is incompatible: $reason")
             }
             EXIT_CONNECTION
         }
         .Transport(.TimedOut) => {
-            if !machine_label.is_empty() {
-                if remote_diag.is_empty() {
-                    std.sys.Stdio.eprintln("timed out communicating with remote machine '$machine_label'")
-                } else {
-                    std.sys.Stdio.eprintln("timed out communicating with remote machine '$machine_label': $remote_diag")
+            match machine {
+                .Some(m) => {
+                    if remote_diag.is_empty() {
+                        std.sys.Stdio.eprintln("timed out communicating with remote machine '${m.value}'")
+                    } else {
+                        std.sys.Stdio.eprintln("timed out communicating with remote machine '${m.value}': $remote_diag")
+                    }
                 }
-            } else {
-                std.sys.Stdio.eprintln("timed out waiting for viz server response")
+                .None => std.sys.Stdio.eprintln("timed out waiting for viz server response")
             }
             EXIT_TIMEOUT
         }
@@ -205,14 +205,15 @@ priv fn report_connection_failure(
             EXIT_REFUSED
         }
         .Transport(_) => {
-            if !machine_label.is_empty() {
-                if remote_diag.is_empty() {
-                    std.sys.Stdio.eprintln("cannot reach remote machine '$machine_label' (connection lost)")
-                } else {
-                    std.sys.Stdio.eprintln("cannot reach remote machine '$machine_label': $remote_diag")
+            match machine {
+                .Some(m) => {
+                    if remote_diag.is_empty() {
+                        std.sys.Stdio.eprintln("cannot reach remote machine '${m.value}' (connection lost)")
+                    } else {
+                        std.sys.Stdio.eprintln("cannot reach remote machine '${m.value}': $remote_diag")
+                    }
                 }
-            } else {
-                std.sys.Stdio.eprintln("connection lost, check history before resubmitting")
+                .None => std.sys.Stdio.eprintln("connection lost, check history before resubmitting")
             }
             EXIT_CONNECTION
         }
@@ -247,9 +248,9 @@ priv fn command_wait_deadline(command: ClientCommand) -> Option<(u64, WaitMode, 
     .None
 }
 
-priv fn make_cli_client(session: viz.core.SessionId, expected_machine: Option<u64>) -> viz.core.client.Client {
+priv fn make_cli_client(session: viz.core.SessionId, expected_machine: Option<viz.core.Machine>) -> viz.core.client.Client {
     match expected_machine {
-        .Some(id) => viz.core.client.Client.new(session, viz.core.Machine { value: id })
+        .Some(m) => viz.core.client.Client.new(session, m)
         .None => viz.core.client.Client.new_local(session)
     }
 }
@@ -257,8 +258,8 @@ priv fn make_cli_client(session: viz.core.SessionId, expected_machine: Option<u6
 priv fn run_on_peer(
     command: ClientCommand,
     move link: viz.runtime.wire.PeerLink,
-    expected_machine: Option<u64>,
-    machine_label: str,
+    expected_machine: Option<viz.core.Machine>,
+    machine: Option<viz.core.MachineName>,
     json: bool,
     wait_meta: Option<(u64, WaitMode, bool)> = .None,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
@@ -270,7 +271,7 @@ priv fn run_on_peer(
     let client = make_cli_client(viz.core.SessionId { value: std.bytes.load_u64_be(seed, 0) }, expected_machine)
     defer viz.runtime.wire.PeerLink.close(move link, mut client)
     let deadline: Option<u64> = wait_meta.map { move m => m.0 }
-    try { execute(command, json, deadline, mut link, mut client, machine_label)? } catch {
+    try { execute(command, json, deadline, mut link, mut client, machine)? } catch {
         Exit { code } => code
         NotFound {} => {
             std.sys.Stdio.eprintln("unknown or ambiguous target, or invalid number. Use a unique name or a positive ID")
@@ -281,12 +282,12 @@ priv fn run_on_peer(
                 write_wait_output(mode, WaitOutputOptions { brief, json, timed_out: true }, [])?
                 return EXIT_TIMEOUT
             }
-            report_connection_failure(.Transport(.TimedOut), link.recent_stderr(), machine_label)
+            report_connection_failure(.Transport(.TimedOut), link.recent_stderr(), machine)
         }
-        viz.runtime.wire.Failure.Transport(err) => report_connection_failure(.Transport(err), link.recent_stderr(), machine_label)
-        viz.runtime.wire.Failure.Denied(reason) => report_connection_failure(.Denied(reason), link.recent_stderr(), machine_label)
-        viz.runtime.wire.Failure.Blob(err) => report_connection_failure(.Blob(err), link.recent_stderr(), machine_label)
-        viz.runtime.wire.Failure.Connector { kind, message } => report_connection_failure(.Connector { kind, message }, link.recent_stderr(), machine_label)
+        viz.runtime.wire.Failure.Transport(err) => report_connection_failure(.Transport(err), link.recent_stderr(), machine)
+        viz.runtime.wire.Failure.Denied(reason) => report_connection_failure(.Denied(reason), link.recent_stderr(), machine)
+        viz.runtime.wire.Failure.Blob(err) => report_connection_failure(.Blob(err), link.recent_stderr(), machine)
+        viz.runtime.wire.Failure.Connector { kind, message } => report_connection_failure(.Connector { kind, message }, link.recent_stderr(), machine)
         _ => ?
     }
 }
@@ -306,14 +307,13 @@ linear struct PreparedWorktreeRun {
     priv json: bool
 }
 
-/// Linear post-allocation session carrying the server-allocated `(project_id, thread_id)`.
+/// Linear post-allocation session carrying the server-allocated `viz.core.Target`.
 /// Only obtainable by consuming `PreparedWorktreeRun.allocate_thread`, eliminating any
 /// unallocated `Option` fallback inside `finish_admitted`.
 linear struct AllocatedWorktreeRun {
     priv link: viz.runtime.wire.PeerLink
     priv client: viz.core.client.Client
-    priv project_id: Option<u64>
-    priv thread_id: u64
+    priv target: viz.core.Target
     priv start_sync_seq: viz.core.SyncSeq
     priv prompt: str
     priv attachments: Vec<viz.core.AttachmentSlot>
@@ -346,7 +346,7 @@ fn prepare_worktree_run(
     args: RunArgs,
     socket: str,
     json: bool = false,
-    expected_machine: Option<u64> = .None,
+    expected_machine: Option<viz.core.Machine> = .None,
 ) -> Result<PreparedWorktreeRun, u8> needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
     let ready_args = try {
         prevalidate_run_args(args.clone())?
@@ -375,7 +375,7 @@ fn prepare_worktree_run(
         let selection = resolve_validated_selection(client, ready_args.selection)?
         let attachments = ingest_attachments(ready_args.attachments.view_of(), mut link)?
         let project_cwd: Option<str> = match planned.project_id {
-            .Some(pid) if ready_args.project.is_some() => project_cwd_of(client, pid)
+            .Some(pid) if ready_args.project.is_some() => project_cwd_of(client, viz.core.Project { value: pid })
             _ => .None
         }
         .Ok((planned, project_cwd, selection, attachments))
@@ -385,7 +385,7 @@ fn prepare_worktree_run(
             std.sys.Stdio.eprintln("unknown or ambiguous target, or invalid number. Use a unique name or a positive ID")
             .Err(EXIT_REFUSED)
         }
-        err => .Err(report_connection_failure(err, link.recent_stderr(), ""))
+        err => .Err(report_connection_failure(err, link.recent_stderr(), .None))
     }
     match move prep_res {
         .Ok((planned, project_cwd, selection, attachments)) => .Ok(PreparedWorktreeRun {
@@ -419,11 +419,10 @@ fn PreparedWorktreeRun.allocate_thread(
 ) -> WorktreeAllocation needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process } {
     let PreparedWorktreeRun { link, client, prompt, planned, selection, attachments, detach, json, .. } = move p
     match (try perform_start_thread(planned, .Some(worktree_path.clone()), selection, mut link, mut client)) {
-        .Ok((project_id, thread_id, start_sync_seq)) => .Admitted(AllocatedWorktreeRun {
+        .Ok((target, start_sync_seq)) => .Admitted(AllocatedWorktreeRun {
             link: move link,
             client: move client,
-            project_id,
-            thread_id,
+            target,
             start_sync_seq,
             prompt,
             attachments,
@@ -431,12 +430,12 @@ fn PreparedWorktreeRun.allocate_thread(
             json,
         })
         .Err(.Denied(reason)) => {
-            let code = report_connection_failure(.Denied(reason), link.recent_stderr(), "")
+            let code = report_connection_failure(.Denied(reason), link.recent_stderr(), .None)
             viz.runtime.wire.PeerLink.close(move link, mut client)
             .DefinitiveRefusal(code)
         }
         .Err(err) => {
-            let code = report_connection_failure(err, link.recent_stderr(), "")
+            let code = report_connection_failure(err, link.recent_stderr(), .None)
             viz.runtime.wire.PeerLink.close(move link, mut client)
             .Uncertain(code)
         }
@@ -449,28 +448,27 @@ fn PreparedWorktreeRun.allocate_thread(
 fn AllocatedWorktreeRun.finish_admitted(
     move p: AllocatedWorktreeRun,
 ) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
-    let AllocatedWorktreeRun { link, client, project_id, thread_id, start_sync_seq, prompt, attachments, detach, json } = move p
+    let AllocatedWorktreeRun { link, client, target, start_sync_seq, prompt, attachments, detach, json } = move p
     defer viz.runtime.wire.PeerLink.close(move link, mut client)
     try {
         refresh_to_sync(mut link, mut client, start_sync_seq)?
-        let created_thread = viz.core.Thread { value: thread_id }
-        let cmd = client.issue(.Send { thread: created_thread, prompt, attachments })
+        let cmd = client.issue(.Send { thread: target.thread, prompt, attachments })
         link.perform(mut client, cmd)?
         if detach {
             let _ = client.take_outcome(cmd.id)
             if json {
-                write_json_line(CreatedRef { project: project_id, thread: thread_id })?
+                write_json_line(CreatedRef { project: target.project_u64(), thread: target.thread.value })?
             } else {
-                std.sys.Stdio.write_out("$thread_id\n")?
+                std.sys.Stdio.write_out("${target.thread.value}\n")?
             }
             return EXIT_OK
         }
-        complete_submission(project_id, thread_id, cmd.id, json, mut link, mut client)?
+        complete_submission(target, cmd.id, json, mut link, mut client)?
     } catch {
-        viz.runtime.wire.Failure.Transport(err) => report_connection_failure(.Transport(err), link.recent_stderr(), "")
-        viz.runtime.wire.Failure.Denied(reason) => report_connection_failure(.Denied(reason), link.recent_stderr(), "")
-        viz.runtime.wire.Failure.Blob(err) => report_connection_failure(.Blob(err), link.recent_stderr(), "")
-        viz.runtime.wire.Failure.Connector { kind, message } => report_connection_failure(.Connector { kind, message }, link.recent_stderr(), "")
+        viz.runtime.wire.Failure.Transport(err) => report_connection_failure(.Transport(err), link.recent_stderr(), .None)
+        viz.runtime.wire.Failure.Denied(reason) => report_connection_failure(.Denied(reason), link.recent_stderr(), .None)
+        viz.runtime.wire.Failure.Blob(err) => report_connection_failure(.Blob(err), link.recent_stderr(), .None)
+        viz.runtime.wire.Failure.Connector { kind, message } => report_connection_failure(.Connector { kind, message }, link.recent_stderr(), .None)
         _ => ?
     }
 }
@@ -487,7 +485,7 @@ fn run_action(
     command: ClientCommand,
     socket: str,
     json: bool = false,
-    expected_machine: Option<u64> = .None,
+    expected_machine: Option<viz.core.Machine> = .None,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
     let ready_cmd = try {
         prepare_command_prompt(command.clone())?
@@ -518,15 +516,15 @@ fn run_action(
             return EXIT_CONNECTION
         }
     }
-    run_on_peer(ready_cmd, move link, expected_machine, "", json, wait_meta)?
+    run_on_peer(ready_cmd, move link, expected_machine, .None, json, wait_meta)?
 }
 
 /// Execute a validated client command against a configured remote machine over SSH (`viz server stdio`).
 fn run_action_ssh(
     command: ClientCommand,
     cmd: std.sys.Command,
-    machine_name: str,
-    machine_id: u64,
+    machine_name: viz.core.MachineName,
+    machine_id: viz.core.Machine,
     json: bool = false,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
     let ready_cmd = try {
@@ -554,9 +552,9 @@ fn run_action_ssh(
                 write_wait_output(mode, WaitOutputOptions { brief, json, timed_out: true }, [])?
                 return EXIT_TIMEOUT
             }
-            std.sys.Stdio.eprintln("cannot connect to remote machine '$machine_name': ${std.text.show(err)}")
+            std.sys.Stdio.eprintln("cannot connect to remote machine '${machine_name.value}': ${std.text.show(err)}")
             return EXIT_CONNECTION
         }
     }
-    run_on_peer(ready_cmd, move link, .Some(machine_id), machine_name, json, wait_meta)?
+    run_on_peer(ready_cmd, move link, .Some(machine_id), .Some(machine_name.clone()), json, wait_meta)?
 }
